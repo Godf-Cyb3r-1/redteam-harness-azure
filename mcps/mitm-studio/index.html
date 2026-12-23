@@ -1,0 +1,1427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<title>MITM Studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%237c5cff'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M32 12 52 32 32 52 12 32Z' fill='%23fff' fill-opacity='.92'/%3E%3Cpath d='M32 23 41 32 32 41 23 32Z' fill='%237c5cff'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#090b10; --bg2:#0d1017; --panel:#11141c; --panel2:#161a25;
+    --line:#242b3a; --line2:#2e3648;
+    --text:#e9edf6; --muted:#8b93a8; --muted2:#5e677c;
+    --accent:#7c5cff; --accent2:#22d3ee;
+    --green:#2ee6a8; --red:#ff5d73; --amber:#ffbb4d; --blue:#56a8ff; --violet:#b98bff;
+    --r:14px; --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%}
+  body{
+    margin:0;font-family:var(--sans);background:
+      radial-gradient(1200px 600px at 15% -10%,rgba(124,92,255,.16),transparent 60%),
+      radial-gradient(900px 500px at 110% 0%,rgba(34,211,238,.10),transparent 55%),
+      var(--bg);
+    color:var(--text);font-size:14px;line-height:1.45;
+    -webkit-font-smoothing:antialiased;
+  }
+  button,input,select,textarea{font:inherit;color:inherit}
+  [hidden]{display:none!important}
+
+  /* ---------- top bar ---------- */
+  .chrome{
+    position:sticky;top:0;z-index:40;
+    background:linear-gradient(180deg,rgba(9,11,16,.94),rgba(9,11,16,.86));
+    backdrop-filter:blur(18px) saturate(140%);
+    border-bottom:1px solid var(--line);
+  }
+  .topbar{
+    position:relative;display:flex;align-items:center;gap:10px;
+    padding:calc(10px + env(safe-area-inset-top)) 14px 10px;
+    background:transparent;
+    border-bottom:1px solid var(--line);
+  }
+  .brand{display:flex;align-items:center;gap:10px;min-width:0}
+  .logo{
+    width:34px;height:34px;border-radius:11px;display:grid;place-items:center;flex:none;
+    background:linear-gradient(145deg,#7c5cff,#4f46e5 55%,#22d3ee);
+    box-shadow:0 6px 18px -6px rgba(124,92,255,.75), inset 0 1px 0 rgba(255,255,255,.35);
+    font-size:17px;color:#fff;
+  }
+  .brand h1{font-size:15px;margin:0;letter-spacing:.2px;white-space:nowrap}
+  .brand p{margin:0;font-size:10.5px;color:var(--muted);letter-spacing:.5px;text-transform:uppercase}
+  .top-actions{margin-left:auto;display:flex;align-items:center;gap:8px}
+  .pill{
+    display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 11px;border-radius:999px;
+    border:1px solid var(--line);background:var(--panel);font-size:12px;color:var(--muted);white-space:nowrap;
+  }
+  .pill i{width:7px;height:7px;border-radius:50%;background:var(--muted2);display:block}
+  .pill.on{color:#c9ffe9;border-color:rgba(46,230,168,.35);background:rgba(46,230,168,.08)}
+  .pill.on i{background:var(--green);box-shadow:0 0 0 0 rgba(46,230,168,.6);animation:pulse 2s infinite}
+  .pill.paused{color:#ffe6bd;border-color:rgba(255,187,77,.35);background:rgba(255,187,77,.08)}
+  .pill.paused i{background:var(--amber)}
+  @keyframes pulse{70%{box-shadow:0 0 0 7px rgba(46,230,168,0)}100%{box-shadow:0 0 0 0 rgba(46,230,168,0)}}
+
+  .btn{
+    display:inline-flex;align-items:center;justify-content:center;gap:6px;
+    height:34px;padding:0 12px;border-radius:10px;border:1px solid var(--line2);
+    background:var(--panel2);color:var(--text);cursor:pointer;font-size:12.5px;font-weight:600;
+    transition:transform .12s ease,background .15s ease,border-color .15s ease;white-space:nowrap;
+  }
+  .btn:active{transform:scale(.97)}
+  .btn:hover{background:#1b2030}
+  .btn.primary{background:linear-gradient(145deg,#7c5cff,#5b46e0);border-color:transparent;box-shadow:0 8px 22px -12px rgba(124,92,255,.9)}
+  .btn.primary:hover{filter:brightness(1.07)}
+  .btn.ghost{background:transparent}
+  .btn.icon{width:34px;padding:0;font-size:15px}
+  .btn.danger{color:#ffbfc9}
+  .btn.danger:hover{background:rgba(255,93,115,.12);border-color:rgba(255,93,115,.35)}
+  .btn:disabled{opacity:.5;cursor:default}
+
+  /* ---------- stats ---------- */
+  .stats{display:flex;align-items:center;gap:14px;padding:9px 16px;border-bottom:1px solid var(--line);
+    font-size:11.5px;color:var(--muted);overflow-x:auto;scrollbar-width:none}
+  .stats::-webkit-scrollbar{display:none}
+  .stat b{color:var(--text);font-size:12.5px;font-variant-numeric:tabular-nums}
+  .stat.err b{color:#ff98a6}
+  .stats .grow{flex:1}
+  .sse{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)}
+  .sse i{width:6px;height:6px;border-radius:50%;background:var(--muted2)}
+  .sse.ok i{background:var(--green);box-shadow:0 0 8px rgba(46,230,168,.8)}
+
+  /* ---------- filters ---------- */
+  .filters{padding:12px 14px 10px;display:flex;flex-direction:column;gap:9px}
+  .scopebar{display:flex;align-items:center;gap:9px;margin:10px 14px 0;padding:8px 11px;
+    border:1px solid rgba(124,92,255,.3);background:rgba(124,92,255,.07);border-radius:10px;
+    font-size:11.5px;color:var(--muted);min-width:0}
+  .scopebar .lock{font-size:12px;flex:none}
+  .scopebar b{color:var(--text);font-weight:600;flex:none}
+  .scopebar .chipset{font-family:var(--mono);font-size:10.5px;color:#c9d2e6;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+  .scopebar .tag{flex:none;font-family:var(--mono);font-size:10.5px;padding:2px 7px;border-radius:6px;
+    background:rgba(46,230,168,.12);color:var(--green);white-space:nowrap}
+  .scopebar .tag.warn{background:rgba(255,187,77,.14);color:#ffbb4d}
+  .scopebar button{flex:none;height:24px;padding:0 9px;border-radius:7px;border:1px solid var(--line2);
+    background:var(--panel2);color:var(--text);font-size:10.5px;font-weight:600;cursor:pointer}
+
+  /* ---------- mode bar ---------- */
+  .modebar{display:flex;align-items:center;gap:9px;margin:8px 14px 10px;padding:7px 11px;border-radius:10px;
+    border:1px solid rgba(46,230,168,.32);background:rgba(46,230,168,.07);font-size:11.5px;color:#bfe8da;min-width:0}
+  .modebar.manual{border-color:rgba(255,187,77,.4);background:rgba(255,187,77,.08);color:#ffe6bd}
+  .modebar .micon{flex:none;font-size:12px}
+  .modebar .mtext{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .modebar b{color:#eafff7;font-weight:700}
+  .modebar.manual b{color:#fff3d8}
+  .modebar button{flex:none;height:24px;padding:0 9px;border-radius:7px;border:1px solid var(--line2);
+    background:var(--panel2);color:var(--text);font-size:10.5px;font-weight:700;cursor:pointer}
+  .modebar button:hover{background:#1b2030}
+  .modebar button:disabled{opacity:.5;cursor:default}
+  .search{position:relative}
+  .search svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);opacity:.5}
+  #q{
+    width:100%;height:38px;border-radius:11px;border:1px solid var(--line);
+    background:var(--panel);padding:0 12px 0 34px;outline:none;transition:border-color .15s,box-shadow .15s;
+  }
+  #q:focus{border-color:rgba(124,92,255,.65);box-shadow:0 0 0 3px rgba(124,92,255,.16)}
+  .rowf{display:flex;align-items:center;gap:8px;overflow-x:auto;scrollbar-width:none}
+  .rowf::-webkit-scrollbar{display:none}
+  .chip{
+    height:27px;padding:0 10px;border-radius:999px;border:1px solid var(--line);background:transparent;
+    color:var(--muted);font-size:11.5px;font-weight:700;letter-spacing:.3px;cursor:pointer;flex:none;
+  }
+  .chip.active{color:#fff;border-color:transparent;background:linear-gradient(145deg,#7c5cff,#5b46e0)}
+  .chip.active[data-method="GET"]{background:#12a97c}
+  .chip.active[data-method="POST"]{background:#2f6fdd}
+  .chip.active[data-method="PUT"]{background:#b47c17}
+  .chip.active[data-method="DELETE"]{background:#c8394f}
+  .chip.active[data-method="PATCH"]{background:#7a4bd6}
+  #status{height:27px;border-radius:8px;border:1px solid var(--line);background:var(--panel);
+    color:var(--muted);padding:0 8px;font-size:11.5px;font-weight:600;flex:none}
+
+  /* ---------- list ---------- */
+  .list{padding:0 10px 90px}
+  .group{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+  .row{
+    display:flex;align-items:center;gap:9px;padding:9px 11px;cursor:pointer;
+    border-bottom:1px solid rgba(255,255,255,.045);transition:background .12s;
+  }
+  .row:last-child{border-bottom:0}
+  .row:hover{background:rgba(255,255,255,.028)}
+  .row.sel{background:rgba(124,92,255,.12);box-shadow:inset 3px 0 0 var(--accent)}
+  .row.flash{animation:flash 1s ease}
+  @keyframes flash{0%{background:rgba(46,230,168,.16)}100%{background:transparent}}
+  .st{font-family:var(--mono);font-size:11.5px;font-weight:700;min-width:34px;text-align:center;
+    padding:2px 4px;border-radius:6px;background:var(--panel2);color:var(--muted);flex:none}
+  .st.ok{color:#9dffdb;background:rgba(46,230,168,.10)}
+  .st.rd{color:#ffb3be;background:rgba(255,93,115,.12)}
+  .st.yl{color:#ffe0a8;background:rgba(255,187,77,.11)}
+  .st.bl{color:#b9dcff;background:rgba(86,168,255,.12)}
+  .st.no{color:#ffb3be;background:rgba(255,93,115,.12);font-size:10px}
+  .m{font-family:var(--mono);font-size:10px;font-weight:800;letter-spacing:.4px;width:46px;flex:none;opacity:.95}
+  .m.GET{color:var(--green)} .m.POST{color:var(--blue)} .m.PUT{color:var(--amber)}
+  .m.DELETE{color:var(--red)} .m.PATCH{color:var(--violet)} .m.OPTIONS,.m.HEAD{color:var(--muted)}
+  .main{min-width:0;flex:1}
+  .host{font-size:12px;color:#b9c1d4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .path{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--mono)}
+  .rt{text-align:right;flex:none;font-size:10.5px;color:var(--muted2);font-variant-numeric:tabular-nums;line-height:1.5}
+  .rt b{color:var(--muted);font-weight:600}
+
+  .empty{margin:26px 12px;padding:28px 18px;border:1px dashed var(--line2);border-radius:18px;text-align:center;color:var(--muted)}
+  .empty .big{font-size:30px;margin-bottom:6px;filter:grayscale(.2)}
+  .empty h2{margin:2px 0 6px;font-size:15px;color:var(--text)}
+  .empty p{margin:6px auto;max-width:340px;font-size:12.5px;line-height:1.6}
+  .empty code{background:var(--panel2);border:1px solid var(--line);padding:1px 6px;border-radius:6px;font-family:var(--mono);font-size:11.5px;color:#cfd6e6}
+  .empty .btn{margin-top:12px}
+
+  /* ---------- detail sheet ---------- */
+  .scrim{position:fixed;inset:0;background:rgba(4,6,10,.62);backdrop-filter:blur(3px);
+    opacity:0;pointer-events:none;transition:opacity .22s;z-index:60}
+  .scrim.open{opacity:1;pointer-events:auto}
+  .sheet{
+    position:fixed;z-index:70;left:0;right:0;bottom:0;height:91vh;display:flex;flex-direction:column;
+    background:var(--bg2);border-top:1px solid var(--line2);border-radius:20px 20px 0 0;
+    transform:translateY(103%);transition:transform .28s cubic-bezier(.2,.9,.25,1);
+    box-shadow:0 -20px 60px rgba(0,0,0,.55);
+  }
+  .sheet.open{transform:translateY(0)}
+  .grab{padding:8px 0 2px;display:grid;place-items:center;flex:none}
+  .grab span{width:38px;height:4px;border-radius:99px;background:var(--line2)}
+  .sheet-head{padding:4px 14px 10px;display:flex;align-items:flex-start;gap:10px;border-bottom:1px solid var(--line);flex:none}
+  .sheet-head .st{font-size:12.5px;padding:4px 8px}
+  .sheet-head .m{width:auto;font-size:11px}
+  .surl{flex:1;min-width:0;font-size:12.5px;word-break:break-all;color:#d7ddec;font-family:var(--mono);line-height:1.45}
+  .surl .u-host{color:#fff}
+  .sheet-close{width:32px;height:32px;border-radius:9px;border:1px solid var(--line);background:var(--panel);
+    display:grid;place-items:center;cursor:pointer;flex:none;color:var(--muted)}
+
+  .tabs{display:flex;gap:2px;padding:8px 12px 0;border-bottom:1px solid var(--line);overflow-x:auto;flex:none;scrollbar-width:none}
+  .tabs::-webkit-scrollbar{display:none}
+  .tab{padding:8px 12px 9px;border:0;background:none;color:var(--muted);font-size:12px;font-weight:600;
+    border-bottom:2px solid transparent;cursor:pointer;white-space:nowrap}
+  .tab.active{color:#fff;border-color:var(--accent)}
+  .pane{padding:14px;overflow:auto;flex:1;-webkit-overflow-scrolling:touch}
+  .pane::-webkit-scrollbar{width:8px} .pane::-webkit-scrollbar-thumb{background:var(--line2);border-radius:9px}
+
+  .actions{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));
+    border-top:1px solid var(--line);flex:none;background:rgba(13,16,23,.9)}
+  .actions .btn{flex:1}
+
+  .meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .meta .kv{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px 11px;min-width:0}
+  .meta .kv span{display:block;font-size:10px;letter-spacing:.6px;text-transform:uppercase;color:var(--muted2);margin-bottom:2px}
+  .meta .kv b{font-size:12.5px;font-weight:600;word-break:break-word;font-family:var(--mono);color:#dfe5f1}
+
+  .sec{margin-top:12px}
+  .sec-h{display:flex;align-items:center;gap:8px;margin:0 0 7px;font-size:11px;letter-spacing:.7px;
+    text-transform:uppercase;color:var(--muted2);font-weight:700}
+  .sec-h .cnt{font-size:10px;border:1px solid var(--line);border-radius:99px;padding:0 6px;color:var(--muted)}
+  .sec-h .sp{flex:1}
+  .mini{height:24px;border-radius:7px;border:1px solid var(--line);background:transparent;color:var(--muted);
+    font-size:10.5px;padding:0 8px;cursor:pointer}
+  .mini:hover{color:#fff;border-color:var(--line2)}
+  .hdr{background:var(--panel);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+  .hdr .hr{display:flex;gap:10px;padding:7px 10px;border-bottom:1px solid rgba(255,255,255,.04);font-family:var(--mono);font-size:11.5px}
+  .hdr .hr:last-child{border-bottom:0}
+  .hdr .hr .k{color:#9fb0ff;min-width:112px;flex:none;word-break:break-all}
+  .hdr .hr .v{color:#c9d2e4;word-break:break-all;flex:1}
+  .body{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:10px 12px;
+    font-family:var(--mono);font-size:11.5px;line-height:1.6;white-space:pre-wrap;word-break:break-word;
+    max-height:none;overflow:auto}
+  .body.json{white-space:pre;overflow-x:auto}
+  .tok-key{color:#9fb0ff}.tok-str{color:#8ee7b4}.tok-num{color:#ffcf8a}
+  .tok-bool{color:#c8a6ff}.tok-null{color:#8090a8}
+  .none{color:var(--muted2);font-size:12px;padding:10px 12px;background:var(--panel);border:1px dashed var(--line);border-radius:11px;text-align:center}
+  .errbox{background:rgba(255,93,115,.08);border:1px solid rgba(255,93,115,.3);color:#ffbcc6;
+    border-radius:11px;padding:10px 12px;font-size:12px;margin-bottom:10px;font-family:var(--mono);word-break:break-word}
+
+  /* ---------- modal ---------- */
+  .modal{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:18px;
+    background:rgba(4,6,10,.66);backdrop-filter:blur(4px);opacity:0;pointer-events:none;transition:opacity .18s}
+  .modal.open{opacity:1;pointer-events:auto}
+  .card{width:100%;max-width:460px;max-height:86vh;overflow:auto;background:var(--bg2);
+    border:1px solid var(--line2);border-radius:18px;padding:16px;box-shadow:0 30px 80px rgba(0,0,0,.6)}
+  .card h3{margin:0 0 4px;font-size:15px}
+  .card .sub{margin:0 0 14px;color:var(--muted);font-size:12px}
+  .field{margin-bottom:10px}
+  .field label{display:block;font-size:10.5px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted2);margin-bottom:5px}
+  .field input,.field select,.field textarea{
+    width:100%;height:36px;border-radius:9px;border:1px solid var(--line);background:var(--panel);
+    padding:0 10px;outline:none;font-size:12.5px;
+  }
+  .field textarea{height:64px;padding:8px 10px;resize:vertical;font-family:var(--mono)}
+  .field input:focus,.field select:focus,.field textarea:focus{border-color:rgba(124,92,255,.6)}
+  .rule{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);
+    border-radius:10px;margin-bottom:7px;font-size:11.5px;background:var(--panel)}
+  .rule .rt2{flex:1;min-width:0}
+  .rule .rt2 b{display:block;color:#dfe5f1;font-size:11.5px}
+  .rule .rt2 span{color:var(--muted);font-family:var(--mono);font-size:10.5px;word-break:break-all}
+  .rule button{border:0;background:none;color:var(--muted);cursor:pointer;font-size:15px;padding:4px}
+  .rule button:hover{color:var(--red)}
+  .modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
+
+  /* ---------- toast ---------- */
+  #toasts{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%);
+    z-index:100;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none;width:calc(100% - 32px);max-width:420px}
+  .toast{background:#1a1f2c;border:1px solid var(--line2);color:var(--text);padding:9px 14px;border-radius:11px;
+    font-size:12.5px;box-shadow:0 12px 40px rgba(0,0,0,.5);animation:tin .2s ease}
+  .toast.error{border-color:rgba(255,93,115,.45);color:#ffd2d8}
+  .toast.ok{border-color:rgba(46,230,168,.4);color:#c9ffe9}
+  @keyframes tin{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+  /* ---------- workflow ---------- */
+  #wf{height:27px;border-radius:8px;border:1px solid var(--line);background:var(--panel);
+    color:var(--muted);padding:0 8px;font-size:11.5px;font-weight:600;flex:none}
+  .wfdot{width:15px;height:15px;border-radius:50%;flex:none;position:relative;display:grid;place-items:center;
+    background:conic-gradient(var(--c,#67718a) calc(var(--p,0)*1%),#2a3143 0);font-size:9px;font-weight:800;color:#06231a}
+  .wfdot::before{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--panel)}
+  .wfdot>i{position:relative;font-style:normal;line-height:1;opacity:0}
+  .wfdot.done{background:var(--green)}
+  .wfdot.done::before{inset:1px;background:var(--green)}
+  .wfdot.done>i{opacity:1}
+  .wfdot.doing{--c:#56a8ff}.wfdot.blocked{--c:#ffbb4d}.wfdot.open{--c:#67718a}
+
+  /* ---------- list status chip ---------- */
+  .wchip{display:inline-flex;align-items:center;gap:5px;height:19px;padding:0 7px;border-radius:999px;
+    font-size:9.5px;font-weight:800;letter-spacing:.3px;flex:none;white-space:nowrap;border:1px solid transparent}
+  .wchip i{width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}
+  .wchip.open{color:#9aa4ba;background:rgba(103,113,138,.14);border-color:rgba(103,113,138,.32)}
+  .wchip.doing{color:#9dcaff;background:rgba(86,168,255,.12);border-color:rgba(86,168,255,.32)}
+  .wchip.blocked{color:#ffd48a;background:rgba(255,187,77,.12);border-color:rgba(255,187,77,.34)}
+  .wchip.done{color:#8effd3;background:rgba(46,230,168,.12);border-color:rgba(46,230,168,.32)}
+
+  /* ---------- analysis ---------- */
+  .ahead{background:linear-gradient(160deg,rgba(124,92,255,.14),rgba(34,211,238,.05) 60%,transparent);
+    border:1px solid rgba(124,92,255,.3);border-radius:14px;padding:12px 13px;margin-bottom:12px}
+  .ahead h3{margin:0 0 5px;font-size:14.5px;line-height:1.35}
+  .ahead p{margin:0;color:#c7cfe0;font-size:12px;line-height:1.55}
+  .abadges{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+  .abadge{font-size:9.5px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;padding:3px 8px;
+    border-radius:999px;border:1px solid var(--line2);color:var(--muted);background:var(--panel)}
+  .abadge.risk-none{color:#9dffdb;border-color:rgba(46,230,168,.3);background:rgba(46,230,168,.08)}
+  .abadge.risk-info{color:#b9dcff;border-color:rgba(86,168,255,.3);background:rgba(86,168,255,.08)}
+  .abadge.risk-low{color:#ffe0a8;border-color:rgba(255,187,77,.35);background:rgba(255,187,77,.08)}
+  .abadge.risk-medium{color:#ffb3be;border-color:rgba(255,93,115,.35);background:rgba(255,93,115,.08)}
+  .abadge.conf-high{color:#8effd3}
+  .abadge.conf-medium{color:#ffe0a8}
+  .abadge.conf-low{color:#ffb3be}
+  .acard{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 12px;margin-bottom:9px}
+  .acard h4{margin:0 0 5px;font-size:10.5px;letter-spacing:.7px;text-transform:uppercase;color:var(--muted2)}
+  .acard p{margin:0;font-size:12px;line-height:1.6;color:#d5dbe8}
+  .agrid{display:grid;grid-template-columns:1fr;gap:9px}
+  .aflow{margin:0;padding-left:19px;display:flex;flex-direction:column;gap:6px}
+  .aflow li{font-size:12px;line-height:1.5;color:#d5dbe8;padding-left:2px}
+  .aflow li::marker{color:var(--accent);font-weight:800;font-size:11px}
+  .aparam{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:9px 11px;margin-bottom:7px}
+  .ap-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .ap-top code{font-family:var(--mono);font-size:11.5px;color:#a9b8ff;font-weight:700;word-break:break-all}
+  .ap-in,.ap-type{font-size:8.5px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;
+    padding:2px 6px;border-radius:5px;border:1px solid var(--line2);color:var(--muted2)}
+  .ap-type{color:#8fd8c4;border-color:rgba(46,230,168,.22)}
+  .ap-val{font-family:var(--mono);font-size:11px;color:#dfe5f1;word-break:break-all;margin-top:4px}
+  .ap-meaning{font-size:11.5px;line-height:1.5;color:var(--muted);margin-top:4px}
+  .ap-obs{font-family:var(--mono);font-size:10px;color:#8d97ab;margin-top:4px}
+  .ap-obs::before{content:"observed: ";color:var(--muted2)}
+  .aerr{border:1px solid rgba(255,93,115,.38);background:rgba(255,93,115,.07);border-radius:12px;padding:11px 12px;margin-bottom:9px}
+  .aerr h4{margin:0 0 6px;font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:#ffb3be}
+  .aerr .arow{display:flex;gap:8px;font-size:11.5px;line-height:1.55;margin-top:4px}
+  .aerr .arow b{flex:none;min-width:82px;color:#ffc6ce;font-weight:700;font-size:10px;text-transform:uppercase;letter-spacing:.4px;padding-top:2px}
+  .aerr .arow span{color:#f0d6da;min-width:0;word-break:break-word}
+  .acode{background:#0c1018;border:1px solid var(--line2);border-radius:11px;margin-bottom:8px;overflow:hidden}
+  .acode summary{cursor:pointer;padding:9px 11px;font-size:11.5px;font-weight:700;color:#cfd8ea;list-style:none}
+  .acode summary::-webkit-details-marker{display:none}
+  .acode summary::before{content:"▸ ";color:var(--accent2)}
+  .acode[open] summary::before{content:"▾ "}
+  .acode pre{margin:0;padding:10px 12px;border-top:1px solid var(--line);overflow-x:auto;
+    font-family:var(--mono);font-size:10.5px;line-height:1.55;color:#c8d8f0;white-space:pre;max-height:340px}
+  .astep{margin:0;padding-left:19px;display:flex;flex-direction:column;gap:6px}
+  .astep li{font-size:11.5px;line-height:1.5;color:#d5dbe8}
+  .astep li::marker{color:var(--green);font-weight:800}
+  .asig{display:flex;flex-wrap:wrap;gap:6px}
+  .asig span{font-size:10px;font-family:var(--mono);color:#cdd6e8;background:var(--panel2);
+    border:1px solid var(--line);border-radius:7px;padding:3px 7px;line-height:1.4}
+  .anote{display:flex;gap:7px;font-size:11.5px;color:var(--muted);line-height:1.5;margin-top:4px}
+  .anote::before{content:"•";color:var(--accent2);flex:none}
+  .afoot{display:flex;align-items:center;gap:8px;margin-top:4px;color:var(--muted2);font-size:10px}
+  .afoot .sp{flex:1}
+
+  .wf-top{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+  .ring{position:relative;width:50px;height:50px;border-radius:50%;flex:none;display:grid;place-items:center;
+    background:conic-gradient(var(--c,#56a8ff) calc(var(--p,0)*1%),#242b3b 0)}
+  .ring::before{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--bg2)}
+  .ring span{position:relative;font-size:12px;font-weight:800;font-variant-numeric:tabular-nums}
+  .ring span small{font-size:9px;color:var(--muted);font-weight:600}
+  .wf-title{font-size:14px;font-weight:700}
+  .wf-sub{font-size:11px;color:var(--muted);margin-top:1px}
+  .wf-status{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:14px}
+  .wf-status button{height:34px;border-radius:9px;border:1px solid var(--line);background:var(--panel);
+    color:var(--muted);font-size:11.5px;font-weight:700;cursor:pointer;transition:.15s}
+  .wf-status button.on{color:#fff;border-color:transparent}
+  .wf-status button.on[data-wf-status="open"]{background:#39415a}
+  .wf-status button.on[data-wf-status="doing"]{background:#2f6fdd}
+  .wf-status button.on[data-wf-status="blocked"]{background:#9a6a12}
+  .wf-status button.on[data-wf-status="done"]{background:#149a70}
+
+  .checklist{display:flex;flex-direction:column;gap:7px}
+  .chk{display:flex;align-items:flex-start;gap:10px;background:var(--panel);border:1px solid var(--line);
+    border-radius:11px;padding:10px 11px;cursor:pointer;transition:border-color .15s,background .15s}
+  .chk:active{transform:scale(.995)}
+  .chk input{position:absolute;opacity:0;pointer-events:none}
+  .chk .box{width:20px;height:20px;border-radius:6px;border:1.5px solid var(--line2);flex:none;
+    display:grid;place-items:center;margin-top:1px;transition:.15s;font-size:12px;color:transparent}
+  .chk.on{border-color:rgba(46,230,168,.35);background:rgba(46,230,168,.06)}
+  .chk.on .box{background:var(--green);border-color:var(--green);color:#03271d;content:"✓"}
+  .chk .lbl{font-size:12.5px;font-weight:600;line-height:1.35}
+  .chk .hint{display:block;font-size:10.5px;color:var(--muted2);font-weight:400;margin-top:1px}
+  .notes{width:100%;min-height:92px;border-radius:11px;border:1px solid var(--line);background:var(--panel);
+    color:var(--text);padding:10px 12px;font-size:12.5px;line-height:1.55;resize:vertical;outline:none}
+  .notes:focus{border-color:rgba(124,92,255,.6)}
+  .save-state{font-size:10px;color:var(--muted2);font-weight:600;letter-spacing:.4px;text-transform:none}
+  .save-state.ok{color:var(--green)}
+  .wf-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .wf-actions button{height:38px;border-radius:10px;border:1px solid var(--line2);background:var(--panel2);
+    color:var(--text);font-size:12px;font-weight:600;cursor:pointer}
+  .wf-actions button:hover{background:#1b2030}
+  .wf-actions button.wide{grid-column:span 2}
+  .activity{display:flex;flex-direction:column;gap:1px;background:var(--panel);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+  .act{display:flex;align-items:center;gap:9px;padding:8px 11px;border-bottom:1px solid rgba(255,255,255,.04);font-size:11.5px}
+  .act:last-child{border-bottom:0}
+  .act .ad{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
+  .act b{font-weight:600;color:#dfe5f1}
+  .act .det{color:var(--muted);font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px}
+  .act time{margin-left:auto;color:var(--muted2);font-size:10px;flex:none;font-variant-numeric:tabular-nums}
+  .wfbar{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);
+    border-radius:11px;padding:10px 12px;cursor:pointer;margin-top:12px}
+  .wfbar b{display:block;font-size:12.5px}
+  .wfbar .s{font-size:11px;color:var(--muted)}
+  .wfbar .chev{margin-left:auto;color:var(--muted2);font-size:18px;line-height:1}
+
+  /* ---------- desktop ---------- */
+  @media (max-width: 639px){
+    .topbar{flex-wrap:nowrap;gap:8px;padding:calc(8px + env(safe-area-inset-top)) 10px 8px}
+    .brand p{display:none}
+    .brand h1{font-size:13px}
+    .logo{width:30px;height:30px;border-radius:9px;font-size:15px}
+    .top-actions{width:auto;margin-left:auto;gap:5px;overflow-x:auto;scrollbar-width:none}
+    .top-actions::-webkit-scrollbar{display:none}
+    .top-actions .btn{flex:none;height:30px;padding:0 8px;font-size:11px}
+    .top-actions .btn.icon{flex:none;width:30px}
+    #pill{display:none}
+    .stats{padding:7px 10px;gap:10px}
+    .scopebar{margin:7px 10px 0;padding:6px 9px}
+    .modebar{margin:6px 10px 8px;padding:6px 9px;font-size:10.5px}
+    .ahead h3{font-size:13.5px}
+  }
+  @media (min-width: 960px){
+    .filters{flex-direction:row;align-items:center;padding:12px 18px}
+    .search{flex:1;max-width:420px}
+    .rowf{overflow:visible}
+    .list{padding:0 18px 60px}
+    .stats{padding:9px 20px}
+    .sheet{top:0;left:auto;width:min(480px,42vw);height:100vh;border-radius:0;border-left:1px solid var(--line2);
+      transform:translateX(104%);box-shadow:-30px 0 80px rgba(0,0,0,.5)}
+    .sheet.open{transform:none}
+    .grab{display:none}
+    .scrim{background:rgba(4,6,10,.35)}
+    .meta{grid-template-columns:repeat(2,1fr)}
+  }
+</style>
+</head>
+<body>
+
+<div class="chrome">
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">◈</div>
+    <div>
+      <h1>MITM Studio</h1>
+      <p id="sub">proxy console</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button id="modeBtn" class="btn" title="Web console mode: Agent is read-only; Manual enables replay/mutation">✎ Manual</button>
+    <span id="pill" class="pill"><i></i><span id="pillText">Stopped</span></span>
+    <button id="toggle" class="btn primary">Start proxy</button>
+    <button id="pause" class="btn icon ghost" title="Pause capture" aria-label="Pause capture">⏸</button>
+    <button id="rulesBtn" class="btn ghost" title="Interception rules">Rules</button>
+    <button id="clear" class="btn icon ghost danger" title="Clear traffic" aria-label="Clear traffic">🗑</button>
+    <button id="helpBtn" class="btn icon ghost" title="Setup help" aria-label="Help">?</button>
+  </div>
+</header>
+
+<div class="stats">
+  <div class="stat"><b id="sFlows">0</b> flows</div>
+  <div class="stat"><b id="sBytes">0 B</b> captured</div>
+  <div class="stat err"><b id="sErrors">0</b> errors</div>
+  <div class="stat"><b id="sDone">0</b> done</div>
+  <div class="stat"><b id="sBlocked">0</b> blocked</div>
+  <div class="stat"><b id="sAnalyzed">0</b> analyzed</div>
+  <div class="stat" id="sPort">port —</div>
+  <div class="grow"></div>
+  <span id="sse" class="sse"><i></i><span id="sseText">connecting</span></span>
+</div>
+
+<div class="scopebar" id="scopebar">
+  <span class="lock">🔒</span>
+  <span>Scope</span>
+  <b id="scopeState">on</b>
+  <span class="chipset" id="scopeHosts">oreo.com</span>
+  <span class="tag warn" id="scopeTag">h1: not set</span>
+  <button id="scopeBtn">Edit</button>
+</div>
+
+<div class="modebar manual" id="modebar">
+  <span class="micon" id="modeIcon">✎</span>
+  <span class="mtext" id="modeText"><b>Manual mode</b> · request mutation enabled — stay inside the declared scope.</span>
+  <button id="analyzeAll" title="Re-analyze every captured flow">Analyze all</button>
+  <button id="modeSwitch" title="Toggle this web console between Agent / Manual">Back to Agent</button>
+</div>
+</div>
+
+<div class="filters">
+  <div class="search">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input id="q" placeholder="Search host, path, status, type…" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="rowf" id="methods">
+    <button class="chip active" data-method="ALL">ALL</button>
+    <button class="chip" data-method="GET">GET</button>
+    <button class="chip" data-method="POST">POST</button>
+    <button class="chip" data-method="PUT">PUT</button>
+    <button class="chip" data-method="PATCH">PATCH</button>
+    <button class="chip" data-method="DELETE">DELETE</button>
+    <select id="status" aria-label="Status filter">
+      <option value="ALL">All status</option>
+      <option value="2">2xx</option>
+      <option value="3">3xx</option>
+      <option value="4">4xx</option>
+      <option value="5">5xx</option>
+      <option value="ERR">Errors</option>
+    </select>
+    <select id="wf" aria-label="Workflow filter">
+      <option value="ALL">All workflow</option>
+      <option value="open">Open</option>
+      <option value="doing">Doing</option>
+      <option value="blocked">Blocked</option>
+      <option value="done">Done</option>
+    </select>
+  </div>
+</div>
+
+<main class="list">
+  <div id="empty" class="empty" hidden>
+    <div class="big">🛰️</div>
+    <h2>Waiting for traffic</h2>
+    <p>Point this phone at the proxy, then browse. Everything HTTP(S) passing through shows up here live.</p>
+    <p>Wi-Fi → modify network → Advanced → Proxy<br><code>127.0.0.1</code> : <code>8080</code></p>
+    <p>For HTTPS you must trust the CA first.</p>
+    <a class="btn primary" href="/cert" download>Download CA certificate</a>
+  </div>
+  <div id="group" class="group" hidden></div>
+</main>
+
+<div id="scrim" class="scrim"></div>
+
+<aside id="sheet" class="sheet" aria-hidden="true">
+  <div class="grab"><span></span></div>
+  <div class="sheet-head">
+    <span id="dStatus" class="st">···</span>
+    <span id="dMethod" class="m">GET</span>
+    <div id="dUrl" class="surl"></div>
+    <button id="closeSheet" class="sheet-close" aria-label="Close">✕</button>
+  </div>
+  <div class="tabs" id="tabs">
+    <button class="tab active" data-tab="analysis">Analysis</button>
+    <button class="tab" data-tab="overview">Overview</button>
+    <button class="tab" data-tab="workflow">Workflow</button>
+    <button class="tab" data-tab="request">Request</button>
+    <button class="tab" data-tab="response">Response</button>
+  </div>
+  <div id="pane" class="pane"></div>
+  <div class="actions">
+    <button id="replay" class="btn primary">↻ Replay</button>
+    <button id="copyUrl" class="btn">Copy URL</button>
+    <button id="del" class="btn danger">Delete</button>
+  </div>
+</aside>
+
+<div id="rulesModal" class="modal">
+  <div class="card">
+    <h3>Interception rules</h3>
+    <p class="sub">Mutate or block matching requests and responses.</p>
+    <div id="ruleList"></div>
+    <div class="field">
+      <label>Action</label>
+      <select id="rType">
+        <option value="inject_request_header">Inject request header</option>
+        <option value="inject_response_header">Inject response header</option>
+        <option value="block_request">Block request</option>
+        <option value="replace_response_body">Replace response body (regex)</option>
+      </select>
+    </div>
+    <div class="field"><label>URL pattern (regex)</label><input id="rPattern" placeholder=".*example\.com.*" spellcheck="false"></div>
+    <div class="field"><label>Method (optional)</label><input id="rMethod" placeholder="GET" spellcheck="false"></div>
+    <div class="field" id="fKey"><label id="lKey">Header name</label><input id="rKey" placeholder="X-Debug" spellcheck="false"></div>
+    <div class="field" id="fVal"><label id="lVal">Header value</label><textarea id="rValue" placeholder="1"></textarea></div>
+    <div class="modal-actions">
+      <button id="closeRules" class="btn ghost">Close</button>
+      <button id="addRule" class="btn primary">Add rule</button>
+    </div>
+  </div>
+</div>
+
+<div id="helpModal" class="modal">
+  <div class="card">
+    <h3>Connect a device</h3>
+    <p class="sub">The proxy listens on <code>127.0.0.1:8080</code>.</p>
+    <div class="sec-h">1 · Point traffic at it</div>
+    <p style="color:var(--muted);font-size:12.5px;margin:0 0 12px">Android: Wi-Fi → modify network → Advanced → Proxy = <code>127.0.0.1</code>, port <code>8080</code>. For other devices on the LAN, start the proxy on <code>0.0.0.0</code> instead.</p>
+    <div class="sec-h">2 · Trust the CA (HTTPS)</div>
+    <p style="color:var(--muted);font-size:12.5px;margin:0 0 10px">Download and install the certificate as a <b>CA certificate</b> in Android settings. Apps targeting Android 7+ only trust user CAs when their network security config allows it.</p>
+    <a class="btn primary" href="/cert" download>Download CA certificate</a>
+    <div class="sec-h" style="margin-top:16px">Tips</div>
+    <p style="color:var(--muted);font-size:12.5px;margin:0">Use <b>Rules</b> to inject headers, rewrite bodies, or block calls. Open a flow → <b>Workflow</b> to tick the completion checklist, write observations, run actions and keep an activity trail — it is saved per request and shows as a ring in the list. <b>Replay</b> re-sends the selected request through the proxy. Everything is stored in <code>mitm_mcp_traffic.db</code>, shared with the MCP tools.</p>
+    <div class="modal-actions"><button id="closeHelp" class="btn">Got it</button></div>
+  </div>
+</div>
+
+<div id="scopeModal" class="modal">
+  <div class="card">
+    <h3>Capture scope</h3>
+    <p class="sub">Only these hosts get recorded, replayed and modified. Everything else bypasses the console untouched.</p>
+    <div class="field">
+      <label>Scope filter</label>
+      <select id="scEnabled">
+        <option value="1">On — only in-scope traffic</option>
+        <option value="0">Off — capture everything</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>In-scope hosts (one per line — host, host/path, or *.domain)</label>
+      <textarea id="scHosts" style="min-height:88px" spellcheck="false" placeholder="oreo.com"></textarea>
+    </div>
+    <div class="field">
+      <label>HackerOne username — appended to User-Agent as <code>h1:you</code></label>
+      <input id="scH1" placeholder="your-h1-handle" spellcheck="false" autocomplete="off">
+    </div>
+    <p style="color:var(--muted2);font-size:11px;line-height:1.5;margin:0">
+      Tagged traffic is required by the Mondelēz VDP rules of engagement. Keep testing minimal and non-disruptive, never access other users' data, and stop immediately if you encounter PII.
+    </p>
+    <div class="modal-actions">
+      <button id="closeScope" class="btn ghost">Close</button>
+      <button id="saveScope" class="btn primary">Save scope</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const state = {
+  flows: [], sel: null, detail: null, tab: 'analysis',
+  filter: { method: 'ALL', status: 'ALL', wf: 'ALL', q: '' },
+  // The web console owns its mode independently of the MCP agent.
+  status: { running: false, port: 8080, capture: true, mode: 'manual' },
+  scope: { enabled: true, hosts: [], h1: '', skipped: 0 },
+  rules: [], sseOK: false, mode: 'manual',
+};
+
+/* ---------- utils ---------- */
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtSize = (n) => {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1024*1024) return (n/1024).toFixed(n<10240?1:0) + ' KB';
+  return (n/1048576).toFixed(1) + ' MB';
+};
+const fmtDur = (ms) => {
+  if (ms == null) return '—';
+  if (ms < 1) return '<1 ms';
+  if (ms < 1000) return Math.round(ms) + ' ms';
+  return (ms/1000).toFixed(2) + ' s';
+};
+const fmtTime = (ts) => {
+  if (!ts) return '';
+  const d = new Date(ts*1000);
+  return d.toLocaleTimeString([], {hour12:false});
+};
+const stClass = (f) => {
+  if (f.error) return 'no';
+  const s = Number(f.status || 0);
+  if (!s) return '';
+  if (s >= 500) return 'rd';
+  if (s >= 400) return 'rd';
+  if (s >= 300) return 'bl';
+  if (s >= 200) return 'ok';
+  return 'yl';
+};
+const WF_COLOR = { open: '#67718a', doing: '#56a8ff', blocked: '#ffbb4d', done: '#2ee6a8' };
+const WF_LABEL = { open: 'Open', doing: 'In progress', blocked: 'Blocked', done: 'Done' };
+const WF_SHORT = { open: 'Open', doing: 'Doing', blocked: 'Blocked', done: 'Done' };
+const wfC = (s) => WF_COLOR[s] || WF_COLOR.open;
+const wfL = (s) => WF_LABEL[s] || WF_LABEL.open;
+const wfS = (s) => WF_SHORT[s] || WF_SHORT.open;
+const ago = (ts) => {
+  if (!ts) return '—';
+  const d = Math.max(0, Date.now()/1000 - ts);
+  if (d < 60) return 'just now';
+  if (d < 3600) return Math.floor(d/60) + 'm ago';
+  if (d < 86400) return Math.floor(d/3600) + 'h ago';
+  return Math.floor(d/86400) + 'd ago';
+};
+const wfDot = (f) => {
+  const s = f.wf_status || 'open';
+  const p = Math.round((f.wf_progress || 0) * 100);
+  return `<span class="wfdot ${s}" style="--p:${p};--c:${wfC(s)}" title="Workflow: ${f.wf_done||0}/4 · ${wfL(s)}"><i>✓</i></span>`;
+};
+const wfChip = (f) => {
+  const s = f.wf_status || 'open';
+  const tip = `Workflow: ${f.wf_done||0}/4 · ${wfL(s)}` + (f.feature ? `\n${f.feature}` : '');
+  return `<span class="wchip ${s}" title="${esc(tip)}"><i></i>${wfS(s)}</span>`;
+};
+const hostOf = (u) => { try { return new URL(u).host } catch { return '' } };const pathOf = (u) => { try { const x = new URL(u); return x.pathname + (x.search||'') } catch { return u } };
+function toast(msg, kind='') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind; el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition='opacity .25s'; setTimeout(()=>el.remove(),250); }, 2600);
+}
+async function api(path, opts={}) {
+  const r = await fetch(path, { headers: {'Content-Type':'application/json'}, ...opts });
+  let body = null;
+  try { body = await r.json(); } catch {}
+  if (!r.ok) throw new Error((body && (body.message || body.error)) || ('HTTP ' + r.status));
+  return body;
+}
+function copy(text) {
+  const done = () => toast('Copied to clipboard', 'ok');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done, fallback);
+  } else fallback();
+  function fallback() {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position='fixed'; ta.style.opacity='0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch { toast('Copy failed','error'); }
+    ta.remove();
+  }
+}
+function syntaxJSON(text) {
+  return esc(text).replace(
+    /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
+    (m) => {
+      let cls = 'num';
+      if (/^"/.test(m)) cls = /:$/.test(m) ? 'key' : 'str';
+      else if (/true|false/.test(m)) cls = 'bool';
+      else if (/null/.test(m)) cls = 'null';
+      return '<span class="tok-' + cls + '">' + m + '</span>';
+    });
+}
+function bodyHTML(text, ctype='') {
+  if (text == null || text === '') return '<div class="none">No body</div>';
+  const t = text.trim();
+  const looksJSON = /json/i.test(ctype) || ((t.startsWith('{') || t.startsWith('[')) && t.length < 800000);
+  if (looksJSON) {
+    try { return '<div class="body json">' + syntaxJSON(JSON.stringify(JSON.parse(t), null, 2)) + '</div>'; } catch {}
+  }
+  return '<div class="body">' + esc(text) + '</div>';
+}
+
+/* ---------- rendering ---------- */
+function filtered() {
+  const { method, status, wf, q } = state.filter;
+  const needle = q.trim().toLowerCase();
+  return state.flows.filter(f => {
+    if (method !== 'ALL' && (f.method || '') !== method) return false;
+    if (status === 'ERR') { if (!f.error) return false; }
+    else if (status !== 'ALL') {
+      const s = Number(f.status || 0);
+      if (!s || String(Math.floor(s/100)) !== status) return false;
+    }
+    if (wf !== 'ALL' && (f.wf_status || 'open') !== wf) return false;
+    if (needle) {
+      const hay = [f.host, f.path, f.url, f.method, f.status, f.content_type, f.error].join(' ').toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
+function rowHTML(f) {
+  const sc = stClass(f);
+  const st = f.error ? 'ERR' : (f.status || '···');
+  const cls = f.method === 'DELETE' ? 'DELETE' : f.method;
+  return `<div class="row${state.sel === f.id ? ' sel' : ''}" data-id="${esc(f.id)}">
+    <span class="st ${sc}">${esc(st)}</span>
+    <span class="m ${esc(cls)}">${esc(f.method)}</span>
+    <div class="main">
+      <div class="host">${esc(f.host || hostOf(f.url))}</div>
+      <div class="path">${esc(f.path || pathOf(f.url))}</div>
+    </div>
+    ${wfChip(f)}
+    <div class="rt"><b>${fmtSize(f.size)}</b><br>${f.duration != null ? fmtDur(f.duration) : fmtTime(f.ts)}</div>
+  </div>`;
+}
+
+let rafPending = false;
+function renderList() {
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(() => {
+    rafPending = false;
+    const rows = filtered();
+    const group = $('#group'), empty = $('#empty');
+    if (!rows.length) {
+      group.hidden = true; group.innerHTML = '';
+      empty.hidden = false;
+      empty.querySelector('h2').textContent = state.flows.length ? 'No matches' : 'Waiting for traffic';
+      return;
+    }
+    empty.hidden = true; group.hidden = false;
+    group.innerHTML = rows.map(rowHTML).join('');
+  });
+}
+
+function renderScope() {
+  const s = state.scope || {};
+  const on = s.enabled !== false;
+  const hosts = s.hosts || [];
+  $('#scopeState').textContent = on ? 'on' : 'off';
+  $('#scopeHosts').textContent = on
+    ? (hosts.length ? hosts.join(', ') : 'no hosts — capturing everything')
+    : 'all traffic';
+  $('#scopeHosts').title = hosts.join('\n');
+  const tag = $('#scopeTag');
+  const h = (s.h1 || '').replace(/^h1:/i, '').trim();
+  if (h) { tag.textContent = 'h1:' + h; tag.classList.remove('warn'); }
+  else { tag.textContent = 'h1: not set'; tag.classList.add('warn'); }
+  $('#scopebar').title = s.skipped ? s.skipped + ' off-scope requests skipped' : '';
+}
+
+function renderStats() {
+  const st = state.status;
+  $('#sFlows').textContent = st.flows ?? state.flows.length;
+  $('#sBytes').textContent = fmtSize(st.bytes || state.flows.reduce((a,f)=>a+(f.size||0),0));
+  $('#sErrors').textContent = st.errors ?? state.flows.filter(f=>f.error).length;
+  $('#sDone').textContent = st.done ?? state.flows.filter(f=>(f.wf_status||'open')==='done').length;
+  $('#sBlocked').textContent = st.blocked ?? state.flows.filter(f=>(f.wf_status||'open')==='blocked').length;
+  $('#sAnalyzed').textContent = st.analyzed ?? state.flows.filter(f=>f.risk).length;
+  $('#sPort').textContent = 'port ' + (st.port || '—');
+  if (st.mode) state.mode = st.mode;
+  const pill = $('#pill'), txt = $('#pillText');
+  pill.classList.toggle('on', !!st.running && st.capture !== false);
+  pill.classList.toggle('paused', !!st.running && st.capture === false);
+  txt.textContent = st.running ? (st.capture === false ? 'Paused' : 'Live') : 'Stopped';
+  const btn = $('#toggle');
+  btn.textContent = st.running ? 'Stop proxy' : 'Start proxy';
+  btn.classList.toggle('primary', !st.running);
+  $('#pause').textContent = st.capture === false ? '▶' : '⏸';
+  $('#sub').textContent = st.running ? 'listening on 127.0.0.1:' + st.port : 'proxy console';
+  if (st.scope) { state.scope = st.scope; renderScope(); }
+  applyMode();
+}
+
+function setSSE(ok) {
+  state.sseOK = ok;
+  const el = $('#sse');
+  el.classList.toggle('ok', ok);
+  $('#sseText').textContent = ok ? 'live stream' : 'reconnecting…';
+}
+
+/* ---------- agent / manual ---------- */
+function applyMode() {
+  const agent = state.mode === 'agent';
+  const btn = $('#modeBtn');
+  if (btn) {
+    btn.textContent = agent ? '🛡 Agent' : '✎ Manual';
+    btn.classList.toggle('primary', !agent);
+    btn.title = agent
+      ? 'Web console: Agent mode, read-only. Click to switch to Manual.'
+      : 'Web console: Manual mode, replay/mutation enabled. Click to return to Agent.';
+  }
+  const msg = agent
+    ? '<b>Agent mode</b> · read-only — replay, block, rules and deletion are disabled.'
+    : '<b>Manual mode</b> · request mutation enabled — stay inside the declared scope.';
+  const bar = $('#modebar');
+  if (bar) {
+    bar.classList.toggle('manual', !agent);
+    bar.title = agent ? 'Agent mode: read-only' : 'Manual mode: mutation enabled';
+  }
+  const icon = $('#modeIcon'); if (icon) icon.textContent = agent ? '🛡' : '✎';
+  const txt = $('#modeText');
+  if (txt) txt.innerHTML = msg;
+  const sw = $('#modeSwitch'); if (sw) sw.textContent = agent ? 'Switch to Manual' : 'Back to Agent';
+  ['#replay', '#del', '#addRule', '#clear'].forEach(s => {
+    const el = $(s); if (el) el.disabled = agent;
+  });
+  const rp = $('#replay');
+  if (rp) rp.title = agent ? 'Disabled in Agent mode — switch to Manual to replay' : '';
+  document.querySelectorAll('[data-act="replay"],[data-act="block"]').forEach(b => { b.disabled = agent; });
+  document.querySelectorAll('[data-delrule]').forEach(b => { b.disabled = agent; });
+}
+
+/* ---------- flows ---------- */
+function upsertFlow(f) {
+  const i = state.flows.findIndex(x => x.id === f.id);
+  if (i >= 0) state.flows[i] = { ...state.flows[i], ...f };
+  else state.flows.unshift({ wf_status: 'open', wf_progress: 0, wf_done: 0, ...f });
+  if (state.flows.length > 2000) state.flows.length = 2000;
+  renderList();
+  if (state.sel === f.id) loadDetail(f.id, true);
+}
+
+async function loadFlows() {
+  const r = await api('/api/flows?limit=800');
+  state.flows = r.flows || [];
+  renderList();
+}
+
+async function loadStatus() {
+  try {
+    state.status = await api('/api/status');
+    renderStats();
+  } catch (e) { /* offline */ }
+}
+
+/* ---------- detail ---------- */
+async function openFlow(id) {
+  state.sel = id;
+  if (state.mode === 'agent') state.tab = 'analysis';
+  renderList();
+  history.replaceState(null, '', '#' + id);
+  $('#sheet').classList.add('open');
+  $('#sheet').setAttribute('aria-hidden', 'false');
+  $('#scrim').classList.add('open');
+  $('#pane').innerHTML = '<div class="none">Loading…</div>';
+  await loadDetail(id);
+}
+function closeSheet() {
+  $('#sheet').classList.remove('open');
+  $('#sheet').setAttribute('aria-hidden', 'true');
+  $('#scrim').classList.remove('open');
+  state.sel = null;
+  history.replaceState(null, '', location.pathname);
+  renderList();
+}
+
+async function loadDetail(id, quiet=false) {
+  if (state.sel !== id && quiet) return;
+  try {
+    const d = await api('/api/flows/' + encodeURIComponent(id));
+    state.detail = d;
+    paintDetail();
+  } catch (e) {
+    if (!quiet) $('#pane').innerHTML = `<div class="none">${esc(e.message)}</div>`;
+  }
+}
+
+function headerTable(pairs, title, extra='') {
+  if (!pairs || !pairs.length) return `<div class="sec"><div class="sec-h">${title}</div><div class="none">None</div></div>`;
+  return `<div class="sec">
+    <div class="sec-h">${title}<span class="cnt">${pairs.length}</span><span class="sp"></span>
+      <button class="mini" data-copyheaders="${title}">copy</button></div>
+    <div class="hdr">${pairs.map(([k,v]) => `<div class="hr"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join('')}</div>
+  </div>`;
+}
+
+function analysisHTML(a) {
+  if (!a) {
+    return `<div class="none">Analysis is pending for this flow.<br>
+      <button class="mini" data-reanalyze="1" style="margin-top:8px">Analyze this request</button></div>`;
+  }
+  const risk = a.risk || 'none';
+  const conf = a.confidence || 'medium';
+  const err = a.error;
+  const params = a.params || [];
+  const code = a.probable_code || [];
+  const signals = a.signals || [];
+  const next = a.next_steps || [];
+  const notes = a.response_notes || [];
+  const flow = a.flow_steps || [];
+  const riskLabel = risk === 'none' ? 'No issue observed' : risk.toUpperCase() + ' risk';
+  const paramHTML = params.length ? params.map(p => `<div class="aparam">
+      <div class="ap-top"><code>${esc(p.name)}</code><span class="ap-in">${esc(p.in)}</span>
+        <span class="ap-type">${esc(p.type)}</span></div>
+      <div class="ap-val">${esc(p.value)}</div>
+      <div class="ap-meaning">${esc(p.meaning)}</div>
+      <div class="ap-obs">${esc(p.observed || '')}</div>
+    </div>`).join('') : '<div class="none">No query, body, or notable header parameters.</div>';
+  return `
+  <div class="ahead">
+    <h3>${esc(a.feature || 'Request analysis')}</h3>
+    <p>${esc(a.summary || '')}</p>
+    <div class="abadges">
+      <span class="abadge risk-${esc(risk)}">${esc(riskLabel)}</span>
+      <span class="abadge conf-${esc(conf)}">Confidence: ${esc(conf)}</span>
+      <span class="abadge">${esc(a.method || '')} ${esc(a.path || '')}</span>
+      <span class="abadge">HTTP ${esc(String(a.status ?? '—'))}</span>
+    </div>
+  </div>
+  <div class="agrid">
+    <div class="acard"><h4>What this does</h4><p>${esc(a.purpose || '')}</p></div>
+    <div class="acard"><h4>Why it exists</h4><p>${esc(a.why || '')}</p></div>
+  </div>
+  <div class="sec"><div class="sec-h">Request flow<span class="sp"></span><span class="cnt">${flow.length}</span></div>
+    <ol class="aflow">${flow.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>
+  ${err ? `<div class="sec"><div class="sec-h">Why this response</div><div class="aerr">
+      <h4>${esc(err.title)} · HTTP ${esc(err.status)}</h4>
+      <div class="arow"><b>Trigger</b><span>${esc(err.trigger)}</span></div>
+      <div class="arow"><b>Cause</b><span>${esc(err.cause)}</span></div>
+      <div class="arow"><b>Explanation</b><span>${esc(err.explanation)}</span></div>
+      <div class="arow"><b>Should be</b><span>HTTP ${esc(err.expected_status)} (observed ${esc(err.status)})</span></div>
+    </div></div>` : ''}
+  <div class="sec"><div class="sec-h">Parameters<span class="sp"></span><span class="cnt">${params.length}</span></div>
+    ${paramHTML}</div>
+  ${notes.length ? `<div class="sec"><div class="sec-h">Response</div><div class="acard">
+      ${notes.map(n => `<div class="anote">${esc(n)}</div>`).join('')}</div></div>` : ''}
+  ${code.length ? `<div class="sec"><div class="sec-h">Probable implementation<span class="sp"></span>
+      <span class="cnt">${code.length}</span></div>
+      ${code.map((c, i) => `<details class="acode" ${i === 0 ? 'open' : ''}>
+        <summary>${esc(c[0])}</summary><pre>${esc(c[1])}</pre></details>`).join('')}</div>` : ''}
+  ${next.length ? `<div class="sec"><div class="sec-h">Next steps (safe)</div>
+      <ol class="astep">${next.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>` : ''}
+  ${signals.length ? `<div class="sec"><div class="sec-h">Signals</div>
+      <div class="asig">${signals.map(s => `<span>${esc(s)}</span>`).join('')}</div></div>` : ''}
+  <div class="sec"><div class="acard"><h4>Confidence</h4><p>${esc(a.confidence_reason || '')}</p>
+      ${a.risk_reason ? `<p style="margin-top:6px;color:var(--muted)">${esc(a.risk_reason)}</p>` : ''}</div></div>
+  <div class="afoot"><span>rule v${esc(a.version || 1)} · analyzed ${esc(ago(a.analyzed_at))}</span>
+    <span class="sp"></span><button class="mini" data-reanalyze="1">Re-analyze</button></div>`;
+}
+
+function paintDetail() {
+  const d = state.detail;
+  if (!d || d.id !== state.sel) return;
+  const s = d.status;
+  const sc = stClass(d);
+  $('#dStatus').textContent = d.error ? 'ERR' : (s || '···');
+  $('#dStatus').className = 'st ' + sc;
+  $('#dMethod').textContent = d.method;
+  $('#dMethod').className = 'm ' + d.method;
+  let host = '', path = d.url;
+  try { const u = new URL(d.url); host = u.host; path = u.pathname + u.search; } catch {}
+  $('#dUrl').innerHTML = `<span class="u-host">${esc(host)}</span>${esc(path)}`;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === state.tab));
+
+  const pane = $('#pane');
+  if (state.tab === 'analysis') {
+    pane.innerHTML = analysisHTML(d.analysis);
+  } else if (state.tab === 'overview') {
+    const m = d.meta || { status: 'open', done_steps: 0, progress: 0 };
+    const stt = m.status || 'open';
+    pane.innerHTML = `
+      ${d.error ? `<div class="errbox">${esc(d.error)}</div>` : ''}
+      <div class="meta">
+        <div class="kv"><span>Status</span><b style="color:${sc==='ok'?'#8effd3':sc==='rd'?'#ffb3be':'#dfe5f1'}">${d.error ? 'ERROR' : (s || '—')}</b></div>
+        <div class="kv"><span>Duration</span><b>${fmtDur(d.duration)}</b></div>
+        <div class="kv"><span>Size</span><b>${fmtSize(d.size)}</b></div>
+        <div class="kv"><span>Time</span><b>${fmtTime(d.ts)}</b></div>
+        <div class="kv" style="grid-column:span 2"><span>Content type</span><b>${esc(d.content_type || '—')}</b></div>
+        <div class="kv" style="grid-column:span 2"><span>URL</span><b>${esc(d.url)}</b></div>
+      </div>
+      <div class="wfbar" data-gowf="1">
+        ${wfDot({ wf_status: stt, wf_progress: m.progress || 0 })}
+        <div><b>Workflow</b><span class="s">${m.done_steps||0}/4 checks · ${wfL(stt)}</span></div>
+        <span class="chev">›</span>
+      </div>`;
+  } else if (state.tab === 'workflow') {
+    const m = d.meta || { status: 'open', steps: {}, progress: 0, actions: [], notes: '', done_steps: 0 };
+    const stt = m.status || 'open';
+    const pct = Math.round((m.progress || 0) * 100);
+    const labels = {
+      review: ['Review request', 'URL, method, headers'],
+      inspect: ['Inspect payload', 'Bodies, params, tokens'],
+      test: ['Test behaviour', 'Replay, tamper, compare'],
+      verify: ['Verify result', 'Confirm finding or close'],
+    };
+    const checks = Object.keys(labels).map(k => {
+      const on = !!m.steps[k];
+      return `<label class="chk${on ? ' on' : ''}">
+        <input type="checkbox" data-step="${k}" ${on ? 'checked' : ''}>
+        <span class="box">✓</span>
+        <span class="lbl">${labels[k][0]}<span class="hint">${labels[k][1]}</span></span>
+      </label>`;
+    }).join('');
+    const acts = (m.actions || []).slice().reverse().slice(0, 20).map(a => `
+      <div class="act"><span class="ad"></span><b>${esc(a.label)}</b>
+        ${a.detail ? `<span class="det">${esc(a.detail)}</span>` : ''}
+        <time>${fmtTime(a.ts)}</time></div>`).join('');
+    pane.innerHTML = `
+      <div class="wf-top">
+        <div class="ring" style="--p:${pct};--c:${wfC(stt)}"><span>${m.done_steps || 0}<small>/4</small></span></div>
+        <div><div class="wf-title">${wfL(stt)}</div>
+          <div class="wf-sub">${m.done_steps || 0} of 4 checks · updated ${ago(m.updated)}</div></div>
+      </div>
+      <div class="wf-status">
+        ${['open','doing','blocked','done'].map(x => `<button data-wf-status="${x}" class="${stt === x ? 'on' : ''}">${({open:'Open',doing:'Doing',blocked:'Blocked',done:'Done'})[x]}</button>`).join('')}
+      </div>
+      <div class="sec">
+        <div class="sec-h">Completion checklist<span class="sp"></span><span class="cnt">${m.done_steps || 0}/4</span></div>
+        <div class="checklist">${checks}</div>
+      </div>
+      <div class="sec">
+        <div class="sec-h">Observation<span class="sp"></span><span id="saveState" class="save-state">saved</span></div>
+        <textarea id="notes" class="notes" placeholder="What do you observe? Auth flow, leaked tokens, odd params, rate limits…">${esc(m.notes || '')}</textarea>
+      </div>
+      <div class="sec">
+        <div class="sec-h">Actions</div>
+        <div class="wf-actions">
+          <button data-act="replay" ${state.mode === 'agent' ? 'disabled title="Disabled in Agent mode"' : ''}>↻ Replay request</button>
+          <button data-act="block" ${state.mode === 'agent' ? 'disabled title="Disabled in Agent mode"' : ''}>⊘ Block URL</button>
+        </div>
+        ${state.mode === 'agent' ? '<div class="anote" style="margin-top:8px">Agent mode is read-only. Switch to Manual only if you need to replay or mutate.</div>' : ''}
+      </div>
+      <div class="sec">
+        <div class="sec-h">Activity<span class="sp"></span><span class="cnt">${(m.actions || []).length}</span></div>
+        ${acts ? `<div class="activity">${acts}</div>` : '<div class="none">No activity yet</div>'}
+      </div>`;
+  } else if (state.tab === 'request') {
+    pane.innerHTML = headerTable(d.request_headers, 'Request headers') +
+      `<div class="sec"><div class="sec-h">Request body<span class="sp"></span>
+        ${d.request_body ? '<button class="mini" data-copybody="req">copy</button>' : ''}</div>
+        ${bodyHTML(d.request_body, d.request_headers.map(x=>x[0]+': '+x[1]).join('\n'))}</div>`;
+  } else if (state.tab === 'response') {
+    pane.innerHTML = headerTable(d.response_headers, 'Response headers') +
+      `<div class="sec"><div class="sec-h">Response body<span class="sp"></span>
+        ${d.response_body ? '<button class="mini" data-copybody="res">copy</button>' : ''}</div>
+        ${bodyHTML(d.response_body, d.content_type)}</div>`;
+  } else {
+    const raw = `${d.method} ${d.url} HTTP/1.1\n` +
+      d.request_headers.map(([k,v]) => `${k}: ${v}`).join('\n') +
+      `\n\n${d.request_body || ''}\n\n--- response ---\n` +
+      (d.status ? `HTTP/1.1 ${d.status}\n` : '') +
+      d.response_headers.map(([k,v]) => `${k}: ${v}`).join('\n') +
+      `\n\n${d.response_body || ''}`;
+    pane.innerHTML = `<div class="sec"><div class="sec-h">Copy as<span class="sp"></span>
+      <button class="mini" data-copyraw="1">copy</button></div>
+      <div class="body">${esc(raw)}</div></div>`;
+  }
+}
+
+/* ---------- events ---------- */
+function connectSSE() {
+  let es;
+  try { es = new EventSource('/api/events'); } catch { setSSE(false); return; }
+  es.onopen = () => setSSE(true);
+  es.onerror = () => setSSE(false);
+  es.onmessage = (ev) => {
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.type === 'flow') {
+      upsertFlow(m.flow);
+    } else if (m.type === 'meta') {
+      const f = state.flows.find(x => x.id === m.id);
+      if (f) { f.wf_status = m.meta.status; f.wf_progress = m.meta.progress; f.wf_done = m.meta.done_steps; }
+      if (state.detail && state.detail.id === m.id) {
+        state.detail.meta = m.meta;
+        if (state.tab === 'workflow' && document.activeElement?.id !== 'notes') paintDetail();
+      }
+      renderList();
+      renderStats();
+    } else if (m.type === 'analysis') {
+      const f = state.flows.find(x => x.id === m.id);
+      if (f) { f.risk = m.risk; f.feature = m.feature; }
+      if (state.detail && state.detail.id === m.id && state.tab === 'analysis') loadDetail(m.id, true);
+      renderList();
+    } else if (m.type === 'analyzed') {
+      toast(`Analyzed ${m.count} flows` + (m.failed ? ` · ${m.failed} failed` : ''), m.failed ? 'error' : 'ok');
+    } else if (m.type === 'mode') {
+      // Ignore mode changes aimed at the MCP agent; the browser keeps its own.
+      if (m.client && m.client !== 'web') return;
+      state.mode = m.mode.mode;
+      applyMode();
+      if (state.detail) paintDetail();
+    } else if (m.type === 'status') {
+      state.status = m.status; renderStats();
+    } else if (m.type === 'clear') {
+      state.flows = []; if (state.sel) closeSheet(); renderList(); loadStatus();
+    } else if (m.type === 'delete') {
+      state.flows = state.flows.filter(f => f.id !== m.id);
+      if (state.sel === m.id) closeSheet();
+      renderList();
+    } else if (m.type === 'scope') {
+      state.scope = m.scope; renderScope();
+    } else if (m.type === 'rules') {
+      state.rules = m.rules; paintRules();
+    } else if (m.type === 'toast') {
+      toast(m.message, m.level === 'error' ? 'error' : 'ok');
+    }
+  };
+}
+
+/* ---------- rules ---------- */
+function paintRules() {
+  const el = $('#ruleList');
+  if (!state.rules.length) { el.innerHTML = '<div class="none" style="margin-bottom:10px">No rules yet</div>'; return; }
+  el.innerHTML = state.rules.map(r => `
+    <div class="rule">
+      <div class="rt2"><b>${esc(r.type.replaceAll('_',' '))}</b>
+        <span>${esc(r.method ? r.method + ' · ' : '')}${esc(r.pattern)}${r.key ? ' · ' + esc(r.key) + (r.value ? '=' + esc(r.value).slice(0,40) : '') : ''}</span></div>
+      <button data-delrule="${esc(r.id)}" title="Delete">✕</button>
+    </div>`).join('');
+  applyMode();
+}
+async function loadRules() {
+  const r = await api('/api/rules');
+  state.rules = r.rules || [];
+  paintRules();
+}function ruleTypeUI() {
+  const t = $('#rType').value;
+  const header = t.includes('header');
+  const body = t === 'replace_response_body';
+  $('#fKey').hidden = t === 'block_request';
+  $('#fVal').hidden = t === 'block_request';
+  $('#lKey').textContent = header ? 'Header name' : 'Regex to find';
+  $('#lVal').textContent = header ? 'Header value' : (body ? 'Replacement' : 'Value');
+  $('#rKey').placeholder = header ? 'X-Debug' : (body ? 'old text' : '');
+  $('#rValue').placeholder = header ? '1' : (body ? 'new text' : '');
+}
+
+/* ---------- actions ---------- */
+async function toggleProxy() {
+  const btn = $('#toggle'); btn.disabled = true;
+  try {
+    if (state.status.running) {
+      await api('/api/proxy/stop', { method: 'POST' });
+      toast('Proxy stopped');
+    } else {
+      const r = await api('/api/proxy/start', { method: 'POST', body: '{}' });
+      toast(r.message || 'Proxy started', 'ok');
+    }
+  } catch (e) { toast(e.message, 'error'); }
+  await loadStatus();
+  btn.disabled = false;
+}
+
+async function replayFlow() {
+  if (!state.sel) return;
+  if (state.mode === 'agent') { toast('Agent mode is read-only. Switch to Manual to replay.', 'error'); return; }
+  const btn = $('#replay'); btn.disabled = true; btn.textContent = '↻ Sending…';
+  try {
+    const r = await api('/api/replay/' + encodeURIComponent(state.sel), { method: 'POST', body: '{}' });
+    toast(r.message || 'Replayed', r.ok === false ? 'error' : 'ok');
+  } catch (e) { toast(e.message, 'error'); }
+  btn.disabled = state.mode === 'agent'; btn.textContent = '↻ Replay';
+}
+
+async function switchMode() {
+  const next = state.mode === 'agent' ? 'manual' : 'agent';
+  if (next === 'manual' && !confirm('Manual mode enables replay, blocking, rules and deletion. Only use it inside the declared VDP scope. Switch?')) return;
+  try {
+    const r = await api('/api/mode', { method: 'POST', body: JSON.stringify({ mode: next }) });
+    state.mode = r.mode.mode;
+    applyMode();
+    if (state.detail) paintDetail();
+    toast(next === 'agent' ? 'Agent mode — read-only' : 'Manual mode — mutation enabled', next === 'agent' ? 'ok' : '');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function analyzeAllFlows() {
+  const btn = $('#analyzeAll');
+  btn.disabled = true; const old = btn.textContent; btn.textContent = 'Analyzing…';
+  try {
+    const r = await api('/api/analyze', { method: 'POST', body: '{}' });
+    toast(`Analyzed ${r.analyzed}/${r.total} flows` + (r.failed ? ` · ${r.failed} failed` : ''), r.failed ? 'error' : 'ok');
+    await loadFlows();
+    if (state.sel) await loadDetail(state.sel, true);
+  } catch (e) { toast(e.message, 'error'); }
+  btn.disabled = false; btn.textContent = old;
+}
+
+async function reanalyzeFlow() {
+  if (!state.sel) return;
+  try {
+    const r = await api('/api/analyze/' + encodeURIComponent(state.sel), { method: 'POST', body: '{}' });
+    if (state.detail) { state.detail.analysis = r.analysis; paintDetail(); }
+    toast('Analysis refreshed', 'ok');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+/* ---------- wiring ---------- */
+$('#q').addEventListener('input', (e) => { state.filter.q = e.target.value; renderList(); });
+$('#methods').addEventListener('click', (e) => {
+  const b = e.target.closest('.chip'); if (!b) return;
+  document.querySelectorAll('#methods .chip').forEach(c => c.classList.toggle('active', c === b));
+  state.filter.method = b.dataset.method; renderList();
+});
+$('#status').addEventListener('change', (e) => { state.filter.status = e.target.value; renderList(); });
+$('#wf').addEventListener('change', (e) => { state.filter.wf = e.target.value; renderList(); });
+$('#group').addEventListener('click', (e) => {
+  const r = e.target.closest('.row'); if (r) openFlow(r.dataset.id);
+});
+$('#toggle').addEventListener('click', toggleProxy);
+$('#modeBtn').addEventListener('click', switchMode);
+$('#modeSwitch').addEventListener('click', switchMode);
+$('#analyzeAll').addEventListener('click', analyzeAllFlows);
+$('#pause').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/capture', { method: 'POST', body: JSON.stringify({ enabled: state.status.capture === false }) });
+    toast(r.capture ? 'Capture resumed' : 'Capture paused');
+    await loadStatus();
+  } catch (e) { toast(e.message, 'error'); }
+});
+$('#clear')?.addEventListener('click', async () => {
+  if (!state.flows.length) return;
+  if (!confirm('Clear all captured flows?')) return;
+  try {
+    await api('/api/flows', { method: 'DELETE' });
+    state.flows = [];
+    closeSheet();
+    renderList();
+    await loadStatus();
+    toast('Traffic cleared');
+  } catch (e) { toast(e.message, 'error'); }
+});
+document.querySelector('#helpBtn').addEventListener('click', () => $('#helpModal').classList.add('open'));
+$('#closeHelp').addEventListener('click', () => $('#helpModal').classList.remove('open'));
+$('#rulesBtn').addEventListener('click', async () => { await loadRules(); $('#rulesModal').classList.add('open'); });
+$('#scopeBtn').addEventListener('click', async () => {
+  try { state.scope = await api('/api/scope'); } catch {}
+  const s = state.scope || {};
+  $('#scEnabled').value = s.enabled === false ? '0' : '1';
+  $('#scHosts').value = (s.hosts || []).join('\n');
+  $('#scH1').value = s.h1 || '';
+  $('#scopeModal').classList.add('open');
+});
+$('#closeScope').addEventListener('click', () => $('#scopeModal').classList.remove('open'));
+$('#saveScope').addEventListener('click', async () => {
+  const body = {
+    enabled: $('#scEnabled').value === '1',
+    hosts: $('#scHosts').value.split('\n').map(x => x.trim()).filter(Boolean),
+    h1: $('#scH1').value.trim(),
+  };
+  try {
+    const r = await api('/api/scope', { method: 'POST', body: JSON.stringify(body) });
+    state.scope = r.scope; renderScope();
+    $('#scopeModal').classList.remove('open');
+    toast('Scope saved', 'ok');
+  } catch (e) { toast(e.message, 'error'); }
+});
+$('#closeRules').addEventListener('click', () => $('#rulesModal').classList.remove('open'));
+$('#rType').addEventListener('change', ruleTypeUI);
+$('#addRule').addEventListener('click', async () => {
+  const body = {
+    type: $('#rType').value,
+    pattern: $('#rPattern').value || '.*',
+    method: $('#rMethod').value || '',
+    key: $('#rKey').value || '',
+    value: $('#rValue').value || '',
+  };
+  try { await api('/api/rules', { method: 'POST', body: JSON.stringify(body) }); await loadRules(); toast('Rule added', 'ok');
+    $('#rPattern').value = $('#rMethod').value = $('#rKey').value = $('#rValue').value = '';
+  } catch (e) { toast(e.message, 'error'); }
+});
+$('#ruleList').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-delrule]'); if (!b) return;
+  try { await api('/api/rules/' + b.dataset.delrule, { method: 'DELETE' }); await loadRules(); toast('Rule removed'); }
+  catch (err) { toast(err.message, 'error'); }
+});
+$('#closeSheet').addEventListener('click', closeSheet);
+$('#scrim').addEventListener('click', closeSheet);
+$('#tabs').addEventListener('click', (e) => {
+  const t = e.target.closest('.tab'); if (!t) return;
+  state.tab = t.dataset.tab; paintDetail();
+});
+$('#replay').addEventListener('click', replayFlow);
+$('#copyUrl').addEventListener('click', () => state.detail && copy(state.detail.url));
+$('#del').addEventListener('click', async () => {
+  if (!state.sel) return;
+  try { await api('/api/flows/' + encodeURIComponent(state.sel), { method: 'DELETE' }); toast('Flow deleted'); }
+  catch (e) { toast(e.message, 'error'); }
+});
+$('#pane').addEventListener('click', async (e) => {
+  if (!state.detail) return;
+  const d = state.detail;
+  if (e.target.closest('[data-reanalyze]')) { return reanalyzeFlow(); }
+  if (e.target.closest('[data-gowf]')) { state.tab = 'workflow'; paintDetail(); return; }
+  const sb = e.target.closest('[data-wf-status]');
+  if (sb) { await patchMeta(d.id, { status: sb.dataset.wfStatus }); return; }
+  const act = e.target.closest('[data-act]');
+  if (act) {
+    if (act.dataset.act === 'replay') return replayFlow();
+    if (act.dataset.act === 'block') {
+      try {
+        const r = await api('/api/flows/' + encodeURIComponent(d.id) + '/block', { method: 'POST', body: '{}' });
+        toast(r.message || 'Block rule added', r.ok === false ? 'error' : 'ok');
+        loadStatus();
+      } catch (err) { toast(err.message, 'error'); }
+      return;
+    }
+  }
+  const c = e.target.closest('[data-copybody],[data-copyraw],[data-copyheaders]');
+  if (!c) return;
+  if (c.dataset.copybody === 'req') copy(d.request_body || '');
+  else if (c.dataset.copybody === 'res') copy(d.response_body || '');
+  else if (c.dataset.copyraw) {
+    const raw = `${d.method} ${d.url} HTTP/1.1\n` +
+      d.request_headers.map(([k,v]) => `${k}: ${v}`).join('\n') +
+      `\n\n${d.request_body || ''}\n\n--- response ---\n` +
+      (d.status ? `HTTP/1.1 ${d.status}\n` : '') +
+      d.response_headers.map(([k,v]) => `${k}: ${v}`).join('\n') +
+      `\n\n${d.response_body || ''}`;
+    copy(raw);
+  }
+  else if (c.dataset.copyheaders === 'Request headers') copy(d.request_headers.map(([k,v])=>`${k}: ${v}`).join('\n'));
+  else if (c.dataset.copyheaders === 'Response headers') copy(d.response_headers.map(([k,v])=>`${k}: ${v}`).join('\n'));
+});
+
+$('#pane').addEventListener('change', async (e) => {
+  const cb = e.target.closest('input[data-step]');
+  if (!cb || !state.detail) return;
+  const key = cb.dataset.step;
+  const m = state.detail.meta || { steps: {} };
+  const steps = { ...(m.steps || {}), [key]: cb.checked };
+  const done = Object.values(steps).filter(Boolean).length;
+  m.steps = steps; m.done_steps = done; m.progress = done / 4;
+  if (done === 4) m.status = 'done';
+  else if (m.status === 'done') m.status = 'doing';
+  paintDetail();
+  await patchMeta(state.detail.id, { steps: { [key]: cb.checked } });
+});
+
+$('#pane').addEventListener('input', (e) => {
+  if (e.target.id !== 'notes' || !state.detail) return;
+  const s = $('#saveState');
+  if (s) { s.textContent = 'editing…'; s.className = 'save-state'; }
+  clearTimeout(state.notesTimer);
+  state.notesTimer = setTimeout(async () => {
+    if (!state.detail) return;
+    if (s) s.textContent = 'saving…';
+    try {
+      await api('/api/meta/' + encodeURIComponent(state.detail.id), { method: 'POST', body: JSON.stringify({ notes: $('#notes')?.value ?? '' }) });
+      if (s) { s.textContent = 'saved'; s.className = 'save-state ok'; }
+    } catch (err) {
+      if (s) { s.textContent = 'save failed'; s.className = 'save-state'; }
+      toast(err.message, 'error');
+    }
+  }, 550);
+});
+
+async function patchMeta(id, patch) {
+  try {
+    const m = await api('/api/meta/' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify(patch) });
+    if (state.detail && state.detail.id === id) {
+      state.detail.meta = m;
+      if (state.tab === 'workflow') paintDetail();
+    }
+    const f = state.flows.find(x => x.id === id);
+    if (f) { f.wf_status = m.status; f.wf_progress = m.progress; f.wf_done = m.done_steps; }
+    renderList(); renderStats();
+  } catch (e) { toast(e.message, 'error'); }
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key === '/' && !/input|textarea|select/i.test(document.activeElement.tagName)) { e.preventDefault(); $('#q').focus(); }
+  if (e.key === 'Escape') { closeSheet(); $('#rulesModal').classList.remove('open'); $('#helpModal').classList.remove('open'); $('#scopeModal').classList.remove('open'); }
+});
+
+/* ---------- boot ---------- */
+(async function boot() {
+  ruleTypeUI();
+  await loadStatus();
+  await loadFlows();
+  connectSSE();
+  setInterval(loadStatus, 12000);
+  if (location.hash.length > 2) openFlow(location.hash.slice(1));
+})();
+</script>
+</body>
+</html>

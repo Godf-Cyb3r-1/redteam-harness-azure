@@ -1,0 +1,721 @@
+"""Configuration model + loader for the standalone RedTeam Harness.
+
+Every target added by the operator is treated as covered by an always-signed Statement
+of Work — there is no per-target authorization flag or reference to maintain. Agent
+spawning, probing, findings and reporting are driven by the configured live LLM.
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+
+TARGET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ALLOWED_SCHEMES = ("http", "https")
+TARGET_KINDS = ("web", "api", "domain", "wildcard", "ip", "cidr", "ip_range")
+TARGET_KIND_ALIASES = {
+    "url": "web", "website": "web", "http": "web", "https": "web",
+    "host": "domain", "hostname": "domain", "subdomain": "domain",
+    "range": "ip_range", "iprange": "ip_range", "ip-range": "ip_range",
+    "network": "cidr", "subnet": "cidr",
+}
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+AUTHORIZATION_BASIS = "Signed SoW (auto-applied)"
+KEY_REQUIRED_PROVIDERS = frozenset({"openai", "opencode-go", "openai-compatible", "anthropic"})
+EXTRA_MCP_SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+RESERVED_EXTRA_MCP_SERVERS = frozenset({"cybersecurity-tool-enforcer"})
+
+
+class ConfigError(Exception):
+    """Raised when config.yaml cannot be loaded or fails validation."""
+
+
+def normalize_target_url(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("url is required")
+    if any(ch.isspace() for ch in raw) or "\\" in raw:
+        raise ValueError("url must not contain whitespace or backslashes")
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in ALLOWED_SCHEMES:
+        raise ValueError("url must use http:// or https://")
+    if parts.username or parts.password:
+        raise ValueError("url must not contain embedded credentials")
+    if not parts.hostname:
+        raise ValueError("url must include a hostname")
+    if parts.fragment:
+        raw = raw.split("#", 1)[0]
+        parts = urlsplit(raw)
+    port = parts.port  # raises ValueError for malformed ports
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("url port is out of range")
+    path = parts.path or "/"
+    if ".." in path.split("/") or any(ord(c) < 32 for c in path):
+        raise ValueError("url path is not allowed")
+    netloc = parts.hostname.lower()
+    if ":" in netloc and not netloc.startswith("["):
+        netloc = f"[{netloc}]"
+    if port is not None:
+        default = 443 if parts.scheme.lower() == "https" else 80
+        if port != default:
+            netloc = f"{netloc}:{port}"
+    return urlunsplit((parts.scheme.lower(), netloc, path, parts.query, ""))
+
+
+def _normalize_hostname(raw: str) -> str:
+    s = str(raw or "").strip().lower().rstrip(".")
+    if not s:
+        raise ValueError("hostname is required")
+    if len(s) > 253:
+        raise ValueError("hostname is too long")
+    labels = s.split(".")
+    if any(not _HOST_LABEL_RE.match(label) for label in labels):
+        raise ValueError("invalid hostname")
+    return s
+
+
+def _normalize_domain(raw: str) -> str:
+    s = str(raw or "").strip()
+    if "://" in s:
+        parts = urlsplit(s)
+        if parts.username or parts.password:
+            raise ValueError("domain target must not contain embedded credentials")
+        if parts.port is not None or parts.path not in ("", "/") or parts.query or parts.fragment:
+            raise ValueError("domain target must be a bare hostname")
+        s = parts.hostname or ""
+    if any(ch.isspace() for ch in s) or "\\" in s:
+        raise ValueError("domain target must not contain whitespace or backslashes")
+    if s.startswith("*."):
+        raise ValueError("use kind 'wildcard' for wildcard targets")
+    if "/" in s or ":" in s:
+        raise ValueError("domain target must be a bare hostname")
+    try:
+        ipaddress.ip_address(s.strip("[]"))
+        raise ValueError("domain target must be a hostname, not an IP address")
+    except ValueError as exc:
+        if "must be a hostname" in str(exc):
+            raise
+    return _normalize_hostname(s)
+
+
+def _normalize_wildcard(raw: str) -> str:
+    s = str(raw or "").strip()
+    if "://" in s:
+        parts = urlsplit(s)
+        if parts.username or parts.password:
+            raise ValueError("wildcard target must not contain embedded credentials")
+        if parts.port is not None or parts.path not in ("", "/") or parts.query or parts.fragment:
+            raise ValueError("wildcard target must look like *.example.com")
+        s = parts.hostname or ""
+    if any(ch.isspace() for ch in s) or "\\" in s or "/" in s or ":" in s:
+        raise ValueError("wildcard target must look like *.example.com")
+    s = s.lower().rstrip(".")
+    if s.startswith("*."):
+        base = s[2:]
+    elif s.startswith("*"):
+        raise ValueError("wildcard target must look like *.example.com")
+    else:
+        base = s
+    base = _normalize_hostname(base)
+    try:
+        ipaddress.ip_address(base)
+        raise ValueError("wildcard target must be a domain, not an IP address")
+    except ValueError as exc:
+        if "must be a domain" in str(exc):
+            raise
+    return f"*.{base}"
+
+
+def _normalize_ip(raw: str) -> str:
+    s = str(raw or "").strip()
+    if "://" in s:
+        parts = urlsplit(s)
+        s = parts.hostname or ""
+    s = s.strip("[]")
+    return str(ipaddress.ip_address(s))
+
+
+def _normalize_cidr(raw: str) -> str:
+    s = str(raw or "").strip()
+    if "/" not in s:
+        raise ValueError("CIDR target must include a prefix length (for example 10.0.0.0/24)")
+    return str(ipaddress.ip_network(s, strict=False))
+
+
+def _normalize_ip_range(raw: str) -> str:
+    s = str(raw or "").strip()
+    if "://" in s or "-" not in s:
+        raise ValueError("IP range target must look like 192.168.1.10-192.168.1.50")
+    left, right = (part.strip() for part in s.split("-", 1))
+    start = ipaddress.ip_address(left)
+    if start.version == 4 and right.isdigit() and "." not in right:
+        octets = left.split(".")
+        end = ipaddress.ip_address(".".join([*octets[:3], right]))
+    else:
+        end = ipaddress.ip_address(right)
+    if start.version != end.version:
+        raise ValueError("IP range endpoints must use the same address family")
+    if int(end) < int(start):
+        raise ValueError("IP range end must be greater than or equal to start")
+    return f"{start}-{end}"
+
+
+def infer_target_kind(raw: str) -> str:
+    """Infer a target kind from a URL, hostname, wildcard, IP, CIDR or IP range."""
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("target is required")
+    if any(ch.isspace() for ch in s) or "\\" in s:
+        raise ValueError("target must not contain whitespace or backslashes")
+    if "://" in s:
+        parts = urlsplit(s)
+        host = (parts.hostname or "").strip().lower()
+        if host.startswith("*."):
+            return "wildcard"
+        return "web"
+    if s.startswith("*."):
+        return "wildcard"
+    try:
+        if "/" in s:
+            ipaddress.ip_network(s, strict=False)
+            return "cidr"
+        ipaddress.ip_address(s.strip("[]"))
+        return "ip"
+    except ValueError:
+        pass
+    if "-" in s:
+        try:
+            _normalize_ip_range(s)
+            return "ip_range"
+        except ValueError:
+            pass
+    _normalize_domain(s)
+    return "domain"
+
+
+def normalize_target_value(raw: str, kind: str = "auto") -> str:
+    """Validate and normalize any supported target value for its kind."""
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("target is required")
+    k = str(kind or "auto").strip().lower()
+    k = TARGET_KIND_ALIASES.get(k, k)
+    if k in ("", "auto"):
+        k = infer_target_kind(s)
+    if k in ("web", "api"):
+        return normalize_target_url(s)
+    if k == "domain":
+        return _normalize_domain(s)
+    if k == "wildcard":
+        return _normalize_wildcard(s)
+    if k == "ip":
+        return _normalize_ip(s)
+    if k == "cidr":
+        return _normalize_cidr(s)
+    if k == "ip_range":
+        return _normalize_ip_range(s)
+    raise ValueError(f"kind must be one of: {', '.join(TARGET_KINDS)}")
+
+
+def suggest_target_id(raw: str) -> str:
+    """Generate a stable target id from a target value."""
+    s = str(raw or "").strip().lower()
+    if "://" in s:
+        parts = urlsplit(s)
+        base = parts.hostname or s
+        path = parts.path.strip("/")
+        if path:
+            base = f"{base}-{path}"
+    elif s.startswith("*."):
+        base = f"wildcard-{s[2:]}"
+    else:
+        base = s
+    cleaned = re.sub(r"[^a-z0-9_.-]+", "-", base).strip("-._")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f"target-{cleaned}".strip("-._")
+    cleaned = cleaned[:56].rstrip("-._")
+    return cleaned or "target"
+
+
+class TargetConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    kind: str = "web"
+    url: str
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_spec(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if "value" in d and "url" not in d:
+            d["url"] = d.pop("value")
+        raw_kind = d.get("kind", "web")
+        kind = str(raw_kind if raw_kind is not None else "web").strip().lower()
+        kind = TARGET_KIND_ALIASES.get(kind, kind)
+        raw_url = str(d.get("url") or "").strip()
+        if kind in ("", "auto"):
+            kind = infer_target_kind(raw_url)
+        if kind not in TARGET_KINDS:
+            raise ValueError(f"kind must be one of: {', '.join(TARGET_KINDS)}")
+        if raw_url:
+            d["url"] = normalize_target_value(raw_url, kind)
+        d["kind"] = kind
+        return d
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, v: str) -> str:
+        s = str(v or "").strip()
+        if not TARGET_ID_RE.match(s):
+            raise ValueError("id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+        return s
+
+    @field_validator("kind")
+    @classmethod
+    def _check_kind(cls, v: str) -> str:
+        s = str(v or "web").strip().lower()
+        if s not in TARGET_KINDS:
+            raise ValueError(f"kind must be one of: {', '.join(TARGET_KINDS)}")
+        return s
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        return str(v or "").strip()
+
+    @field_validator("description")
+    @classmethod
+    def _trim(cls, v: str) -> str:
+        return str(v or "").strip()
+
+    @field_validator("tags")
+    @classmethod
+    def _tags(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for t in v or []:
+            s = str(t).strip()
+            if s and s not in out:
+                out.append(s)
+        return out[:20]
+
+    @property
+    def is_url(self) -> bool:
+        return "://" in self.url
+
+    @property
+    def host(self) -> str:
+        if self.is_url:
+            host = urlsplit(self.url).hostname or ""
+        else:
+            host = self.url
+        host = host.strip().lower().rstrip(".")
+        if host.startswith("*."):
+            return host[2:]
+        return host
+
+    @property
+    def origin(self) -> str:
+        if self.is_url:
+            parts = urlsplit(self.url)
+            return f"{parts.scheme}://{parts.netloc}"
+        return self.url
+
+    @property
+    def base_path(self) -> str:
+        if self.is_url:
+            return urlsplit(self.url).path or "/"
+        return "/"
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "url": self.url,
+            "host": self.host,
+            "origin": self.origin,
+            "description": self.description,
+            "tags": self.tags,
+            "authorizationBasis": AUTHORIZATION_BASIS,
+        }
+
+
+class LLMConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = "opencode-go"
+    baseUrl: str = "https://opencode.ai/zen/go/v1"
+    model: str = "deepseek-v4.1-flash"
+    apiKeyFile: str = "secrets/llm.key"
+    apiKeyEnv: str = "REDTEAM_LLM_API_KEY"
+    timeoutSeconds: float = Field(default=120.0, ge=5.0, le=600.0)
+    maxRetries: int = Field(default=2, ge=0, le=5)
+    retryBackoffSeconds: float = Field(default=1.0, ge=0.0, le=30.0)
+
+    @field_validator("maxRetries", mode="before")
+    @classmethod
+    def _strict_retries(cls, v: Any) -> Any:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError("must be an integer")
+        return v
+
+    @field_validator("provider")
+    @classmethod
+    def _provider(cls, v: str) -> str:
+        s = str(v or "ollama").strip().lower()
+        if s not in {"openai", "opencode-go", "openai-compatible", "anthropic", "ollama", "codex"}:
+            raise ValueError("provider must be openai, opencode-go, openai-compatible, anthropic, ollama or codex")
+        return s
+
+    @field_validator("baseUrl")
+    @classmethod
+    def _base_url(cls, v: str) -> str:
+        return str(v or "").strip().rstrip("/")
+
+    @field_validator("model")
+    @classmethod
+    def _model(cls, v: str) -> str:
+        return str(v or "").strip()
+
+    @model_validator(mode="after")
+    def _provider_requirements(self) -> "LLMConfig":
+        if self.provider == "codex":
+            # Codex CLI uses its own authenticated session; model and baseUrl are optional.
+            return self
+        p = urlsplit(self.baseUrl)
+        if p.scheme not in ("http", "https") or not p.hostname:
+            raise ValueError("llm.baseUrl must be an http(s) URL")
+        if not self.model:
+            raise ValueError("llm.model is required")
+        return self
+
+
+class ExtraMcpServerConfig(BaseModel):
+    """One optional stdio MCP server exposed to agents alongside tool-enforcer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: str
+    env: dict[str, str] = Field(default_factory=dict)
+    timeoutSeconds: float = Field(default=60.0, ge=5.0, le=600.0)
+
+    @field_validator("command", mode="before")
+    @classmethod
+    def _command(cls, v: Any) -> str:
+        if not isinstance(v, str):
+            raise ValueError("must be a string")
+        text = v.strip()
+        if not text:
+            raise ValueError("command must not be empty")
+        if any(ch in text for ch in ("\n", "\r", "\x00")):
+            raise ValueError("command must not contain control characters")
+        return text
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _env(cls, v: Any) -> dict[str, str]:
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("must be a mapping of environment variables")
+        out: dict[str, str] = {}
+        for key, value in v.items():
+            if not isinstance(key, str) or not ENV_VAR_NAME_RE.match(key.strip()):
+                raise ValueError("env keys must be valid environment variable names")
+            if not isinstance(value, str):
+                raise ValueError("env values must be strings")
+            if "\x00" in value:
+                raise ValueError("env values must not contain NUL bytes")
+            out[key.strip()] = value
+        return out
+
+    @field_validator("timeoutSeconds", mode="before")
+    @classmethod
+    def _timeout(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("must be a number")
+        return v
+
+
+class EngineConfig(BaseModel):
+    """Runtime limits and coverage self-evaluation settings for the agent engine."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    maxStepsPerAgent: int = Field(default=40, ge=3, le=200)
+    maxAgentsPerTarget: int = Field(default=256, ge=1, le=1000)
+    maxParallelAgents: int = Field(default=8, ge=1, le=32)
+    maxDepth: int = Field(default=3, ge=1, le=8)
+    coverageReview: bool = True
+    maxCoverageRounds: int = Field(default=8, ge=0, le=20)
+    maxGapAgentsPerRound: int = Field(default=4, ge=1, le=8)
+    sandboxBackend: Literal["docker", "instabox", "local"] = "docker"
+    instaboxMachine: str = ""
+    instaboxAccount: str = ""
+    instaboxScript: str = ""
+    mitmStudioMcpCommand: str = ""
+    mitmStudioUrl: str = ""
+    extraMcpServers: dict[str, ExtraMcpServerConfig] = Field(default_factory=dict)
+
+    @field_validator("maxStepsPerAgent", "maxAgentsPerTarget", "maxParallelAgents", "maxDepth",
+                     "maxCoverageRounds", "maxGapAgentsPerRound", mode="before")
+    @classmethod
+    def _strict_int(cls, v: Any) -> Any:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError("must be an integer")
+        return v
+
+    @field_validator("instaboxMachine", "instaboxAccount", "instaboxScript",
+                     "mitmStudioMcpCommand", "mitmStudioUrl", mode="before")
+    @classmethod
+    def _strip_machine(cls, v: Any) -> Any:
+        if v is None:
+            return ""
+        if not isinstance(v, str):
+            raise ValueError("must be a string")
+        return v.strip()
+
+    @field_validator("extraMcpServers", mode="before")
+    @classmethod
+    def _extra_mcp_map(cls, v: Any) -> Any:
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("extraMcpServers must be a mapping of server name to configuration")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_backend(self) -> "EngineConfig":
+        for name in self.extraMcpServers:
+            if not isinstance(name, str) or not EXTRA_MCP_SERVER_NAME_RE.match(name):
+                raise ValueError(
+                    "extraMcpServers names must match ^[a-z0-9][a-z0-9_-]{0,39}$"
+                )
+            if name in RESERVED_EXTRA_MCP_SERVERS:
+                raise ValueError(f"extraMcpServers name '{name}' is reserved")
+        if self.sandboxBackend == "instabox":
+            if not self.instaboxMachine:
+                raise ValueError("instaboxMachine is required when sandboxBackend is 'instabox'")
+            raw_machine = self.instaboxMachine.strip()
+            has_account = ":" in raw_machine or len(raw_machine.split()) == 2
+            if not has_account and not self.instaboxAccount:
+                raise ValueError(
+                    "Set instaboxAccount (or use 'account:machine' in instaboxMachine) "
+                    "when sandboxBackend is 'instabox'"
+                )
+        return self
+
+    def effective_extra_mcp_servers(self) -> dict[str, dict[str, Any]]:
+        """Return the active extra MCP servers, including the legacy MITM Studio fields."""
+        servers: dict[str, dict[str, Any]] = {
+            name: {
+                "command": srv.command,
+                "env": dict(srv.env),
+                "timeoutSeconds": float(srv.timeoutSeconds),
+            }
+            for name, srv in self.extraMcpServers.items()
+        }
+        legacy_command = self.mitmStudioMcpCommand.strip()
+        legacy_url = self.mitmStudioUrl.strip()
+        if legacy_command and "mitm-studio" not in servers:
+            servers["mitm-studio"] = {
+                "command": legacy_command,
+                "env": {"MITM_STUDIO_URL": legacy_url} if legacy_url else {},
+                "timeoutSeconds": 60.0,
+            }
+        elif legacy_url and "mitm-studio" in servers:
+            servers["mitm-studio"]["env"].setdefault("MITM_STUDIO_URL", legacy_url)
+        return servers
+
+
+class ReportingConfig(BaseModel):
+    """Per-finding vulnerability reports, ProofFrame screenshots and PDF export."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    proofframeServer: str = "proofframe"
+    chromiumPath: str = ""
+    browserProxy: str = ""
+    browserUserAgent: str = ""
+    captureTimeoutSeconds: float = Field(default=45.0, ge=5.0, le=180.0)
+    maxTokens: int = Field(default=6000, ge=1000, le=32000)
+
+    @field_validator("proofframeServer", "chromiumPath", "browserProxy", "browserUserAgent", mode="before")
+    @classmethod
+    def _text(cls, v: Any) -> Any:
+        if v is None:
+            return ""
+        if not isinstance(v, str):
+            raise ValueError("must be a string")
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError("must not contain control characters")
+        return v.strip()
+
+    @field_validator("captureTimeoutSeconds", mode="before")
+    @classmethod
+    def _timeout(cls, v: Any) -> Any:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("must be a number")
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError("must be a finite number")
+        return float(v)
+
+    @field_validator("maxTokens", mode="before")
+    @classmethod
+    def _max_tokens(cls, v: Any) -> Any:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError("must be an integer")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_reporting(self) -> "ReportingConfig":
+        if self.proofframeServer and not EXTRA_MCP_SERVER_NAME_RE.match(self.proofframeServer):
+            raise ValueError("proofframeServer must match ^[a-z0-9][a-z0-9_-]{0,39}$ or be blank")
+        if self.browserProxy and any(ch.isspace() for ch in self.browserProxy):
+            raise ValueError("browserProxy must not contain whitespace")
+        return self
+
+
+class AppConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = 1
+    name: str = "RedTeam Harness"
+    phase: int = 1
+    dataDir: str = "./data"
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    engine: EngineConfig = Field(default_factory=EngineConfig)
+    reporting: ReportingConfig = Field(default_factory=ReportingConfig)
+    targets: list[TargetConfig] = Field(default_factory=list)
+
+    _base_dir: Path = PrivateAttr(default_factory=lambda: Path.cwd())
+    _source_path: Path | None = PrivateAttr(default=None)
+
+    @property
+    def base_dir(self) -> Path:
+        return self._base_dir
+
+    @property
+    def source_path(self) -> Path | None:
+        return self._source_path
+
+    def data_path(self) -> Path:
+        p = Path(self.dataDir).expanduser()
+        return p if p.is_absolute() else (self._base_dir / p).resolve()
+
+    def db_path(self) -> Path:
+        return self.data_path() / "redteam.db"
+
+    def resolve_path(self, value: str | Path) -> Path:
+        p = Path(value).expanduser()
+        return p if p.is_absolute() else (self._base_dir / p).resolve()
+
+    def target(self, target_id: str) -> TargetConfig | None:
+        return next((t for t in self.targets if t.id == target_id), None)
+
+    def llm_api_key(self) -> str | None:
+        """Resolve the write-only LLM key from its file or environment."""
+        key_file = (self.llm.apiKeyFile or "").strip()
+        if key_file:
+            path = self.resolve_path(key_file)
+            try:
+                if path.is_file():
+                    value = path.read_text(encoding="utf-8").strip()
+                    if value:
+                        return value
+            except OSError:
+                pass
+        env = (self.llm.apiKeyEnv or "").strip()
+        if env:
+            value = os.environ.get(env, "").strip()
+            if value:
+                return value
+        return None
+
+    def llm_public(self) -> dict[str, Any]:
+        key = self.llm_api_key()
+        provider = self.llm.provider
+        key_required = provider in KEY_REQUIRED_PROVIDERS
+        key_present = bool(key)
+        if provider == "codex":
+            configured = shutil.which("codex") is not None
+        elif key_required:
+            configured = key_present
+        else:
+            configured = True  # keyless local provider (Ollama)
+        return {
+            "provider": provider,
+            "baseUrl": self.llm.baseUrl,
+            "model": self.llm.model,
+            "apiKeyFile": self.llm.apiKeyFile,
+            "apiKeyEnv": self.llm.apiKeyEnv,
+            "timeoutSeconds": self.llm.timeoutSeconds,
+            "maxRetries": self.llm.maxRetries,
+            "retryBackoffSeconds": self.llm.retryBackoffSeconds,
+            "configured": configured,
+            "keyRequired": key_required,
+            "keyPresent": key_present,
+        }
+
+    def public_config(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "name": self.name,
+            "phase": self.phase,
+            "authorizationBasis": AUTHORIZATION_BASIS,
+            "llm": self.llm_public(),
+            "engine": self.engine.model_dump(),
+            "reporting": self.reporting.model_dump(),
+            "targets": [t.public_dict() for t in self.targets],
+        }
+
+    def redacted(self) -> dict[str, Any]:
+        """Alias used by CLI/validate: never contains secret values."""
+        return self.public_config()
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ConfigError(f"cannot read config {path}: {exc}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"config {path} must be a YAML mapping")
+    return raw
+
+
+def load_config(path: str | Path | None = None, *, data: dict[str, Any] | None = None,
+                base_dir: Path | None = None) -> AppConfig:
+    source_path: Path | None = None
+    if data is not None:
+        raw = dict(data)
+        root = base_dir or Path.cwd()
+    else:
+        if path is None:
+            path = Path(__file__).resolve().parents[1] / "config.yaml"
+        source_path = Path(path).expanduser().resolve()
+        raw = _read_yaml(source_path)
+        root = base_dir or source_path.parent
+    try:
+        cfg = AppConfig.model_validate(raw)
+    except Exception as exc:  # pydantic ValidationError -> clean ConfigError
+        raise ConfigError(str(exc)) from exc
+    cfg._base_dir = root.resolve()
+    cfg._source_path = source_path
+    return cfg

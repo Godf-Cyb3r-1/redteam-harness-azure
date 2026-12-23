@@ -1,0 +1,443 @@
+"""Config validation, signed-SoW defaults, LLM defaults and secret redaction checks."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.config import (
+    AUTHORIZATION_BASIS,
+    ConfigError,
+    EngineConfig,
+    LLMConfig,
+    ReportingConfig,
+    TargetConfig,
+    infer_target_kind,
+    load_config,
+    normalize_target_url,
+    normalize_target_value,
+    suggest_target_id,
+)
+from conftest import base_config_data, target_payload, write_config
+
+
+def test_target_needs_no_authorization_fields(tmp_path: Path):
+    cfg = load_config(write_config(tmp_path, targets=[target_payload("lab", "http://127.0.0.1:8080/")]))
+    target = cfg.target("lab")
+    assert target is not None
+    public = target.public_dict()
+    assert public["id"] == "lab" and public["url"] == "http://127.0.0.1:8080/"
+    assert public["authorizationBasis"] == AUTHORIZATION_BASIS == "Signed SoW (auto-applied)"
+    assert "authorized" not in public and "authorizationRef" not in public and "scope" not in public
+    assert cfg.public_config()["authorizationBasis"] == AUTHORIZATION_BASIS
+
+
+def test_target_rejects_legacy_authorization_and_override_fields(tmp_path: Path):
+    for extra in (
+        {"authorized": True},
+        {"authorizationRef": "OLD-1"},
+        {"scope": {"includePaths": ["/"]}},
+        {"requestBudget": 10},
+        {"rateLimitRps": 1.0},
+        {"timeoutSeconds": 5.0},
+    ):
+        payload = target_payload("lab", "http://127.0.0.1:8080/")
+        payload.update(extra)
+        with pytest.raises(ConfigError):
+            load_config(write_config(tmp_path, targets=[payload]))
+
+
+def test_target_url_normalisation_and_rejections(tmp_path: Path):
+    assert normalize_target_url("HTTP://Example.COM:80") == "http://example.com/"
+    assert normalize_target_url("https://example.com:443/app?x=1#frag") == "https://example.com/app?x=1"
+    assert normalize_target_url("http://127.0.0.1:8080") == "http://127.0.0.1:8080/"
+    for bad in (
+        "ftp://example.com/",
+        "http://user:pass@example.com/",
+        "http://example.com/a/../b",
+        "http://example.com/a b",
+        "javascript:alert(1)",
+        "not-a-url",
+        "",
+        "http://example.com:99999/",
+    ):
+        with pytest.raises(ValueError):
+            normalize_target_url(bad)
+
+
+def test_target_host_origin_and_base_path(tmp_path: Path):
+    payload = target_payload("lab", "http://127.0.0.1:8080/app/")
+    cfg = load_config(write_config(tmp_path, targets=[payload]))
+    target = cfg.target("lab")
+    assert target is not None
+    assert target.base_path == "/app/"
+    assert target.origin == "http://127.0.0.1:8080"
+    assert target.host == "127.0.0.1"
+
+
+def test_mixed_target_kinds_normalization_and_properties():
+    cases = [
+        ("web", "https://App.Example.com/path/", "https://app.example.com/path/", "app.example.com"),
+        ("api", "http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1", "127.0.0.1"),
+        ("domain", "Example.COM.", "example.com", "example.com"),
+        ("domain", "https://example.com/", "example.com", "example.com"),
+        ("wildcard", "*.Example.COM", "*.example.com", "example.com"),
+        ("wildcard", "https://*.example.com/", "*.example.com", "example.com"),
+        ("ip", "192.168.1.10", "192.168.1.10", "192.168.1.10"),
+        ("ip", "2001:db8::1", "2001:db8::1", "2001:db8::1"),
+        ("cidr", "10.0.0.5/24", "10.0.0.0/24", "10.0.0.0/24"),
+        ("cidr", "2001:db8::/48", "2001:db8::/48", "2001:db8::/48"),
+        ("ip_range", "192.168.1.10-192.168.1.50", "192.168.1.10-192.168.1.50",
+         "192.168.1.10-192.168.1.50"),
+        ("ip_range", "192.168.1.10-50", "192.168.1.10-192.168.1.50", "192.168.1.10-192.168.1.50"),
+    ]
+    for kind, raw, normalized, host in cases:
+        assert normalize_target_value(raw, kind) == normalized
+        target = TargetConfig(id="t", kind=kind, url=raw)
+        assert target.kind == kind and target.url == normalized and target.host == host
+    # Auto-detection of kinds and generated IDs.
+    assert infer_target_kind("https://app.example.com/") == "web"
+    assert infer_target_kind("*.example.com") == "wildcard"
+    assert infer_target_kind("example.com") == "domain"
+    assert infer_target_kind("10.0.0.0/24") == "cidr"
+    assert infer_target_kind("192.168.1.10-192.168.1.50") == "ip_range"
+    assert infer_target_kind("2001:db8::1") == "ip"
+    auto = TargetConfig(id="auto1", kind="auto", url="*.example.com")
+    assert auto.kind == "wildcard" and auto.url == "*.example.com"
+    assert suggest_target_id("https://App.Example.com/x") == "app.example.com-x"
+    assert suggest_target_id("*.example.com") == "wildcard-example.com"
+    assert suggest_target_id("10.0.0.0/24") == "10.0.0.0-24"
+    assert infer_target_kind("http://127.0.0.1:8080/") == "web"
+    assert normalize_target_value("*.example.com", "auto") == "*.example.com"
+    # Invalid specs are rejected.
+    for kind, raw in (
+        ("web", "example.com"),
+        ("domain", "*.example.com"),
+        ("domain", "http://example.com:8080/"),
+        ("wildcard", "*"),
+        ("wildcard", "*.10.0.0.1"),
+        ("ip", "999.1.1.1"),
+        ("cidr", "10.0.0.1"),
+        ("ip_range", "192.168.1.50-192.168.1.10"),
+        ("ip_range", "10.0.0.1-2001:db8::1"),
+        ("auto", "not a target"),
+    ):
+        with pytest.raises(ValueError):
+            normalize_target_value(raw, kind)
+
+
+def test_target_rejects_unknown_fields_and_bad_kind(tmp_path: Path):
+    payload = target_payload("lab", "http://127.0.0.1:8080/", surprise="x")
+    with pytest.raises(ConfigError):
+        load_config(write_config(tmp_path, targets=[payload]))
+    payload = target_payload("lab", "http://127.0.0.1:8080/", kind="shell")
+    with pytest.raises(ConfigError):
+        load_config(write_config(tmp_path, targets=[payload]))
+    payload = target_payload("../bad", "http://127.0.0.1:8080/")
+    with pytest.raises(ConfigError):
+        load_config(write_config(tmp_path, targets=[payload]))
+
+
+def test_no_request_policy_section_is_accepted(tmp_path: Path):
+    # The policy/limits feature was removed entirely; a config that still carries it is rejected.
+    data = base_config_data()
+    data["policy"] = {"requestBudgetPerTarget": 10, "rateLimitRps": 1.0}
+    with pytest.raises(ConfigError):
+        load_config(write_config(tmp_path, policy=data["policy"]))
+    # and the public config exposes no policy keys
+    cfg = load_config(write_config(tmp_path))
+    public = cfg.public_config()
+    assert "policy" not in public
+    assert "requestBudgetPerTarget" not in public and "rateLimitRps" not in public
+
+
+def test_sandbox_proxy_env_override(monkeypatch):
+    from app.sandbox import _sandbox_proxy_env
+    monkeypatch.delenv("REDTEAM_SANDBOX_PROXY", raising=False)
+    monkeypatch.delenv("REDTEAM_SANDBOX_NO_PROXY", raising=False)
+    assert _sandbox_proxy_env() == {}
+    monkeypatch.setenv("REDTEAM_SANDBOX_PROXY", " http://127.0.0.1:8118 ")
+    env = _sandbox_proxy_env()
+    assert env["HTTP_PROXY"] == env["http_proxy"] == env["HTTPS_PROXY"] == env["ALL_PROXY"] == (
+        "http://127.0.0.1:8118"
+    )
+    assert "127.0.0.1" in env["NO_PROXY"] and "169.254.169.254" in env["NO_PROXY"]
+    assert env["no_proxy"] == env["NO_PROXY"]
+    monkeypatch.setenv("REDTEAM_SANDBOX_NO_PROXY", "127.0.0.1,localhost")
+    assert _sandbox_proxy_env()["NO_PROXY"] == "127.0.0.1,localhost"
+
+
+def test_engine_config_defaults_and_public_exposure(tmp_path: Path):
+    engine = EngineConfig()
+    assert engine.maxStepsPerAgent == 40
+    assert engine.maxAgentsPerTarget == 256
+    assert engine.maxParallelAgents == 8
+    assert engine.maxDepth == 3
+    assert engine.coverageReview is True
+    assert engine.maxCoverageRounds == 8
+    assert engine.maxGapAgentsPerRound == 4
+    assert engine.sandboxBackend == "docker"
+    assert engine.instaboxMachine == ""
+    assert engine.instaboxAccount == ""
+    assert engine.instaboxScript == ""
+    assert engine.mitmStudioMcpCommand == ""
+    assert engine.mitmStudioUrl == ""
+    assert engine.extraMcpServers == {}
+    assert engine.effective_extra_mcp_servers() == {}
+    cfg = load_config(write_config(tmp_path))
+    assert cfg.engine == engine
+    public = cfg.public_config()
+    assert public["engine"] == engine.model_dump()
+    # No request-budget / rate-limit knobs are exposed.
+    assert not any("requestbudget" in k.lower() or "ratelimit" in k.lower() for k in public["engine"])
+    assert "requestBudget" not in public and "rateLimit" not in public
+
+
+def test_engine_config_is_loaded_and_validated(tmp_path: Path):
+    cfg = load_config(write_config(tmp_path, engine={
+        "maxStepsPerAgent": 60, "maxAgentsPerTarget": 24, "maxParallelAgents": 6, "maxDepth": 4,
+        "coverageReview": False, "maxCoverageRounds": 3, "maxGapAgentsPerRound": 2,
+        "sandboxBackend": "local",
+    }))
+    assert cfg.engine.maxStepsPerAgent == 60 and cfg.engine.maxAgentsPerTarget == 24
+    assert cfg.engine.maxParallelAgents == 6
+    assert cfg.engine.maxDepth == 4 and cfg.engine.coverageReview is False
+    assert cfg.engine.maxCoverageRounds == 3 and cfg.engine.maxGapAgentsPerRound == 2
+    assert cfg.engine.sandboxBackend == "local"
+    ibx_cfg = load_config(write_config(tmp_path, engine={
+        "sandboxBackend": "instabox", "instaboxMachine": " jrpro:tesla-box ",
+    }))
+    assert ibx_cfg.engine.sandboxBackend == "instabox"
+    assert ibx_cfg.engine.instaboxMachine == "jrpro:tesla-box"
+    ibx_split = load_config(write_config(tmp_path, engine={
+        "sandboxBackend": "instabox", "instaboxAccount": "godf",
+        "instaboxMachine": "box-a9460a", "instaboxScript": " /tmp/ibx.sh ",
+    }))
+    assert ibx_split.engine.instaboxAccount == "godf"
+    assert ibx_split.engine.instaboxMachine == "box-a9460a"
+    assert ibx_split.engine.instaboxScript == "/tmp/ibx.sh"
+    for bad_backend in ({"sandboxBackend": "shell"}, {"sandboxBackend": True},
+                        {"sandboxBackend": "instabox"}, {"sandboxBackend": "instabox", "instaboxMachine": "  "},
+                        {"sandboxBackend": "instabox", "instaboxMachine": "box-a9460a"},
+                        {"mitmStudioMcpCommand": 123}, {"mitmStudioUrl": True}):
+        with pytest.raises(ConfigError):
+            load_config(write_config(tmp_path, engine=bad_backend))
+    mitm_cfg = load_config(write_config(tmp_path, engine={
+        "mitmStudioMcpCommand": " mitm-studio-mcp ", "mitmStudioUrl": " http://127.0.0.1:8082 ",
+    }))
+    assert mitm_cfg.engine.mitmStudioMcpCommand == "mitm-studio-mcp"
+    assert mitm_cfg.engine.mitmStudioUrl == "http://127.0.0.1:8082"
+    assert mitm_cfg.engine.effective_extra_mcp_servers() == {
+        "mitm-studio": {
+            "command": "mitm-studio-mcp",
+            "env": {"MITM_STUDIO_URL": "http://127.0.0.1:8082"},
+            "timeoutSeconds": 60.0,
+        }
+    }
+
+    multi_cfg = load_config(write_config(tmp_path, engine={
+        "extraMcpServers": {
+            "playwright": {
+                "command": " playwright-mcp --headless --no-sandbox ",
+                "env": {"MCP_BROWSER_PERSIST": "0", "EXAMPLE_URL": "http://127.0.0.1:8082"},
+                "timeoutSeconds": 180,
+            },
+            "chrome-devtools": {"command": "chrome-devtools-mcp --headless"},
+        },
+    }))
+    assert multi_cfg.engine.extraMcpServers["playwright"].command == "playwright-mcp --headless --no-sandbox"
+    assert multi_cfg.engine.extraMcpServers["playwright"].timeoutSeconds == 180
+    assert multi_cfg.engine.extraMcpServers["playwright"].env["EXAMPLE_URL"] == "http://127.0.0.1:8082"
+    assert multi_cfg.engine.extraMcpServers["chrome-devtools"].timeoutSeconds == 60
+    assert multi_cfg.engine.effective_extra_mcp_servers()["playwright"]["command"] == (
+        "playwright-mcp --headless --no-sandbox"
+    )
+    # An explicit extraMcpServers mitm-studio entry takes precedence over the legacy fields,
+    # while a legacy URL still supplies MITM_STUDIO_URL when the entry has none.
+    merged_cfg = load_config(write_config(tmp_path, engine={
+        "mitmStudioMcpCommand": "legacy-mitm-mcp",
+        "mitmStudioUrl": " http://127.0.0.1:8082 ",
+        "extraMcpServers": {"mitm-studio": {"command": "new-mitm-mcp"}},
+    }))
+    merged = merged_cfg.engine.effective_extra_mcp_servers()
+    assert merged["mitm-studio"]["command"] == "new-mitm-mcp"
+    assert merged["mitm-studio"]["env"]["MITM_STUDIO_URL"] == "http://127.0.0.1:8082"
+    for bad_extra in (
+        {"extraMcpServers": []},
+        {"extraMcpServers": {"Bad Name": {"command": "x"}}},
+        {"extraMcpServers": {"cybersecurity-tool-enforcer": {"command": "x"}}},
+        {"extraMcpServers": {"playwright": {"command": ""}}},
+        {"extraMcpServers": {"playwright": {"command": 123}}},
+        {"extraMcpServers": {"playwright": {"command": "x", "env": []}}},
+        {"extraMcpServers": {"playwright": {"command": "x", "env": {"BAD-NAME": "1"}}}},
+        {"extraMcpServers": {"playwright": {"command": "x", "env": {"OK": 1}}}},
+        {"extraMcpServers": {"playwright": {"command": "x", "timeoutSeconds": True}}},
+        {"extraMcpServers": {"playwright": {"command": "x", "timeoutSeconds": 4}}},
+        {"extraMcpServers": {"playwright": {"command": "x", "unknown": 1}}},
+    ):
+        with pytest.raises(ConfigError):
+            load_config(write_config(tmp_path, engine=bad_extra))
+
+    for bad in (
+        {"maxStepsPerAgent": 2}, {"maxStepsPerAgent": 201}, {"maxStepsPerAgent": "40"},
+        {"maxStepsPerAgent": True}, {"maxStepsPerAgent": 40.0},
+        {"maxAgentsPerTarget": 0}, {"maxAgentsPerTarget": 1001},
+        {"maxParallelAgents": 0}, {"maxParallelAgents": 33},
+        {"maxParallelAgents": "4"}, {"maxParallelAgents": False},
+        {"maxDepth": 0}, {"maxDepth": 9},
+        {"maxCoverageRounds": -1}, {"maxCoverageRounds": 21},
+        {"maxGapAgentsPerRound": 0}, {"maxGapAgentsPerRound": 9},
+        {"maxGapAgentsPerRound": False},
+        {"coverageReview": "maybe"},
+        {"unknownKnob": 1},
+        {"requestBudget": 10}, {"rateLimit": 1.0},
+    ):
+        with pytest.raises(ConfigError):
+            load_config(write_config(tmp_path, engine=bad))
+
+
+def test_llm_defaults_are_the_opencode_go_backend():
+    llm = LLMConfig()
+    assert llm.provider == "opencode-go"
+    assert llm.baseUrl == "https://opencode.ai/zen/go/v1"
+    assert llm.model == "deepseek-v4.1-flash"
+    assert llm.timeoutSeconds == 120.0
+    assert llm.maxRetries == 2
+    assert llm.retryBackoffSeconds == 1.0
+
+
+def test_llm_provider_and_endpoint_validation():
+    with pytest.raises(ValidationError):
+        LLMConfig(provider="mystery")
+    with pytest.raises(ValidationError):
+        LLMConfig(provider="ollama", baseUrl="")
+    with pytest.raises(ValidationError):
+        LLMConfig(provider="ollama", baseUrl="ftp://127.0.0.1:11434")
+    with pytest.raises(ValidationError):
+        LLMConfig(provider="ollama", model="")
+    with pytest.raises(ValidationError):
+        LLMConfig(provider="openai", timeoutSeconds=1)
+    with pytest.raises(ValidationError):
+        LLMConfig(maxRetries=6)
+    with pytest.raises(ValidationError):
+        LLMConfig(maxRetries=True)
+    with pytest.raises(ValidationError):
+        LLMConfig(retryBackoffSeconds=-1)
+    # Codex CLI manages its own session; model and baseUrl are optional there.
+    codex = LLMConfig(provider="codex", baseUrl="", model="")
+    assert codex.provider == "codex"
+    # The old provider set is gone; these are the only accepted providers.
+    for provider in ("openai", "opencode-go", "openai-compatible", "anthropic", "ollama", "codex"):
+        assert LLMConfig(provider=provider, baseUrl="http://127.0.0.1:1", model="m").provider == provider
+    go = LLMConfig(provider="opencode-go", baseUrl="https://opencode.ai/zen/go/v1", model="deepseek-v4.1-flash")
+    assert go.provider == "opencode-go" and go.model == "deepseek-v4.1-flash"
+
+
+def test_llm_key_resolution_and_redaction(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("REDTEAM_TEST_LLM_KEY", raising=False)
+    cfg = load_config(write_config(tmp_path))
+    assert cfg.llm_public()["configured"] is False
+    assert cfg.llm_public()["keyRequired"] is True
+    secret = "sk-super-secret-value-123456"
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "llm.key").write_text(secret + "\n", encoding="utf-8")
+    public = cfg.llm_public()
+    assert public["configured"] is True and public["keyPresent"] is True
+    assert secret not in str(cfg.public_config())
+    assert "apiKey" not in public
+
+    # env fallback when the file is absent
+    (tmp_path / "secrets" / "llm.key").unlink()
+    monkeypatch.setenv("REDTEAM_TEST_LLM_KEY", "sk-env-secret-value")
+    assert cfg.llm_api_key() == "sk-env-secret-value"
+    assert cfg.llm_public()["configured"] is True
+
+
+def test_ollama_is_keyless_and_configured(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("REDTEAM_TEST_LLM_KEY", raising=False)
+    cfg = load_config(write_config(tmp_path, llm={
+        "provider": "ollama", "baseUrl": "http://127.0.0.1:11434", "model": "local-model",
+    }))
+    public = cfg.llm_public()
+    assert public["configured"] is True
+    assert public["keyRequired"] is False and public["keyPresent"] is False
+    assert "apiKey" not in public
+
+
+def test_load_config_rejects_non_mapping_yaml(tmp_path: Path):
+    path = tmp_path / "config.yaml"
+    path.write_text("- just\n- a\n- list\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_reporting_config_defaults_validation_and_settings_save(tmp_path: Path):
+    import yaml
+
+    from app.settings import SettingsManager
+
+    reporting = ReportingConfig()
+    assert reporting.model_dump() == {
+        "proofframeServer": "proofframe",
+        "chromiumPath": "",
+        "browserProxy": "",
+        "browserUserAgent": "",
+        "captureTimeoutSeconds": 45.0,
+        "maxTokens": 6000,
+    }
+    cfg = load_config(write_config(tmp_path))
+    assert cfg.public_config()["reporting"] == reporting.model_dump()
+    assert "reporting" in cfg.redacted()
+
+    custom = load_config(write_config(tmp_path, reporting={
+        "proofframeServer": " proof-frame ",
+        "chromiumPath": " /usr/bin/chromium ",
+        "browserProxy": " http://127.0.0.1:8118 ",
+        "browserUserAgent": " Mozilla/5.0 Test ",
+        "captureTimeoutSeconds": 30,
+        "maxTokens": 4000,
+    }))
+    assert custom.reporting.proofframeServer == "proof-frame"
+    assert custom.reporting.chromiumPath == "/usr/bin/chromium"
+    assert custom.reporting.browserProxy == "http://127.0.0.1:8118"
+    assert custom.reporting.browserUserAgent == "Mozilla/5.0 Test"
+    assert custom.reporting.captureTimeoutSeconds == 30.0
+    assert custom.reporting.maxTokens == 4000
+    assert custom.public_config()["reporting"]["maxTokens"] == 4000
+    # Blank proofframeServer disables ProofFrame integration without breaking config loading.
+    assert load_config(write_config(tmp_path, reporting={"proofframeServer": ""})).reporting.proofframeServer == ""
+
+    for bad in (
+        {"proofframeServer": "Bad Name"},
+        {"proofframeServer": 123},
+        {"chromiumPath": "x\ny"},
+        {"chromiumPath": 5},
+        {"browserProxy": "http://a b"},
+        {"browserUserAgent": "x\x00y"},
+        {"browserUserAgent": True},
+        {"captureTimeoutSeconds": 4},
+        {"captureTimeoutSeconds": 181},
+        {"captureTimeoutSeconds": True},
+        {"captureTimeoutSeconds": "45"},
+        {"maxTokens": 999},
+        {"maxTokens": 32001},
+        {"maxTokens": True},
+        {"maxTokens": 4000.0},
+        {"maxTokens": "6000"},
+        {"unknown": 1},
+    ):
+        with pytest.raises(ConfigError):
+            load_config(write_config(tmp_path, reporting=bad))
+
+    # SettingsManager revalidates the full AppConfig and preserves reporting on disk/applied config.
+    path = write_config(tmp_path, reporting={"proofframeServer": "pf", "maxTokens": 3000})
+    live = load_config(path)
+    manager = SettingsManager(live)
+    manager.upsert_target(target_payload("lab", "http://127.0.0.1:8080/"))
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["reporting"]["proofframeServer"] == "pf"
+    assert saved["reporting"]["maxTokens"] == 3000
+    assert saved["reporting"]["captureTimeoutSeconds"] == 45.0
+    assert live.reporting.maxTokens == 3000 and live.reporting.proofframeServer == "pf"
+    assert live.target("lab") is not None

@@ -1,0 +1,24 @@
+# RedTeam Harness — local secrets, runtime data, and installed dependencies
+/.venv/
+/.tools/
+__pycache__/
+*.pyc
+.pytest_cache/
+/secrets/
+/data/
+/config.yaml
+config.local.yaml
+*.log
+*.tmp
+.*.tmp
+*.egg-info/
+console/node_modules/
+console/dist/
+mcps/npm/
+mcps/mitm-studio/venv/
+mcps/mitm-studio/mitm_mcp_traffic.db*
+mcps/mitm-studio/mitm_studio.lock
+mcps/mitm-studio/mitm_studio_scope.json
+mcps/mitm-studio/mitm_studio_rules.json
+mcps/mitm-studio/mitm_studio_mode.json
+mcps/mitm-studio/__pycache__/

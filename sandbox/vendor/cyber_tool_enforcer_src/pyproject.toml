@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cyber-tool-enforcer"
+version = "0.1.0"
+description = "MCP server that helps agents pick, install and verify the right cybersecurity tool"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [{ name = "Cybersecurity Tool Enforcer contributors" }]
+keywords = [
+  "cybersecurity",
+  "mcp",
+  "model-context-protocol",
+  "opencode",
+  "tooling",
+  "recon",
+  "agent",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+  "Typing :: Typed",
+]
+dependencies = ["mcp>=1.30,<2"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.2", "ruff>=0.6"]
+
+[project.scripts]
+cyber-tool-enforcer-mcp = "cyber_tool_enforcer.mcp_server:main"
+cyber-tool-enforcer = "cyber_tool_enforcer.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cyber_tool_enforcer = ["data/*.json"]
+"cyber_tool_enforcer.data" = ["*.json"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]

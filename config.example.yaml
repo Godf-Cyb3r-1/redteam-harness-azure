@@ -1,0 +1,94 @@
+# RedTeam Harness — example configuration (Phase 1: Agentic Recon).
+# Copy to config.yaml and edit. Every target added here or in the console is treated as
+# covered by an always-signed Statement of Work — no authorization flag/reference is needed.
+version: 1
+name: RedTeam Harness
+phase: 1
+dataDir: ./data
+
+# The live LLM drives a multi-agent run: a root orchestrator spawns child agents (which
+# can spawn further agents). The harness has no built-in recon/scanner tools: agents
+# choose tools through the cybersecurity-tool-enforcer MCP server (running inside each
+# agent's own Docker sandbox container) and execute them there via sandbox shell
+# commands. The LLM also writes the report narrative. If the LLM, MCP or Docker
+# sandbox is unreachable or returns unusable output, the run fails and records the
+# real error. Build the sandbox image once with:
+#   docker build -t redteam-harness-sandbox:latest sandbox
+llm:
+  # opencode-go        OpenCode Go OpenAI-compatible API with an API key (configured default)
+  # ollama             native Ollama /api/chat, keyless
+  # openai-compatible  OpenAI-shaped /chat/completions with an API key (vLLM, LM Studio, gateways)
+  # openai             hosted OpenAI API with an API key
+  # anthropic          hosted Anthropic Messages API with an API key
+  # codex              local `codex` CLI session, keyless (optional; requires the CLI on PATH)
+  # Add the OpenCode Go API key in Console → Settings → LLM (write-only, stored in secrets/llm.key mode 600)
+  # or export REDTEAM_LLM_API_KEY.
+  provider: opencode-go
+  baseUrl: https://opencode.ai/zen/go/v1
+  model: deepseek-v4.1-flash
+  apiKeyFile: secrets/llm.key         # write-only from the UI, mode 600; ignored by keyless providers
+  apiKeyEnv: REDTEAM_LLM_API_KEY      # environment fallback when the key file is absent
+  timeoutSeconds: 120.0               # per LLM request, 5..600 seconds
+  maxRetries: 2                       # 0..5 retries on timeout / network / 429 / 5xx
+  retryBackoffSeconds: 1.0            # 0..30 base exponential retry delay
+
+# Agent engine limits and continuous coverage self-evaluation. Runs do not stop after a
+# fixed step budget: each agent may work up to maxStepsPerAgent turns, and after the team
+# finishes an LLM coverage self-evaluation must confirm 100% of the tracked scope. Gaps
+# trigger focused gap agents for up to maxCoverageRounds remediation rounds.
+engine:
+  maxStepsPerAgent: 40        # 3..200 (tool turns 1..N-1 + 1 tool-free finalize turn)
+  maxAgentsPerTarget: 256     # 1..1000 total agents per target (root + spawned + gap agents)
+  maxParallelAgents: 8        # 1..32 agents running concurrently per target (siblings and gap agents)
+  maxDepth: 3                 # 1..8 child-agent nesting depth
+  coverageReview: true        # require 100% coverage self-evaluation before completing
+  maxCoverageRounds: 8        # 0..20 gap-remediation rounds after the initial review
+  maxGapAgentsPerRound: 4     # 1..8 gap agents spawned per remediation round
+  sandboxBackend: docker      # docker | instabox | local (per-agent execution environment)
+  instaboxMachine: ""         # machine name or account:machine for sandboxBackend=instabox
+  instaboxAccount: ""         # optional Instabox account alias (or put account:machine above)
+  instaboxScript: ""          # optional path to ibx.sh (blank = REDTEAM_IBX_SH / harness folder / PATH)
+  extraMcpServers: {}         # optional stdio MCP servers exposed to agents alongside tool-enforcer
+  # extraMcpServers map: server name -> {command, env?, timeoutSeconds?}. Commands run on the
+  # harness host. Names match ^[a-z0-9][a-z0-9_-]{0,39}$. Example:
+  # extraMcpServers:
+  #   proofframe:
+  #     command: /opt/redteam-harness/.venv/bin/python /opt/redteam-harness/mcps/proofframe-mcp/server.py
+  #     timeoutSeconds: 120
+  #   mitm-studio:
+  #     command: /opt/redteam-harness/mcps/mitm-studio/venv/bin/mitmproxy-mcp
+  #     env: {MITM_STUDIO_URL: "http://127.0.0.1:8082"}
+  #     timeoutSeconds: 60
+  #   playwright:
+  #     command: /opt/redteam-harness/mcps/npm/bin/playwright-mcp --headless --no-sandbox --isolated --executable-path /usr/bin/chromium
+  #     timeoutSeconds: 180
+  #   chrome-devtools:
+  #     command: /opt/redteam-harness/mcps/npm/bin/chrome-devtools-mcp --headless --isolated --executablePath /usr/bin/chromium --chromeArg=--no-sandbox --chromeArg=--disable-dev-shm-usage --chromeArg=--disable-gpu --usageStatistics=false --performanceCrux=false
+  #     timeoutSeconds: 180
+  mitmStudioMcpCommand: ""    # legacy shortcut for mitm-studio MCP command; blank = disabled
+  mitmStudioUrl: ""           # legacy MITM Studio URL (default http://127.0.0.1:8082)
+
+# Per-finding vulnerability reports. Operators generate a report from a finding's dossier
+# in the console (or POST /api/findings/{id}/report). The configured live LLM writes the
+# grounded per-finding narrative; CVSS 3.1 base scores are computed in code from the
+# validated vector. Screenshots are reused only after the real ProofFrame MCP server
+# verifies their provenance sidecar, or captured fresh through ProofFrame's
+# capture_browser_tab against an ephemeral headless Chromium session. Exports: JSON,
+# Markdown, standalone HTML (base64 screenshots) and PDF via headless Chromium.
+reporting:
+  proofframeServer: proofframe  # name of the ProofFrame server in engine.extraMcpServers; blank disables
+  chromiumPath: ""              # explicit Chromium executable; blank => REDTEAM_CHROMIUM/CHROMIUM_PATH/PATH
+  browserProxy: ""              # optional proxy for screenshot capture (e.g. http://127.0.0.1:8118)
+  browserUserAgent: ""          # optional capture UA; blank => REDTEAM_BROWSER_USER_AGENT / Chrome 131 UA
+  captureTimeoutSeconds: 45.0   # 5..180 seconds allowed for ephemeral Chromium page load
+  maxTokens: 6000               # 1000..32000 tokens for the full report prompt; compact retries cap at 4000
+
+# Targets are always treated as authorized under the signed SoW; no auth fields required.
+# Example:
+# targets:
+#   - id: lab-app
+#     kind: web                      # web | api
+#     url: http://127.0.0.1:8080/
+#     description: Local deliberately vulnerable lab
+#     tags: [lab]
+targets: []

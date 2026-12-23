@@ -1,0 +1,4 @@
+{"timestamp":"10:23:10","request":{"method":"GET","host":"beh.training.example","path":"/api/auth/me","headers":{"Authorization":"Bearer demo-secret-token"}},"response":{"status_code":401,"body":"Unauthorized"}}
+{"timestamp":"10:23:34","request":{"method":"GET","host":"beh.training.example","path":"/api/departments/hr/employees","headers":{"Cookie":"access_token=demo-secret-token"}},"response":{"status_code":200,"body":"[{\"name\":\"Sample Employee\",\"email\":\"sample@example.test\"}]"}}
+{"timestamp":"10:23:35","request":{"method":"PUT","host":"beh.training.example","path":"/api/departments/hr/employees/4"},"response":{"status_code":403,"body":"Forbidden"}}
+{"timestamp":"10:23:40","request":{"method":"GET","host":"beh.training.example","path":"/api/admin/users"},"response":{"status_code":403,"body":"Forbidden"}}

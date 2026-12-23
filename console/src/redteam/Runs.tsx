@@ -1,0 +1,1155 @@
+import { useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowLeft,
+  Bot,
+  ChevronRight,
+  Download,
+  FileText,
+  GitBranch,
+  RefreshCw,
+  RotateCcw,
+  Terminal,
+  X,
+} from "lucide-react";
+import { REDTEAM_BASE, rt, rtPost } from "../redteam";
+import { RunAskPanel } from "./RunAsk";
+import {
+  CollapsiblePanel,
+  fmtDur,
+  fmtNum,
+  fmtUsd,
+  fmtWhen,
+  JsonBlock,
+  MarkdownBody,
+  normRunStatus,
+  shortText,
+  SevPill,
+  StatusPill,
+} from "./shared";
+
+/* ------------------------------------------------------------------ helpers */
+function actionCategory(category: string): { label: string; color: string } {
+  const c = String(category || "").toLowerCase();
+  if (c === "llm") return { label: "agent llm", color: "var(--cat-team)" };
+  if (c === "orchestration") return { label: "spawn", color: "var(--cat-team)" };
+  if (c === "mcp") return { label: "mcp", color: "var(--cat-team)" };
+  if (c === "recon") return { label: "recon", color: "var(--cat-probe)" };
+  if (c === "sandbox") return { label: "sandbox", color: "var(--cat-probe)" };
+  if (c === "analysis") return { label: "finding", color: "var(--cat-finding)" };
+  if (c === "message") return { label: "message", color: "var(--cat-team)" };
+  if (c === "skill") return { label: "skill", color: "var(--cat-knowledge)" };
+  if (c === "graph") return { label: "graph", color: "var(--cat-knowledge)" };
+  return { label: c || "tool", color: "var(--cat-tool)" };
+}
+
+function actionArg(tool: string, args: any): string {
+  if (!args || typeof args !== "object") return "";
+  switch (tool) {
+    case "mcp.call": {
+      const a = args.arguments && typeof args.arguments === "object" ? shortText(args.arguments, 100) : "";
+      return `${args.tool || "?"}${a && a !== "{}" ? ` · ${a}` : ""}`;
+    }
+    case "sandbox.exec":
+      return `$ ${shortText(args.command || "", 120)}`;
+    case "agent.step": {
+      const spawn = Array.isArray(args.spawn) ? args.spawn.length : 0;
+      const mcp = Array.isArray(args.mcp) ? args.mcp.length : 0;
+      const sandbox = Array.isArray(args.sandbox) ? args.sandbox.length : 0;
+      const findingCount = Array.isArray(args.findings) ? args.findings.length : 0;
+      const skills = Array.isArray(args.skills) ? args.skills.length : 0;
+      const knowledge = (Array.isArray(args.knowledge) ? args.knowledge.length : 0) +
+        (Array.isArray(args.links) ? args.links.length : 0);
+      return `step ${args.step ?? "?"} · spawn ${spawn} · mcp ${mcp} · sandbox ${sandbox} · ${findingCount} finding(s)${
+        skills ? ` · ${skills} skill` : ""}${knowledge ? ` · ${knowledge} graph` : ""}${
+        args.done ? " · done" : ""
+      }${args.model ? ` · ${args.model}` : ""}`;
+    }
+    case "agent.spawn":
+      return `${args.parentName || "agent"} → ${args.name || args.spec?.name || "child"} (${
+        args.role || args.spec?.role || "role"
+      }) · depth ${args.depth ?? args.spec?.depth ?? "?"}`;
+    case "llm.ready":
+      return [args.provider, args.model].filter(Boolean).join(" · ");
+    case "finding.record":
+      return `${args.category || "finding"} · ${shortText(args.fingerprint || "", 90)}`;
+    case "agent.message":
+      return `→ ${args.to || "main"} · ${shortText(args.message || "", 110)}`;
+    case "skill.call":
+      return `${args.action || "?"} · ${shortText(args.input || "", 110)}`;
+    case "graph.knowledge":
+      return `${args.graph || "knowledge"} · ${args.kind || "entity"} · ${shortText(args.name || "", 100)}`;
+    case "graph.link":
+      return `${args.graph || "knowledge"} · ${shortText(args.from || "", 50)} -[${args.relation || "related_to"}]-> ${shortText(args.to || "", 50)}`;
+    default: {
+      const s = shortText(args, 150);
+      return s === "{}" ? "" : s;
+    }
+  }
+}
+
+function actionResultText(a: any): string {
+  const r = a.result || {};
+  if (a.tool === "mcp.call") {
+    if (r.isError) return "error";
+    const res = r.result;
+    if (res && typeof res === "object") {
+      if (res.best && typeof res.best === "object") return `best: ${res.best.id || res.best.name || "?"}`;
+      if (res.error) return `error: ${shortText(res.error, 50)}`;
+      if (res.installed !== undefined) return `${res.name || res.tool || "tool"} · installed=${res.installed}`;
+      if (res.count !== undefined) return `${res.count} tool(s)`;
+      return shortText(res, 60);
+    }
+    return shortText(r.textPreview || res || "ok", 60);
+  }
+  if (a.tool === "sandbox.exec") {
+    const out = shortText(String(r.stdout || r.stderr || "").trim(), 32);
+    return `exit ${r.exitCode ?? "?"} · ${fmtDur(r.durationMs)}${r.timedOut ? " · timed out" : ""}${out ? ` · ${out}` : ""}`;
+  }
+  if (a.tool === "agent.step") {
+    return `step ${r.step ?? "?"} · ${r.spawnCount ?? 0} spawn · ${r.mcpCount ?? 0} mcp · ${
+      r.sandboxCount ?? 0
+    } sandbox · ${r.findingCount ?? 0} finding(s) · done=${r.done ?? "?"} · ${fmtDur(r.durationMs)}`;
+  }
+  if (a.tool === "agent.spawn") {
+    return `spawned ${r.agentId || "?"} · depth ${r.depth ?? "?"}`;
+  }
+  if (a.tool === "llm.ready") {
+    return `${r.provider || "llm"} · ${r.model || ""}`.trim();
+  }
+  if (a.tool === "finding.record") {
+    return `${r.severity || "finding"} · ${r.findingId || ""}${r.isNew ? " · new" : " · re-observed"}`;
+  }
+  if (a.tool === "agent.message") {
+    const delivered = Array.isArray(r.deliveredTo) ? r.deliveredTo.join(", ") : "";
+    return `delivered to ${delivered || a.arguments?.to || "main"}`;
+  }
+  if (a.tool === "skill.call") {
+    if (r.error) return `error: ${shortText(r.error, 60)}`;
+    if (Array.isArray(r.results)) return `${r.total ?? r.results.length} skill(s) found`;
+    if (r.content) return `loaded ${r.name || r.id || "skill"}`;
+    return shortText(r, 70);
+  }
+  if (a.tool === "graph.knowledge") {
+    return `${r.graph || "knowledge"} · ${r.kind || "entity"} · ${shortText(r.name || "", 50)}`;
+  }
+  if (a.tool === "graph.link") {
+    return `${r.graph || "knowledge"} · ${r.relation || "related_to"}`;
+  }
+  return a.outputText ? shortText(a.outputText, 70) : "ok";
+}
+
+function isTerminal(status: string) {
+  return status === "completed" || status === "stopped" || status === "failed";
+}
+
+function ActionRows({ rows, onOpen }: { rows: any[]; onOpen: (id: number) => void }) {
+  return (
+    <div className="ppx-tools">
+      {rows.map((a: any) => {
+        const cat = actionCategory(a.category);
+        return (
+          <button
+            key={a.id}
+            type="button"
+            className="ppx-tool-row clickable"
+            onClick={() => onOpen(Number(a.id))}
+            title="Open exact input and output"
+          >
+            <span
+              className="ppx-tool-cat"
+              style={{
+                background: `color-mix(in srgb, ${cat.color} 14%, transparent)`,
+                color: cat.color,
+                borderColor: `color-mix(in srgb, ${cat.color} 38%, transparent)`,
+              }}
+            >
+              {cat.label}
+            </span>
+            <span className="ppx-tool-name">{a.tool}</span>
+            <span className="ppx-tool-arg">{actionArg(a.tool, a.arguments) || shortText(a.label || "", 80)}</span>
+            <span className="ppx-tool-result">
+              {!a.ok ? (
+                <span className="ppx-tool-fail">
+                  ✗{" "}
+                  {shortText(
+                    a.result?.errorCode ? `${a.result.errorCode}: ${a.error || ""}` : a.error || "failed",
+                    70,
+                  )}
+                </span>
+              ) : (
+                <span className="ppx-tool-ok">✓ {shortText(actionResultText(a), 70)}</span>
+              )}
+            </span>
+            <span className="ppx-tool-dur">{fmtDur(a.durationMs)}</span>
+            <ChevronRight size={13} className="ppx-tool-chev" />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ action detail drawer */
+export function ActionDrawer({
+  runId,
+  actionId,
+  onClose,
+}: {
+  runId: string;
+  actionId: number;
+  onClose: () => void;
+}) {
+  const q = useQuery({
+    queryKey: ["rt-action", runId, actionId],
+    queryFn: () => rt<any>(`/api/runs/${encodeURIComponent(runId)}/actions/${actionId}`),
+  });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const a = q.data?.action;
+  const cat = a ? actionCategory(a.category) : null;
+  const statusText = a ? (a.ok ? "succeeded" : "failed") : "";
+  const statusColor = a ? (a.ok ? "var(--color-ok)" : "var(--color-bad)") : undefined;
+  return (
+    <div className="ppx-drawer-backdrop" onClick={onClose} role="presentation">
+      <aside className="ppx-drawer" onClick={(e) => e.stopPropagation()} aria-label="Action details">
+        <div className="ppx-drawer-head">
+          <div>
+            <span className="ppx-kicker">Exact action &amp; output</span>
+            <h3>{a ? a.label || a.tool : "Loading…"}</h3>
+            {a && (
+              <div className="ppx-muted">
+                {a.agentId && (
+                  <>
+                    <span className="ppx-mono">{a.agentId}</span> ·{" "}
+                  </>
+                )}
+                <span className="ppx-mono">{a.tool}</span> · {a.targetId} · {fmtWhen(a.createdAt)} ·{" "}
+                {fmtDur(a.durationMs)} · <span style={{ color: statusColor }}>{statusText}</span>
+              </div>
+            )}
+          </div>
+          <button type="button" className="pp-btn pp-btn-ghost pp-btn-sm" onClick={onClose} aria-label="Close">
+            <X size={14} />
+          </button>
+        </div>
+        {q.error && <div className="ppx-error">{String((q.error as Error)?.message || q.error)}</div>}
+        {a && (
+          <>
+            <div className="ppx-drawer-section">
+              <div className="ppx-drawer-label" style={{ color: cat?.color }}>
+                Exact input (arguments)
+              </div>
+              <JsonBlock value={a.arguments} maxHeight={260} />
+            </div>
+            <div className="ppx-drawer-section">
+              <div className="ppx-drawer-label">Exact output</div>
+              {a.outputText ? <pre className="ppx-json">{a.outputText}</pre> : null}
+              {a.error && <div className="ppx-error">{String(a.error)}</div>}
+              <JsonBlock value={a.result} maxHeight={420} />
+            </div>
+          </>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ run detail */
+function RunDetail({
+  runId,
+  onBack,
+  notify,
+}: {
+  runId: string;
+  onBack: () => void;
+  notify: (m: string, bad?: boolean) => void;
+}) {
+  const qc = useQueryClient();
+  const [selTarget, setSelTarget] = useState<string | null>(null);
+  const [selAgent, setSelAgent] = useState<string | null>(null);
+  const [actionId, setActionId] = useState<number | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [resuming, setResuming] = useState(false);
+
+  const traceQ = useQuery({
+    queryKey: ["rt-trace", runId],
+    queryFn: () => rt<any>(`/api/runs/${encodeURIComponent(runId)}/trace`),
+    refetchInterval: (query: any) => {
+      const st = (query?.state?.data as any)?.run?.status;
+      return st === "running" || st === "queued" ? 2000 : 8000;
+    },
+  });
+
+  const trace = traceQ.data;
+  const run = trace?.run;
+  const st = normRunStatus(run?.status);
+  const terminal = isTerminal(st);
+
+  const reportQ = useQuery({
+    queryKey: ["rt-report", runId],
+    queryFn: () => rt<any>(`/api/runs/${encodeURIComponent(runId)}/report?format=json`),
+    enabled: !!runId && terminal,
+    retry: false,
+    refetchInterval: terminal ? 15000 : false,
+  });
+
+  const runTargets: any[] = trace?.run?.targets || [];
+  const targetIds = useMemo(() => runTargets.map((t: any) => String(t.targetId)), [runTargets]);
+  const targetKey = targetIds.join("|");
+
+  useEffect(() => {
+    setSelTarget(null);
+    setSelAgent(null);
+    setActionId(null);
+  }, [runId]);
+
+  useEffect(() => {
+    if (!targetIds.length) {
+      if (selTarget) setSelTarget(null);
+      return;
+    }
+    if (!selTarget || !targetIds.includes(selTarget)) setSelTarget(targetIds[0]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetKey, selTarget]);
+
+  const agents: any[] = trace?.agents || [];
+  const actions: any[] = trace?.actions || [];
+  const findings: any[] = trace?.findings || [];
+
+  const agentById = useMemo(() => new Map<string, any>(agents.map((a: any) => [String(a.id), a])), [agents]);
+  const mcpCount = actions.filter((a: any) => a.tool === "mcp.call").length;
+  const sandboxCount = actions.filter((a: any) => a.tool === "sandbox.exec").length;
+  const agentsFor = useMemo(
+    () => (selTarget ? agents.filter((a: any) => String(a.targetId) === selTarget) : agents),
+    [agents, selTarget],
+  );
+  const activeAgent = selAgent && agentsFor.some((a: any) => String(a.id) === selAgent) ? selAgent : null;
+  const agentsShown = useMemo(
+    () => (activeAgent ? agentsFor.filter((a: any) => String(a.id) === activeAgent) : agentsFor),
+    [agentsFor, activeAgent],
+  );
+  const actionsForAgent = (agentId: string) => actions.filter((a: any) => String(a.agentId || "") === agentId);
+  const preflightActions = actions.filter(
+    (a: any) => !a.agentId && (!selTarget || String(a.targetId) === selTarget),
+  );
+  const selectedActions = activeAgent
+    ? actions.filter((a: any) => String(a.agentId || "") === activeAgent)
+    : actions.filter(
+        (a: any) =>
+          (!selTarget || String(a.targetId) === selTarget) &&
+          (!a.agentId || agentsShown.some((ag: any) => String(ag.id) === String(a.agentId))),
+      );
+
+  const report = reportQ.data;
+  const reportAvailable = !!report?.available && !!report?.report;
+  const reportBase = `${REDTEAM_BASE}/api/runs/${encodeURIComponent(runId)}/report`;
+  const priorContextCount = runTargets.reduce(
+    (n: number, t: any) => n + Number(t.summary?.priorRunCount ?? 0),
+    0,
+  );
+  const priorContextIds = runTargets.flatMap((t: any) =>
+    Array.isArray(t.summary?.priorRunIds) ? t.summary.priorRunIds : [],
+  );
+  const runLlmUsage = run?.llmUsage || null;
+  const runLlmSourceLabel =
+    runLlmUsage?.costSource === "vendor_api" ? "vendor API"
+      : runLlmUsage?.costSource === "estimated" ? "estimated"
+        : runLlmUsage?.costSource === "mixed" ? "vendor API + estimated"
+          : runLlmUsage?.costSource === "local" ? "local"
+            : runLlmUsage?.costSource === "tokens_only" ? "tokens only"
+              : "";
+
+  async function stopRun() {
+    setStopping(true);
+    try {
+      const res: any = await rtPost<any>(`/api/runs/${encodeURIComponent(runId)}/stop`, {});
+      notify(res?.message || "Stop requested.");
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["rt-trace", runId] }),
+        qc.invalidateQueries({ queryKey: ["rt-runs"] }),
+        qc.invalidateQueries({ queryKey: ["rt-status"] }),
+      ]);
+    } catch (e: any) {
+      notify(String(e?.message || e), true);
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  async function resumeRun() {
+    setResuming(true);
+    try {
+      const res: any = await rtPost<any>(`/api/runs/${encodeURIComponent(runId)}/resume`, {});
+      notify("Run resumed — continuing the same run.");
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["rt-trace", runId] }),
+        qc.invalidateQueries({ queryKey: ["rt-report", runId] }),
+        qc.invalidateQueries({ queryKey: ["rt-runs"] }),
+        qc.invalidateQueries({ queryKey: ["rt-status"] }),
+      ]);
+      void res;
+    } catch (e: any) {
+      notify(String(e?.message || e), true);
+    } finally {
+      setResuming(false);
+    }
+  }
+
+  const hasIncompleteTargets = runTargets.some((t: any) => normRunStatus(t.status) !== "completed");
+  const canResume = terminal && (st === "failed" || st === "stopped" || hasIncompleteTargets);
+
+  return (
+    <div className="ppx-run-detail">
+      <div className="ppx-row-between">
+        <button type="button" className="pp-btn pp-btn-ghost pp-btn-sm" onClick={onBack}>
+          <ArrowLeft size={13} /> All runs
+        </button>
+        <button
+          type="button"
+          className="pp-btn pp-btn-ghost pp-btn-sm"
+          onClick={() => {
+            void qc.invalidateQueries({ queryKey: ["rt-trace", runId] });
+            void qc.invalidateQueries({ queryKey: ["rt-report", runId] });
+          }}
+        >
+          <RefreshCw size={12} /> Refresh
+        </button>
+      </div>
+
+      {traceQ.error && (
+        <div className="ppx-panel ppx-error">{String((traceQ.error as Error)?.message || traceQ.error)}</div>
+      )}
+
+      {run && (
+        <div className="ppx-panel ppx-run-head">
+          <div className="ppx-run-head-main">
+            <div className="ppx-row" style={{ gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+              <span className="ppx-run-id">{run.id}</span>
+              <StatusPill status={st} />
+              <span className="ppx-muted">
+                {fmtWhen(run.startedAt || run.createdAt)} →{" "}
+                {run.finishedAt ? fmtWhen(run.finishedAt) : st === "running" || st === "queued" ? "in progress" : "—"} ·{" "}
+                {fmtDur(run.durationMs)}
+              </span>
+            </div>
+            <p className="ppx-run-goal">{run.goal || "Agentic reconnaissance run"}</p>
+            <div className="ppx-run-stats">
+              <span>
+                <b>{runTargets.length}</b> target(s)
+              </span>
+              <span>
+                <b>{fmtNum(agents.length)}</b> agent(s) · <b>{fmtNum(agents.filter((a: any) => a.parentId).length)}</b> spawned
+              </span>
+              <span>
+                <b>{fmtNum(findings.length)}</b> finding(s) in this run
+              </span>
+              <span>
+                <b>{fmtNum(run.newFindings ?? 0)}</b> new
+              </span>
+              <span>
+                <b>{fmtNum(run.requests ?? 0)}</b> tool call(s)
+              </span>
+              {Number(run.attempt ?? 1) > 1 && (
+                <span title={`Run resumed ${fmtNum(run.resumeCount ?? 0)} time(s)`}>
+                  <b>{fmtNum(run.attempt)}</b> attempt
+                </span>
+              )}
+              {runLlmUsage && Number(runLlmUsage.calls || 0) > 0 && (
+                <>
+                  <span
+                    title={`LLM tokens: ${fmtNum(runLlmUsage.promptTokens)} in · ${fmtNum(runLlmUsage.completionTokens)} out · ${fmtNum(runLlmUsage.totalTokens)} total across ${fmtNum(runLlmUsage.calls)} call(s)${runLlmSourceLabel ? ` · ${runLlmSourceLabel}` : ""}`}
+                  >
+                    <b>{fmtUsd(runLlmUsage.costUsd)}</b> LLM cost
+                    {runLlmSourceLabel ? ` (${runLlmSourceLabel})` : ""}
+                  </span>
+                  <span>
+                    <b>{fmtNum(runLlmUsage.totalTokens)}</b> LLM tokens
+                  </span>
+                </>
+              )}
+              {priorContextCount > 0 && (
+                <span title={`Previous run context loaded: ${priorContextIds.join(", ") || "earlier runs"}`}>
+                  <b>{fmtNum(priorContextCount)}</b> prior run context
+                </span>
+              )}
+            </div>
+            {run.error && <div className="ppx-error">{run.error}</div>}
+            {Array.isArray(run.summary?.coverageWarnings) && run.summary.coverageWarnings.length > 0 && (
+              <div className="ppx-warning">
+                Partial coverage:{" "}
+                {run.summary.coverageWarnings
+                  .map((w: any) => String(w?.warning || "").trim())
+                  .filter(Boolean)
+                  .join(" · ")}
+              </div>
+            )}
+          </div>
+          <div
+            className="ppx-run-cost"
+            title="Agent tool executions — MCP tool-enforcer calls plus Docker sandbox commands"
+          >
+            <span className="ppx-kicker">Tool calls</span>
+            <b className="ppx-run-cost-amount">{fmtNum(run.requests ?? 0)}</b>
+            <span className="ppx-run-cost-sub">
+              {mcpCount} MCP · {sandboxCount} sandbox ·{" "}
+              {run.summary?.sandboxBackend ? `sandbox: ${run.summary.sandboxBackend} · ` : ""}
+              {run.summary?.llm?.model ? `${run.summary.llm.provider} · ${run.summary.llm.model}` : "live LLM"}
+            </span>
+          </div>
+          <div className="ppx-run-head-actions">
+            {(st === "running" || st === "queued") && (
+              <button
+                type="button"
+                className="pp-btn pp-btn-ghost pp-btn-sm"
+                disabled={stopping}
+                onClick={() => void stopRun()}
+                title="Stop the active run at the next safe step"
+              >
+                <X size={12} /> {stopping ? "Stopping…" : "Stop run"}
+              </button>
+            )}
+            {canResume && (
+              <button
+                type="button"
+                className="pp-btn pp-btn-sm"
+                disabled={resuming}
+                onClick={() => void resumeRun()}
+                title="Continue this same run from its failed or stopped targets, keeping all prior trace data"
+              >
+                <RotateCcw size={12} /> {resuming ? "Resuming…" : "Resume run"}
+              </button>
+            )}
+            {terminal && reportAvailable && (
+              <>
+                <a className="pp-btn pp-btn-ghost pp-btn-sm" href={`${reportBase}?format=html&download=1`}>
+                  <Download size={12} /> Export HTML
+                </a>
+                <a className="pp-btn pp-btn-ghost pp-btn-sm" href={`${reportBase}?format=md&download=1`}>
+                  <Download size={12} /> Export Markdown
+                </a>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {run && (
+        <RunAskPanel
+          runId={runId}
+          agents={agentsFor}
+          running={st === "running" || st === "queued"}
+          runStatus={st}
+          selectedTargetId={selTarget}
+          selectedAgentId={activeAgent}
+          notify={notify}
+        />
+      )}
+
+      {run && (
+        <CollapsiblePanel
+          collapseKey={`run:${runId}:report`}
+          panelClass="ppx-panel ppx-report-panel"
+          icon={<FileText size={15} />}
+          title="Report"
+          subtitle="Agent-authored narrative + factual trace · human-readable, no raw logs"
+        >
+          {!terminal ? (
+            <div className="ppx-muted">
+              {st === "running" || st === "queued"
+                ? "The report is generated automatically from the LLM narrative and the recorded trace when the run finishes."
+                : "No report is available for this run."}
+            </div>
+          ) : reportQ.isLoading ? (
+            <div className="ppx-muted">Loading report…</div>
+          ) : reportAvailable ? (
+            <div className="ppx-report">
+              <div className="ppx-report-title">{report.report.title}</div>
+              <div className="ppx-report-meta">
+                Generated by{" "}
+                {report.report.source === "llm-engine"
+                  ? "the live LLM engine"
+                  : report.report.source || "the engine"}{" "}
+                · {fmtWhen(report.report.generatedAt)}
+                {report.report.meta?.agentCount != null
+                  ? ` · ${report.report.meta.agentCount} agent(s) · ${report.report.meta.spawnedAgentCount ?? 0} spawned`
+                  : ""}
+                {report.report.meta?.mcpCalls != null
+                  ? ` · ${report.report.meta.mcpCalls} MCP · ${report.report.meta.sandboxCommands ?? 0} sandbox`
+                  : ""}
+                {report.report.meta?.llm?.model ? ` · ${report.report.meta.llm.provider} · ${report.report.meta.llm.model}` : ""}
+                {report.report.meta?.llm?.usage?.totalTokens != null
+                  ? ` · ${fmtNum(report.report.meta.llm.usage.totalTokens)} tokens`
+                  : ""}
+                {report.report.meta?.llm?.cost?.costUsd != null
+                  ? ` · ${fmtUsd(report.report.meta.llm.cost.costUsd)} (${report.report.meta.llm.cost.costSource || "reported"})`
+                  : ""}
+              </div>
+              {report.report.meta?.reportError && (
+                <div className="ppx-error">
+                  LLM report narrative unavailable: {String(report.report.meta.reportError)}
+                </div>
+              )}
+              <div className="rt-report-links">
+                <a className="ppx-link" href={`${reportBase}?format=md`} target="_blank" rel="noreferrer">
+                  Open Markdown
+                </a>
+                <a className="ppx-link" href={`${reportBase}?format=html`} target="_blank" rel="noreferrer">
+                  Open HTML
+                </a>
+                <span className="ppx-muted ppx-small">·</span>
+                <a className="pp-btn pp-btn-ghost pp-btn-sm" href={`${reportBase}?format=md&download=1`}>
+                  <Download size={12} /> MD
+                </a>
+                <a className="pp-btn pp-btn-ghost pp-btn-sm" href={`${reportBase}?format=html&download=1`}>
+                  <Download size={12} /> HTML
+                </a>
+              </div>
+              {(report.report.sections || []).map((s: any, i: number) => (
+                <section key={s.id || i} className="ppx-report-section">
+                  <h4>{s.title}</h4>
+                  <MarkdownBody text={s.body || ""} />
+                </section>
+              ))}
+            </div>
+          ) : (
+            <div className="ppx-muted">
+              No report is stored for this run
+              {reportQ.error ? ` (${String((reportQ.error as Error)?.message || reportQ.error)})` : ""}.
+            </div>
+          )}
+        </CollapsiblePanel>
+      )}
+
+      {trace && (
+        <CollapsiblePanel
+          collapseKey={`run:${runId}:findings`}
+          panelClass="ppx-panel"
+          icon={<FileText size={15} />}
+          title="Findings in this run"
+          subtitle={
+            <>
+              {findings.length} recorded · {findings.filter((f: any) => f.isNew).length} new
+            </>
+          }
+        >
+          {!findings.length ? (
+            <div className="ppx-muted">No findings were recorded by this run.</div>
+          ) : (
+            <div className="pp-table-wrap pm2-scroll" style={{ maxHeight: 420 }}>
+              <table className="pm2-table">
+                <thead>
+                  <tr>
+                    <th>Severity</th>
+                    <th>Finding</th>
+                    <th>Target</th>
+                    <th>Status</th>
+                    <th>Run</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {findings.map((f: any) => (
+                    <tr key={f.id}>
+                      <td>
+                        <SevPill severity={f.severity} />
+                      </td>
+                      <td>
+                        <b>{shortText(f.title || "", 110)}</b>
+                        <div className="pm2-muted pm2-mono">{f.id}</div>
+                      </td>
+                      <td className="pm2-mono">{f.targetId}</td>
+                      <td>
+                        <StatusPill status={f.status} />
+                      </td>
+                      <td>
+                        {f.isNew ? (
+                          <span className="ppx-pill ppx-st-ok">new</span>
+                        ) : (
+                          <span className="ppx-pill ppx-st-muted">seen before</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CollapsiblePanel>
+      )}
+
+      {trace && (
+        <div className="ppx-run-body">
+          <CollapsiblePanel
+            collapseKey={`run:${runId}:team`}
+            panelClass="ppx-panel ppx-team-panel"
+            icon={<Bot size={15} />}
+            title="Targets & agents"
+            subtitle="Click a target or agent to filter the action timeline"
+          >
+            {runTargets.length > 1 && (
+              <div className="rt-run-target-pick" role="group" aria-label="Run targets">
+                {runTargets.map((t: any) => (
+                  <button
+                    key={t.targetId}
+                    type="button"
+                    className={`pm2-chipbtn${selTarget === t.targetId ? " active" : ""}`}
+                    aria-pressed={selTarget === t.targetId}
+                    onClick={() => {
+                      setSelTarget(String(t.targetId));
+                      setSelAgent(null);
+                      setActionId(null);
+                    }}
+                  >
+                    {t.targetId}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="ppx-team">
+              {runTargets.map((t: any) => {
+                const tst = normRunStatus(t.status);
+                const sum = t.summary || {};
+                return (
+                  <button
+                    key={t.targetId}
+                    type="button"
+                    className={`ppx-agent-card${selTarget === t.targetId ? " active" : ""}`}
+                    onClick={() => {
+                      setSelTarget(String(t.targetId));
+                      setSelAgent(null);
+                      setActionId(null);
+                    }}
+                  >
+                    <div className="ppx-agent-top">
+                      <span className="ppx-agent-role">
+                        <Bot size={13} /> {t.targetId}
+                      </span>
+                      <StatusPill status={tst} />
+                    </div>
+                    <div className="ppx-agent-meta">
+                      {sum.runNumber ? <span>run #{sum.runNumber}</span> : null}
+                      <span>{fmtNum(sum.agentCount ?? 0)} agent(s)</span>
+                      <span>{fmtNum(t.requests ?? 0)} tools</span>
+                      <span>{fmtNum(t.findings ?? 0)} findings</span>
+                      <span>{fmtNum(t.newFindings ?? 0)} new</span>
+                      <span>{fmtDur(t.durationMs)}</span>
+                      {Number(sum.priorRunCount ?? 0) > 0 && (
+                        <span title={`Context from: ${(sum.priorRunIds || []).join(", ")}`}>
+                          {fmtNum(sum.priorRunCount)} prior run(s) in context
+                        </span>
+                      )}
+                    </div>
+                    <div className="ppx-agent-parent">{t.url || t.host || sum.url || sum.host || "—"}</div>
+                    {sum.error && <div className="ppx-error">{String(sum.error)}</div>}
+                    {t.configured === false && (
+                      <div className="ppx-agent-parent">removed from configuration after this run</div>
+                    )}
+                  </button>
+                );
+              })}
+              {!runTargets.length && <div className="ppx-muted">No targets recorded for this run.</div>}
+            </div>
+            <div className="pp-subhead">
+              Agents{selTarget ? ` · ${selTarget}` : ""} · {agentsFor.length} created ·{" "}
+              {agentsFor.filter((a: any) => a.parentId).length} spawned
+            </div>
+            <div className="ppx-team">
+              {agentsFor.map((a: any) => {
+                const parent = a.parentId ? agentById.get(String(a.parentId)) : null;
+                const selected = activeAgent === String(a.id);
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className={`ppx-agent-card${selected ? " active" : ""}`}
+                    style={{ marginLeft: Math.min(Number(a.depth) || 0, 4) * 12 }}
+                    onClick={() => {
+                      setSelAgent(selected ? null : String(a.id));
+                      setActionId(null);
+                    }}
+                    title="Click to filter the action timeline to this agent"
+                  >
+                    <div className="ppx-agent-top">
+                      <span className="ppx-agent-role">
+                        <GitBranch size={13} /> {a.name}
+                        <span className="ppx-muted"> · {a.role}</span>
+                      </span>
+                      <StatusPill status={a.status} />
+                    </div>
+                    <div className="ppx-agent-meta">
+                      <span>{Number(a.depth) === 0 ? "root" : `depth ${a.depth}`}</span>
+                      <span>{fmtNum(a.steps)} step(s)</span>
+                      <span>{fmtNum(a.requests)} tool(s)</span>
+                      <span>{fmtNum(a.findings)} findings</span>
+                      <span>{fmtNum(a.children)} child(ren)</span>
+                      <span>{fmtDur(a.durationMs)}</span>
+                      {a.llmUsage && Number(a.llmUsage.calls || 0) > 0 && (
+                        <span
+                          className="ppx-agent-cost"
+                          title={`${fmtNum(a.llmUsage.totalTokens)} LLM tokens · ${fmtUsd(a.llmUsage.costUsd)} (${a.llmUsage.costSource})`}
+                        >
+                          {fmtNum(a.llmUsage.totalTokens)} tok · {fmtUsd(a.llmUsage.costUsd)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="ppx-agent-parent">
+                      {parent ? `parent: ${parent.name} (${parent.role})` : "spawned by engine as root orchestrator"} ·{" "}
+                      {a.id}
+                    </div>
+                    <div className="ppx-small">Objective: {shortText(a.objective || "", 200)}</div>
+                    {a.summary && (
+                      <div className="ppx-small">
+                        <b>Result:</b> {shortText(a.summary, 240)}
+                      </div>
+                    )}
+                    {a.error && <div className="ppx-error">{String(a.error)}</div>}
+                  </button>
+                );
+              })}
+              {!agentsFor.length && <div className="ppx-muted">No agents created for this target yet.</div>}
+            </div>
+          </CollapsiblePanel>
+
+          <CollapsiblePanel
+            collapseKey={`run:${runId}:timeline`}
+            panelClass="ppx-panel ppx-timeline-panel"
+            icon={<Terminal size={15} />}
+            title={selTarget ? `${selTarget} — agents & actions` : "Agents & actions"}
+            subtitle={
+              <>
+                {agentsShown.length} agent(s) · {selectedActions.length} action(s) · click an action for exact input/output
+              </>
+            }
+          >
+            {(st === "running" || st === "queued") && (
+              <div className="ppx-live-note">
+                The live agents are working… spawns, agent steps and tool calls appear as they complete.
+              </div>
+            )}
+            <div className="ppx-timeline">
+              {!activeAgent && preflightActions.length > 0 && (
+                <div className="ppx-step">
+                  <div className="ppx-step-rail">
+                    <span className="ppx-step-dot" />
+                  </div>
+                  <div className="ppx-step-body">
+                    <div className="ppx-step-head">
+                      <span className="ppx-step-no">Engine preflight</span>
+                      <span className="ppx-muted">LLM readiness</span>
+                    </div>
+                    <ActionRows rows={preflightActions} onOpen={(id) => setActionId(id)} />
+                  </div>
+                </div>
+              )}
+              {agentsShown.map((a: any, idx: number) => {
+                const parent = a.parentId ? agentById.get(String(a.parentId)) : null;
+                const agentActions = actionsForAgent(String(a.id));
+                return (
+                  <div className="ppx-step" key={a.id}>
+                    <div className="ppx-step-rail">
+                      <span className="ppx-step-dot" />
+                    </div>
+                    <div className="ppx-step-body">
+                      <div className="ppx-step-head">
+                        <span className="ppx-step-no">
+                          Agent {a.spawnOrder ?? idx + 1} · {a.name}{" "}
+                          <span className="ppx-muted">({a.role})</span>
+                        </span>
+                        <StatusPill status={a.status} />
+                        <span className="ppx-muted">
+                          {parent ? `spawned by ${parent.name}` : "root orchestrator"}
+                        </span>
+                        <span className="ppx-muted">{fmtWhen(a.startedAt || a.createdAt)}</span>
+                        <span className="ppx-muted">{fmtDur(a.durationMs)}</span>
+                      </div>
+                      <div className="ppx-muted ppx-small">Objective: {shortText(a.objective || "", 220)}</div>
+                      {a.summary && (
+                        <div className="ppx-step-text">
+                          <b>Result:</b> {shortText(a.summary, 420)}
+                        </div>
+                      )}
+                      {a.error && <div className="ppx-error">{String(a.error)}</div>}
+                      {agentActions.length > 0 ? (
+                        <ActionRows rows={agentActions} onOpen={(id) => setActionId(id)} />
+                      ) : (
+                        <div className="ppx-muted ppx-small">No actions recorded for this agent yet.</div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {!agentsShown.length && !preflightActions.length && (
+                <div className="ppx-muted">No agents recorded yet.</div>
+              )}
+            </div>
+          </CollapsiblePanel>
+
+          <CollapsiblePanel
+            collapseKey={`run:${runId}:results`}
+            panelClass="ppx-panel ppx-result-panel"
+            icon={<FileText size={15} />}
+            title="Agent results & delegations"
+            subtitle="Full task results, delegated child outputs and recorded findings for every agent"
+            defaultCollapsed
+          >
+            <div className="ppx-results-list">
+              {agentsShown.map((a: any) => {
+                const parent = a.parentId ? agentById.get(String(a.parentId)) : null;
+                const delegations: any[] = Array.isArray(a.delegations)
+                  ? a.delegations
+                  : agentsFor
+                      .filter((x: any) => String(x.parentId || "") === String(a.id))
+                      .map((x: any) => ({
+                        id: x.id, name: x.name, role: x.role, objective: x.objective,
+                        status: x.status, summary: x.summary, error: x.error,
+                        steps: x.steps, requests: x.requests, findings: x.findings,
+                      }));
+                const agentMessages = actionsForAgent(String(a.id)).filter(
+                  (act: any) => act.tool === "agent.message",
+                );
+                const recorded: any[] = Array.isArray(a.recordedFindings)
+                  ? a.recordedFindings
+                  : (() => {
+                      const seen = new Set<string>();
+                      const out: any[] = [];
+                      for (const act of actionsForAgent(String(a.id))) {
+                        if (act.tool !== "finding.record" || !act.ok) continue;
+                        const fid = String(act.result?.findingId || "");
+                        if (!fid || seen.has(fid)) continue;
+                        const f = findings.find((x: any) => String(x.id) === fid);
+                        if (f) {
+                          seen.add(fid);
+                          out.push(f);
+                        }
+                      }
+                      return out;
+                    })();
+                return (
+                  <div className="ppx-result-card" key={a.id}>
+                    <div className="ppx-result-head">
+                      <b className="ppx-agent-role">
+                        <GitBranch size={13} /> {a.name}
+                        <span className="ppx-muted"> · {a.role}</span>
+                      </b>
+                      <StatusPill status={a.status} />
+                      <span className="ppx-muted ppx-small">
+                        {parent ? `spawned by ${parent.name}` : "root orchestrator"} · depth {a.depth} ·{" "}
+                        {fmtNum(a.steps)} step(s) · {fmtNum(a.requests)} tool(s) · {fmtDur(a.durationMs)}
+                      </span>
+                    </div>
+                    <div className="ppx-result-block">
+                      <div className="ppx-drawer-label">Task objective</div>
+                      <div className="ppx-result-output">{a.objective || "—"}</div>
+                    </div>
+                    <div className="ppx-result-block">
+                      <div className="ppx-drawer-label">Result output</div>
+                      <div className="ppx-result-output">
+                        {a.summary || (a.status === "running" || a.status === "queued"
+                          ? "Agent is still working — result will appear when it finishes."
+                          : "No result summary recorded.")}
+                      </div>
+                    </div>
+                    {a.error && (
+                      <div className="ppx-result-block">
+                        <div className="ppx-drawer-label">Error</div>
+                        <div className="ppx-error">{String(a.error)}</div>
+                      </div>
+                    )}
+                    {agentMessages.length > 0 && (
+                      <div className="ppx-result-block">
+                        <div className="ppx-drawer-label">Messages ({agentMessages.length})</div>
+                        {agentMessages.map((m: any) => {
+                          const ma = m.arguments || {};
+                          const mr = m.result || {};
+                          const delivered = Array.isArray(mr.deliveredTo) ? mr.deliveredTo.join(", ") : "";
+                          return (
+                            <div className="ppx-result-delegation" key={m.id}>
+                              <div className="ppx-result-head" style={{ marginBottom: 2 }}>
+                                <b>→ {ma.to || "main"}</b>
+                                <span className="ppx-muted ppx-small">
+                                  {delivered ? `delivered: ${delivered}` : ""}
+                                  {mr.viaMain ? ` · via main${mr.viaMainName ? ` (${mr.viaMainName})` : ""}` : ""}
+                                  {ma.step != null ? ` · step ${ma.step}` : ""}
+                                </span>
+                              </div>
+                              <div className="ppx-result-output">{ma.message || ""}</div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {delegations.length > 0 && (
+                      <div className="ppx-result-block">
+                        <div className="ppx-drawer-label">Delegations ({delegations.length})</div>
+                        {delegations.map((d: any) => (
+                          <div className="ppx-result-delegation" key={d.id}>
+                            <div className="ppx-result-head" style={{ marginBottom: 2 }}>
+                              <b>{d.name}</b>
+                              <span className="ppx-muted"> · {d.role}</span>
+                              <StatusPill status={d.status} />
+                              <span className="ppx-muted ppx-small">
+                                {fmtNum(d.steps)} step(s) · {fmtNum(d.requests)} tool(s)
+                              </span>
+                            </div>
+                            <div className="ppx-small ppx-muted">Objective: {d.objective || "—"}</div>
+                            <div className="ppx-result-output">
+                              {d.summary || d.error || (d.status === "queued" ? "Queued — not started yet." : "No result yet.")}
+                            </div>
+                            {d.error && d.summary && <div className="ppx-error">{String(d.error)}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {recorded.length > 0 && (
+                      <div className="ppx-result-block">
+                        <div className="ppx-drawer-label">Recorded findings ({recorded.length})</div>
+                        {recorded.map((f: any) => (
+                          <div className="ppx-result-finding" key={f.id}>
+                            <div className="ppx-result-head" style={{ marginBottom: 2 }}>
+                              <SevPill severity={f.severity} />
+                              <b>{f.title}</b>
+                              <span className="ppx-muted ppx-small">
+                                {f.id} · {f.category || "finding"} · {f.status || "open"}
+                              </span>
+                            </div>
+                            <div className="ppx-small">{f.description || ""}</div>
+                            <div className="ppx-muted ppx-small">
+                              Location: <span className="ppx-mono">{f.location || "—"}</span>
+                            </div>
+                            {f.evidence && (
+                              <div className="ppx-muted ppx-small">
+                                Evidence: <span className="ppx-mono">{shortText(f.evidence, 260)}</span>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {!agentsShown.length && <div className="ppx-muted">No agents recorded yet.</div>}
+            </div>
+          </CollapsiblePanel>
+        </div>
+      )}
+
+      {actionId != null && (
+        <ActionDrawer runId={runId} actionId={actionId} onClose={() => setActionId(null)} />
+      )}
+      {traceQ.isLoading && !trace && <div className="ppx-panel ppx-muted">Loading run…</div>}
+      {!traceQ.isLoading && !trace && !traceQ.error && (
+        <div className="ppx-panel ppx-muted">Run not found.</div>
+      )}
+      {run && (st === "running" || st === "queued") && (
+        <div className="ppx-muted ppx-small">
+          Live — refreshing every few seconds while the run is in progress.
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ runs list */
+export function RunsPage({
+  runId,
+  setRunId,
+  notify,
+  targetId,
+}: {
+  runId: string | null;
+  setRunId: (id: string | null) => void;
+  notify: (m: string, bad?: boolean) => void;
+  targetId?: string | null;
+}) {
+  const runsQ = useQuery({
+    queryKey: ["rt-runs", targetId ?? null],
+    queryFn: () =>
+      rt<any>(`/api/runs?limit=50${targetId ? `&targetId=${encodeURIComponent(targetId)}` : ""}`),
+    refetchInterval: 6000,
+    enabled: !runId,
+  });
+  if (runId) return <RunDetail runId={runId} onBack={() => setRunId(null)} notify={notify} />;
+  const items: any[] = runsQ.data?.runs || [];
+  return (
+    <div className="ppx-runs">
+      <CollapsiblePanel
+        collapseKey="runs:list"
+        panelClass="ppx-panel"
+        icon={<FileText size={15} />}
+        title={targetId ? `Runs · ${targetId}` : "Runs"}
+        subtitle={`${items.length} recorded`}
+        right={
+          <button type="button" className="pp-btn pp-btn-ghost pp-btn-sm" onClick={() => void runsQ.refetch()}>
+            <RefreshCw size={12} /> Refresh
+          </button>
+        }
+      >
+        {runsQ.error && <div className="ppx-error">{String((runsQ.error as Error)?.message || runsQ.error)}</div>}
+        {!items.length && !runsQ.isLoading && (
+          <div className="ppx-muted">
+            No runs recorded{targetId ? ` for ${targetId}` : ""} yet. Start an agentic reconnaissance run from Overview.
+          </div>
+        )}
+        <div className="ppx-run-list">
+          {items.map((r) => {
+            const st = normRunStatus(r.status);
+            const targetCount = r.targetCount ?? (r.targetIds || []).length;
+            const newCount = r.newCount ?? r.newFindings ?? 0;
+            return (
+              <button key={r.id} type="button" className="ppx-run-row" onClick={() => setRunId(r.id)}>
+                <div className="ppx-run-row-main">
+                  <div className="ppx-row" style={{ gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+                    <span className="ppx-run-id">{r.id}</span>
+                    <StatusPill status={st} />
+                    {r.reportAvailable ? (
+                      <span className="ppx-pill ppx-st-ok">report</span>
+                    ) : (
+                      <span className="ppx-pill ppx-st-muted">no report</span>
+                    )}
+                  </div>
+                  <div className="ppx-run-row-goal">{shortText(r.goal || "Agentic reconnaissance run", 190)}</div>
+                  <div className="ppx-run-row-meta">
+                    <span>{fmtWhen(r.startedAt)}</span>
+                    <span>{fmtDur(r.durationMs)}</span>
+                    <span>
+                      {targetCount} target{targetCount === 1 ? "" : "s"}
+                    </span>
+                    <span>{fmtNum(r.agentCount ?? 0)} agent(s)</span>
+                    <span>{fmtNum(r.requests)} tool calls</span>
+                    <span>{fmtNum(newCount)} new</span>
+                  </div>
+                </div>
+                <div className="ppx-run-row-outcomes">
+                  <span>
+                    <b>{fmtNum(r.findings)}</b> findings
+                  </span>
+                  <span>
+                    <b>{fmtNum(newCount)}</b> new
+                  </span>
+                  {Number(r.newCritical) > 0 ? (
+                    <span className="ppx-bad">
+                      <b>{fmtNum(r.newCritical)}</b> new critical
+                    </span>
+                  ) : null}
+                  <span>
+                    <b>{fmtNum(r.requests)}</b> tool calls
+                  </span>
+                  <span>
+                    <b>{fmtNum(r.agentCount ?? 0)}</b> agents
+                  </span>
+                  <ChevronRight size={16} />
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </CollapsiblePanel>
+    </div>
+  );
+}

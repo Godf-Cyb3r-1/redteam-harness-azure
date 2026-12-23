@@ -1,0 +1,161 @@
+/* RedTeam Harness — additions layered on the shared PatchPilot design system.
+   The base tokens live in standalone.css; page styles live in redteam-pages.css. */
+
+:root {
+  /* knowledge-graph node kinds unique to the attack-surface board */
+  --kind-cookie: #f472b6;
+  --kind-path: #a3e635;
+  --kind-control: #facc15;
+}
+
+:root[data-theme="light"] {
+  --kind-cookie: #be185d;
+  --kind-path: #4d7c0f;
+  --kind-control: #a16207;
+}
+
+/* ------------------------- finding / run status pills (overview table) ------------------------- */
+.pm2-st-confirmed {
+  color: var(--st-work);
+  border-color: var(--st-work-border);
+  background: var(--st-work-bg);
+}
+.pm2-st-fixed {
+  color: var(--st-ok);
+  border-color: var(--st-ok-border);
+  background: var(--st-ok-bg);
+}
+.pm2-st-accepted {
+  color: var(--st-warn);
+  border-color: var(--st-warn-border);
+  background: var(--st-warn-bg);
+}
+.pm2-st-false_positive {
+  color: var(--st-muted);
+  border-color: var(--st-muted-border);
+  background: var(--st-muted-bg);
+}
+.pm2-st-stopped {
+  color: var(--st-warn);
+  border-color: var(--st-warn-border);
+  background: var(--st-warn-bg);
+}
+
+/* ------------------------- report markdown: ordered lists + tables ------------------------- */
+.ppx-md-ordered {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin: 0.28rem 0;
+}
+.ppx-md-num {
+  flex: 0 0 auto;
+  color: var(--color-muted);
+  font-family: var(--font-outlier);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+.ppx-md-table-wrap {
+  overflow-x: auto;
+  margin: 0.5rem 0;
+  border: 1px solid var(--rule-soft);
+  border-radius: 8px;
+}
+.ppx-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.76rem;
+}
+.ppx-md-table th {
+  text-align: left;
+  color: var(--color-muted);
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 0.42rem 0.55rem;
+  border-bottom: 1px solid var(--color-rule-2);
+  background: var(--surface-subtle);
+  white-space: nowrap;
+}
+.ppx-md-table td {
+  padding: 0.42rem 0.55rem;
+  border-bottom: 1px solid var(--rule-soft);
+  vertical-align: top;
+  word-break: break-word;
+}
+.ppx-md-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* ------------------------- finding triage form (drawer) ------------------------- */
+.rt-triage-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  border: 1px solid var(--rule-soft);
+  border-radius: 9px;
+  padding: 0.65rem 0.7rem;
+  background: var(--surface-inset);
+}
+.rt-triage-row {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+.rt-triage-row .pp-field {
+  flex: 1;
+  min-width: 170px;
+}
+.rt-triage-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* ------------------------- settings helpers ------------------------- */
+.rt-sow-note {
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+.rt-sow-note > b {
+  display: block;
+  margin-bottom: 0.2rem;
+  font-size: 0.82rem;
+  color: var(--color-ink);
+}
+.rt-two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.6rem;
+}
+.rt-run-target-pick {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.rt-report-links {
+  display: inline-flex;
+  gap: 0.55rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* ------------------------- header chips: keep on one row at laptop widths ------------------------- */
+.rt-head-chips {
+  gap: 0.3rem 0.4rem;
+  align-items: center;
+}
+.rt-head-chips .pm-chip {
+  padding: 0.22rem 0.48rem;
+}
+.rt-head-chips .rt-llm-chip .pm-chip-label {
+  max-width: 8.5rem;
+}
+
+/* keep target ids on one line in the findings table */
+.pm2-table td.pm2-mono {
+  white-space: nowrap;
+}
