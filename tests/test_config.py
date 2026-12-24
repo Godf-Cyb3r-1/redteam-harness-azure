@@ -202,8 +202,8 @@ def test_engine_config_defaults_and_public_exposure(tmp_path: Path):
     assert engine.maxSandboxSeconds == 3600
     assert cfg_phase_defaults() == (2, "Agentic Red Team")
     assert engine.coverageReview is True
-    assert engine.maxCoverageRounds == 8
-    assert engine.maxGapAgentsPerRound == 4
+    assert engine.maxCoverageRounds == 0
+    assert engine.maxGapAgentsPerRound == 0
     assert engine.sandboxBackend == "docker"
     assert engine.instaboxMachine == ""
     assert engine.instaboxAccount == ""
@@ -346,8 +346,8 @@ def test_engine_config_is_loaded_and_validated(tmp_path: Path):
         {"maxDepth": -1}, {"maxDepth": 1001},
         {"maxSandboxSeconds": 0}, {"maxSandboxSeconds": 86401},
         {"maxSandboxSeconds": True}, {"maxSandboxSeconds": 60.0},
-        {"maxCoverageRounds": -1}, {"maxCoverageRounds": 21},
-        {"maxGapAgentsPerRound": 0}, {"maxGapAgentsPerRound": 9},
+        {"maxCoverageRounds": -1}, {"maxCoverageRounds": 1001},
+        {"maxGapAgentsPerRound": -1}, {"maxGapAgentsPerRound": 1001},
         {"maxGapAgentsPerRound": False},
         {"coverageReview": "maybe"},
         {"unknownKnob": 1},

@@ -405,8 +405,10 @@ REPORT_SYSTEM = (
     "cards from real tool outputs, form their own hypotheses with no fixed stage flow or "
     "static vulnerability checklist, use a dynamic leads board (open/exploring/candidate/"
     "verified/rejected/parked), and independently verify candidates before findings are "
-    "promoted. Coverage self-evaluation is observational reporting only and never dispatches "
-    "gap agents. "
+    "promoted. Coverage self-evaluation runs after the team and after every gap-remediation round; "
+    "the engine dispatches gap-remediation agents for remaining gaps, re-evaluates coverage, and "
+    "keeps iterating until coverage is proven 100% (or no progress is made / configured rounds are "
+    "exhausted). Incomplete coverage marks the target failed instead of completed. "
     "The harness provides no built-in recon/scanner tools: each agent chooses tools through "
     "the cybersecurity-tool-enforcer MCP server and executes the chosen tools in its own "
     "per-agent execution sandbox (Docker container, Instabox remote shell via ibx.sh, or local "
@@ -418,9 +420,9 @@ REPORT_SYSTEM = (
     "Limitations. Write concise, operator-grade prose for each narrative field. The methodology must "
     "describe the agent spawning, the cybersecurity-tool-enforcer MCP selection step, the per-agent "
     "sandbox tool execution, the dynamic leads board with independent verification and the "
-    "coverage self-evaluation reporting step. The coverage narrative must report the recorded coverage "
-    "results, remaining gaps and acknowledgements exactly as recorded, and state that coverage is "
-    "observational reporting only (no gap agents were dispatched). "
+    "coverage self-evaluation and gap-remediation rounds. The coverage narrative must report the recorded "
+    "coverage results, gap-remediation rounds and gap agents, remaining gaps and acknowledgements "
+    "exactly as recorded. "
     "The findings narrative must refer to the recorded finding IDs and triage statuses; verified "
     "leads were independently reproduced and rejected candidates were not promoted. "
     "Recommendations must be concrete remediation or follow-up actions derived from the recorded "
@@ -1015,7 +1017,7 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         "3. **MCP tool selection** — there are no built-in recon/scanner tools in the harness. Agents call the `cybersecurity-tool-enforcer` MCP server (`recommend_tool`, `search_tools`, `list_tools`, `get_tool`, `compare_tools`, `environment_info`, `check_installed`, `install_plan`, `verify_install`, `list_categories`, `catalogue_stats`) to choose/inspect/plan/verify the best security tool before running it. Each call and its result are recorded as `mcp.call` / `mcp.tool`.",
         "4. **Per-agent execution sandbox** — every agent has its own persistent execution environment (Docker container, Instabox remote shell via `ibx.sh`, or local host workspace, depending on `engine.sandboxBackend`) and runs shell commands inside it. Each command, exit code, stdout/stderr and timing is recorded as `sandbox.exec` / `sandbox.exec` events.",
         "5. **Findings, graph and report** — agents record evidence-backed findings via the `findings` tool; the engine upserts them by fingerprint (preserving operator triage), rebuilds the attack-surface graph and assembles this report from the factual agent/tool trace.",
-        "6. **Coverage ledger and self-evaluation (reporting only)** — a per-target coverage ledger tracks in-scope assets declared by agents and auto-extracted from recorded output. After the team finishes, one tool-free LLM coverage self-evaluation reports coverage percent, gaps and honest acknowledgements (`not_attempted`, `inconclusive`, `blocked`, `budget_exhausted`, `not_applicable`, `deferred`). Coverage is observability, not an orchestrator: no gap agents are spawned and coverage never drives continuation. Acknowledgement NEVER marks an asset covered and `coverageComplete` stays false until recorded evidence verifies every asset.",
+        "6. **Coverage ledger, self-evaluation and gap remediation** — a per-target coverage ledger tracks in-scope assets declared by agents and auto-extracted from recorded output. After the team finishes, a tool-free LLM coverage self-evaluation reports coverage percent, gaps and honest acknowledgements (`not_attempted`, `inconclusive`, `blocked`, `budget_exhausted`, `not_applicable`, `deferred`). When gaps remain, the engine dispatches focused gap-remediation agents with full MCP/sandbox tools for the remaining assets, runs them, and re-evaluates in another round until 100% coverage is proven (or a round makes no coverage progress / the configured `maxCoverageRounds` limit is reached / the operator stops). Acknowledgement NEVER marks an asset covered; incomplete coverage marks the target failed instead of completed.",
         "7. **Program grouping and shared memory** — targets sharing a `program` key run sequentially in a program run and share peer findings, dynamic leads, neutral observation cards, coverage/acknowledgements and knowledge-graph memory so later targets continue intelligently from prior work. Program reports/graphs aggregate targets while per-target findings/coverage stay honest.",
         "8. **Dynamic leads and independent verification** — agents create/update arbitrary hypotheses from live evidence on the leads board, submit candidates with proposed findings, and a separate verifier reproduces or rejects them using recorded evidence. Only verified candidates promote into confirmed findings and reports; rejected/parked leads remain useful memory. No fixed vulnerability-class checklist or stage pipeline is imposed.",
         "", "**Technical handling**", "",
@@ -1033,9 +1035,9 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         + (f"max {eng.maxAgentsPerTarget} agents per target" if eng.maxAgentsPerTarget > 0
            else "no fixed agent-count cap")
         + f"; {eng.maxParallelAgents} agent(s) executing concurrently per target. Duplicate-purpose agents are rejected, "
-        "and a run fails if the configured LLM, MCP or sandbox fails. Coverage self-evaluation is "
-        "observational reporting only; it never spawns coverage gap agents and incomplete coverage "
-        "completes with a recorded warning.",
+        "and a run fails if the configured LLM, MCP or sandbox fails or coverage cannot be proven "
+        "complete after gap-remediation rounds (no progress or configured maxCoverageRounds reached). "
+        "Coverage gap rounds dispatch focused agents for remaining gaps until coverage is proven 100%.",
         "- Every finding comes from a live agent's `findings` tool output; the engine does not infer findings on its own.",
     ]
     add_section("methodology", "Methodology", "\n".join(meth_lines))
@@ -1099,8 +1101,9 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         + (f"{eng.maxStepsPerAgent} steps per agent ({eng.maxStepsPerAgent - 1} tool turns + 1 finalize turn)"
            if eng.maxStepsPerAgent > 0 else "no fixed step cap (agents decide when done)")
         + "; every agent's direct subagents are explicitly verified and closed before it completes. "
-        "Coverage self-evaluation is observational reporting only (no gap-agent dispatch); acknowledged "
-        "gaps are never marked covered without evidence.",
+        "Coverage self-evaluation dispatches gap-remediation agents for remaining gaps until "
+        "100% coverage is proven; acknowledged gaps are never marked covered without evidence, and "
+        "incomplete coverage marks the target and run failed.",
         "- Coverage percentages reflect the assets tracked in the coverage ledger and confirmed by the coverage self-evaluation step from recorded evidence; they do not guarantee that every possible asset or vulnerability class was discovered.",
         "- Coverage gap acknowledgements record why assets are untouched or remain gaps; they never count as covered and never change coverageComplete from false to true without recorded evidence.",
         "- Impact and exploitation are limited only by what the agents actually executed and recorded; the harness does not add deterministic checks or synthetic observations beyond live agent-chosen tools and sandbox commands.",

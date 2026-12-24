@@ -44,8 +44,9 @@ llm:
 # There is no fixed stage flow or static vulnerability checklist: agents interpret neutral
 # observation cards and lead hypotheses from live evidence, create/update leads, nominate
 # candidates and independently verify them. After the team finishes, an LLM coverage
-# self-evaluation reports coverage only; no gap agents are dispatched and coverage never
-# drives continuation. Incomplete coverage completes with a recorded warning.
+# self-evaluation runs; when gaps remain the engine dispatches gap-remediation agents for
+# them and re-evaluates in further rounds until coverage is proven 100%, a round makes no
+# coverage progress, or maxCoverageRounds is reached. Incomplete coverage fails the target.
 #
 # SoW / authorization knobs (editable in Settings -> Authorization & Red Team Mode):
 #   unrestrictedAuthorization: default true. Agents may do anything they judge useful
@@ -69,9 +70,9 @@ engine:
   maxParallelAgents: 8        # 1..256 agents running concurrently per target (subagent batches)
   maxDepth: 0                 # 0 = unlimited subagent depth (every agent may delegate); up to 1000
   maxSandboxSeconds: 3600     # 1..86400 max timeoutSeconds an agent may request per sandbox command
-  coverageReview: true        # observational coverage self-evaluation (reporting only; no gap agents)
-  maxCoverageRounds: 8        # deprecated: accepted for compatibility; no gap remediation rounds are run
-  maxGapAgentsPerRound: 4     # deprecated: accepted for compatibility; no gap agents are spawned
+  coverageReview: true        # evaluate coverage and dispatch gap-remediation agents until 100% is proven
+  maxCoverageRounds: 0        # 0 = unlimited gap rounds (stops on 100%, no progress, operator stop); up to 1000
+  maxGapAgentsPerRound: 0     # 0 = one gap agent for every remaining gap (bounded by parallelism); up to 1000
   sandboxBackend: docker      # docker | instabox | local (per-agent execution environment)
   instaboxMachine: ""         # machine name or account:machine for sandboxBackend=instabox
   instaboxAccount: ""         # optional Instabox account alias (or put account:machine above)

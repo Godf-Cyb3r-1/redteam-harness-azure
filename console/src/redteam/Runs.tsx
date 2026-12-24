@@ -1124,7 +1124,8 @@ function RunDetail({
         >
           <div className="ppx-muted ppx-small" style={{ marginBottom: 8 }}>
             Dynamic agent-authored hypotheses and neutral measurement cards from real MCP/sandbox tool
-            outputs. Candidates are promoted only after independent verification; coverage is reporting only.
+            outputs. Candidates are promoted only after independent verification; remaining coverage gaps
+            are dispatched to gap-remediation agents in further rounds until proven covered.
           </div>
           {Object.keys(leadStatusCounts).length > 0 && (
             <div className="ppx-row" style={{ gap: "0.4rem", flexWrap: "wrap", marginBottom: 10 }}>

@@ -105,14 +105,16 @@ agent and hands control to the live LLM:
    recorded reproduction evidence to promote it into `findings`; others can `reject`,
    `park` or `reopen` leads (statuses `open`, `exploring`, `candidate`, `verified`,
    `rejected`, `parked`). After the team finishes, a tool-free coverage self-evaluation
-   reviewer reports coverage percent,
-   remaining gaps and honest acknowledgements only — **coverage is observational reporting
-   only**: no gap agents are dispatched and coverage never drives continuation. Incomplete
-   coverage completes with a `coverage.incomplete` warning and `coverageComplete: false`;
-   the reviewer uses compact/ultra-compact retries on truncated or invalid JSON, emitting
-   `coverage.retry` events. Optional configured `maxCoverageRounds` /
-   `maxGapAgentsPerRound` are retained for config compatibility but deprecated (no longer
-   used to spawn agents).
+   reviewer reports coverage percent, remaining gaps and honest acknowledgements. If gaps
+   remain, the engine **dispatches focused gap-remediation agents** for the remaining assets
+   (full MCP/browser/sandbox tools, depth-1 children controlled and closed by the engine),
+   runs them, and re-evaluates coverage in another round. Rounds continue until 100% coverage
+   is proven, a round makes no coverage progress, `maxCoverageRounds` is reached
+   (`0` = unlimited), or the operator stops. If coverage is still incomplete when gap
+   remediation ends, the target and run are marked **failed** with a `coverage.incomplete`
+   event/error instead of completed. The reviewer uses compact/ultra-compact retries on
+   truncated or invalid JSON, emitting `coverage.retry` events. `maxGapAgentsPerRound`
+   (`0` = one agent for every remaining gap) can cap how many gap agents are dispatched per round.
 5. **Findings, dynamic leads, neutral observations, multi-board knowledge graphs and report**
    — findings are upserted by fingerprint (operator triage preserved across reruns;
    duplicate within-run fingerprints are suppressed). Leads and observations are persisted
@@ -297,13 +299,14 @@ configured target:
   `maxStepsPerAgent` (default 0 = unlimited, 0–100000), `maxAgentsPerTarget` (0 = unlimited,
   0–100000), `maxParallelAgents` (8, 1–256 concurrent per target), `maxDepth` (0 = unlimited,
   0–1000), `maxSandboxSeconds` (3600, 1–86400 max timeout per sandbox command),
-  `coverageReview` (true; observational coverage evaluation only),
+  `coverageReview` (true; coverage evaluation + gap-remediation rounds),
   `unrestrictedAuthorization` (true; unrestricted testing SoW), `redTeamMode` (false;
   full-spectrum Red Team agent toggle) and `dataIntegrityRule` (true; toggleable
   "never modify or delete data you do not own" rule), `sandboxBackend` (`docker` | `instabox` | `local`),
-  `instaboxMachine`, `instaboxAccount` and `instaboxScript`; legacy `maxCoverageRounds`
-  (8, 0–20) and `maxGapAgentsPerRound` (4, 1–8) are accepted for compatibility but deprecated
-  (no gap agents are spawned); the `dataIntegrityRule` toggle (default on) controls the
+  `instaboxMachine`, `instaboxAccount` and `instaboxScript`; `maxCoverageRounds` (default 0 =
+  unlimited, 0–1000 gap-remediation rounds) and `maxGapAgentsPerRound` (default 0 = one agent
+  per remaining gap, 0–1000); incomplete coverage after gap rounds fails the target/run; the
+  `dataIntegrityRule` toggle (default on) controls the
   non-overridable "never modify or delete data you do not own" rule;
   sandbox stdout cap 12 000 chars, stderr cap 6 000 chars;
 - one active run at a time; operators can stop a run at the next safe step (active
@@ -447,10 +450,12 @@ records acknowledgement reason/attempted-agent for remaining gaps:
   `coverageAcknowledgement` (`total`, `byCategory`, `items`, `note`);
 - **acknowledgement NEVER marks an asset covered**: `coverageComplete` remains `false`
   and assets stay `gap` until recorded sandbox/tool evidence verifies them;
-- incomplete runs complete with a warning that includes the acknowledged category
-  counts; next-run `previousRuns` and report sections display the acknowledged gaps.
-  Coverage evaluation is reporting only: no gap agents are spawned from it; future
-  investigation is driven by the autonomous agents and the leads board.
+- incomplete coverage after gap remediation marks the target/run failed with a warning
+  that includes the acknowledged category counts; next-run `previousRuns` and report
+  sections display the acknowledged gaps;
+- gap-remediation agents are spawned for remaining gaps each round with round-scoped
+  purpose keys and objectives carrying the gap, next action and prior acknowledgement;
+  acknowledgements only record history and never count as covered.
 
 ### Using Google Gemini free API (OpenAI-compatible endpoint)
 
@@ -694,8 +699,8 @@ close`), live sandbox tool inventory in prompts, automatic routing of misplaced 
 skill search/load calls into the skill library, authorization/Red Team Mode prompt and
 report shaping, indirect prompt-injection delimiters for external output, neutral
 observation cards, dynamic lead lifecycle with independent verification,
-reject/park/reopen and candidate-only promotion to findings, coverage self-evaluation as
-observational reporting only (no gap agents dispatched), program target grouping/shared
+reject/park/reopen and candidate-only promotion to findings, coverage self-evaluation
+with iterative gap-remediation agents and failure on incomplete coverage, program target grouping/shared
 knowledge and peer leads/observations across sequential multi-target runs, honest coverage
 gap acknowledgements (not marked covered), MCP tool calls inside the container, real
 sandbox commands reaching the lab,

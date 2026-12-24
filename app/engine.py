@@ -814,11 +814,12 @@ def _agent_purpose_key(role: Any, objective: Any, explicit: Any = "") -> str:
     return f"{slug}-{digest}"[:120]
 
 
-def _coverage_gap_purpose_key(asset: Any) -> str:
+def _coverage_gap_purpose_key(asset: Any, round_no: int = 0) -> str:
     raw = str(asset or "").strip().lower()
-    slug = _slug_purpose_key(raw)[:96] or "asset"
+    slug = _slug_purpose_key(raw)[:72] or "asset"
     digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
-    return f"coverage-gap-{slug}-{digest}"[:120]
+    base = f"coverage-gap-{slug}-{digest}"[:112]
+    return f"{base}-r{int(round_no)}" if int(round_no or 0) > 0 else base
 
 
 def _find_duplicate_subagent(roster: list[dict[str, Any]], *, name: str, role: str,
@@ -2025,8 +2026,11 @@ ROOT_AGENT_SYSTEM = (
     "refute it (verify/reject) before treating it as confirmed. Park stale leads; resume the same "
     "agent to deepen promising leads instead of spawning many shallow replacements. Use skills, "
     "MCP tools, browser/proxy and sandbox tools on demand when the evidence calls for them. "
-    "Coverage is observational reporting only — it does not drive your next steps and no gap "
-    "agents will be spawned. When you record a confirmed finding that exposes data or demonstrates "
+    "Coverage is enforced iteratively: after your team finishes, the engine evaluates recorded "
+    "coverage, dispatches gap-remediation agents for every remaining gap, runs them, and "
+    "re-evaluates in further rounds until coverage is proven 100% or no progress is made. When "
+    "you test an asset, record real checks in coverage; do not claim coverage without evidence. "
+    "When you record a confirmed finding that exposes data or demonstrates "
     "impact, put the exact observed response/data excerpt in the finding's evidence field (not "
     "only a vague summary) and include any real ProofFrame/browser screenshot path so a truthful "
     "impact-evidence image and report can be drafted as soon as the finding is recorded."
@@ -2096,10 +2100,11 @@ CHILD_AGENT_SYSTEM = (
 
 COVERAGE_EVALUATOR_SYSTEM = (
     "You are the coverage self-evaluation reviewer for the RedTeam Harness, a live multi-agent "
-    "red-team runtime. You are called after the agent team finishes a target to "
-    "report — strictly from the recorded run data — whether 100% of the configured target scope "
-    "has been covered, or list remaining gaps and next actions as observational reporting. Your "
-    "review never dispatches gap agents and never drives investigation continuation.\n\n"
+    "red-team runtime. You are called after the initial agent team finishes and after every "
+    "gap-remediation round to determine — strictly from the recorded run data — whether 100% "
+    "of the configured target scope has been covered, or which gaps remain and how to close "
+    "them. Your gaps and suggested actions directly drive the engine's next gap-remediation "
+    "agents, and the engine re-evaluates after those agents finish.\n\n"
     "You receive a JSON payload with the goal, target, scopeRoot, the current scopeCoverage ledger, "
     "the agent roster and summaries, recorded findings, executed sandbox checks (commands, exit "
     "codes, stdout/stderr excerpts), and any previous evaluation rounds. Judge coverage only from "
@@ -2115,9 +2120,9 @@ COVERAGE_EVALUATOR_SYSTEM = (
     "discovered or named in a plan.\n"
     "- Report only gaps that remain, each as {asset, gap, nextAction, suggestedRole?, "
     "suggestedObjective?}. Keep every field short (<=180 chars) and concrete so the report and "
-    "future context can prioritize it. Maximum 12 gaps. Coverage is observational reporting only: "
-    "the engine does NOT dispatch gap agents from this evaluation and never continues a run "
-    "because of it.\n"
+    "future gap agents can prioritize it. Maximum 12 gaps; prioritize the most valuable gaps "
+    "when truncated. Gaps are dispatched to focused gap-remediation agents with full access to "
+    "the same MCP, browser/proxy and sandbox tools.\n"
     "- Set coverageComplete=true ONLY when every tracked in-scope asset is verified covered and no "
     "effective gap remains; otherwise coverageComplete=false and return the gaps. coveragePercent "
     "is your numeric estimate (0-100) of coverage; summary is 1-2 short sentences (<=240 chars).\n"
@@ -2188,7 +2193,7 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
             "adaptively from that memory across the program's targets, avoid repeating "
             "already-verified work, and follow up on relevant open/candidate peer leads or "
             "observations when useful. Acknowledgement/untouched records never count as covered "
-            "without new recorded evidence, and coverage is reporting only."
+            "without new recorded evidence; remaining gaps are worked by gap-remediation agents."
         )
     if resume_info:
         system += (
@@ -2310,7 +2315,8 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
         "leadBoardNote": (
             "Leads are dynamic hypotheses shared with the team, not fixed bug classes. "
             "Create/update leads from live evidence, mark candidate with a finding payload, "
-            "verify or reject only with independent reproduction evidence; coverage is reporting only."
+            "verify or reject only with independent reproduction evidence; remaining coverage "
+            "gaps are dispatched to gap-remediation agents."
         ),
         "toolEnforcer": {
             "server": "cybersecurity-tool-enforcer", "tools": mcp_tools,
@@ -2365,8 +2371,8 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
         "with findings, leads, coverage, messages, knowledge, links, summary and done=true. "
         "Use leads for adaptive lead-board actions (create/update/candidate/verify/reject/park/"
         "reopen); candidates need a finding payload and only an independent verifier can promote "
-        "a candidate into a confirmed finding. Coverage is observational reporting only and does "
-        "not dispatch gap agents. Before finishing, capture any remaining evidence-backed "
+        "a candidate into a confirmed finding. Coverage is evaluated after your turn and any "
+        "remaining gaps are dispatched to gap-remediation agents. Before finishing, capture any remaining evidence-backed "
         "observations and relationships in knowledge and links so the shared graph memory "
         "reflects what you learned. "
         "Findings already listed in existingFindings are recorded in the shared database and "
@@ -2461,7 +2467,8 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
         "leadBoardNote": (
             "Leads are dynamic hypotheses shared with the team, not fixed bug classes. "
             "Create/update leads from live evidence, mark candidate with a finding payload, "
-            "verify or reject only with independent reproduction evidence; coverage is reporting only."
+            "verify or reject only with independent reproduction evidence; remaining coverage "
+            "gaps are dispatched to gap-remediation agents."
         ),
         "knowledgeGraph": graph_info or {},
         "sandbox": sandbox_info or {},
@@ -2532,7 +2539,8 @@ def _coverage_prompt(*, target: TargetConfig, goal: str, ledger: CoverageLedger,
             "Reply with a compact JSON object only: coverageComplete, coveragePercent, gaps (max 12, "
             "concise), acknowledgements (optional max 8; each {asset, category: not_attempted|inconclusive|"
             "blocked|budget_exhausted|not_applicable|deferred, reason, priority?, nextAction?}), summary "
-            "(<=240 chars). This is observational reporting only: no gap agents will be dispatched. "
+            "(<=240 chars). Return gaps with concrete nextAction/suggestedRole/suggestedObjective "
+            "because the engine will dispatch gap-remediation agents for them next. "
             "Use acknowledgements to record why untouched assets/gaps remain; they never mark assets "
             "covered. Omit the assets list unless a specific asset must be added/updated; never echo "
             "verbose checks or notes. When coverageComplete=true, gaps must be empty."
@@ -5900,7 +5908,8 @@ class RunEngine:
                               f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
 
             coverage_warning: str | None = None
-            # ---------------------------------------------------- coverage self-evaluation
+            coverage_ok = False
+            # ---------------------------------------------------- coverage self-evaluation and gap rounds
             if engine_cfg.coverageReview:
                 def sandbox_check_digest() -> list[dict[str, Any]]:
                     before_checks: list[dict[str, Any]] = []
@@ -5928,6 +5937,21 @@ class RunEngine:
                         })
                     return before_checks
 
+                taken_names = {a["name"] for a in self.db.list_agents(run_id=run_id, target_id=tid, attempt=attempt)}
+
+                def unique_gap_agent_name(base: str) -> str:
+                    name = base[:120]
+                    suffix = 2
+                    while name in taken_names:
+                        tail = f"-{suffix}"
+                        name = base[:120 - len(tail)] + tail
+                        suffix += 1
+                    taken_names.add(name)
+                    return name
+
+                max_rounds = int(engine_cfg.maxCoverageRounds)
+                max_gap_agents = int(engine_cfg.maxGapAgentsPerRound)
+                round_start: dict[str, Any] | None = None
                 round_no = 0
                 coverage_ok = False
                 while True:
@@ -6094,16 +6118,23 @@ class RunEngine:
                     engine_complete = bool(
                         review["coverageComplete"] and not gaps and ledger.complete
                     )
+                    all_agents_now = self.db.list_agents(run_id=run_id, target_id=tid, attempt=attempt)
                     attempted_by_purpose: dict[str, dict[str, Any]] = {}
-                    for current_agent in self.db.list_agents(run_id=run_id, target_id=tid):
-                        pkey = str(current_agent.get("purposeKey") or "")
-                        if pkey.startswith("coverage-gap-"):
-                            attempted_by_purpose[pkey] = current_agent
+                    for gap_item in gaps:
+                        gap_asset = str(gap_item.get("asset") or "").strip()
+                        if not gap_asset:
+                            continue
+                        base_key = _coverage_gap_purpose_key(gap_asset)
+                        matches = [a for a in all_agents_now
+                                   if str(a.get("purposeKey") or "").startswith(base_key)]
+                        if matches:
+                            matches.sort(key=lambda a: (int(a.get("spawnOrder") or 0), str(a.get("id") or "")))
+                            attempted_by_purpose[base_key] = matches[-1]
                     acknowledged = ledger.build_acknowledgements(
                         gaps,
                         typed_acknowledgements=review.get("acknowledgements"),
                         attempted_by_purpose=attempted_by_purpose,
-                        budget_exhausted=False,
+                        budget_exhausted=bool(max_rounds > 0 and ledger.gap_rounds >= max_rounds),
                     ) if gaps else []
                     ledger.record_evaluation(
                         round_no=round_no, review=review, engine_complete=engine_complete,
@@ -6167,16 +6198,236 @@ class RunEngine:
                              "agentId": root_done["id"], "agentName": "coverage-evaluator"},
                         )
                         break
-                    coverage_warning = (
-                        f"Coverage self-evaluation did not confirm 100% coverage after "
-                        f"{round_no} evaluation round(s): {ledger.percent}% "
-                        f"({ledger.covered_count}/{len(ledger.assets)} assets covered), "
-                        f"{len(gaps)} gap(s) remain"
-                        + (f" ({gaps[0]['asset']})" if gaps else "")
-                        + ". Coverage is observational reporting only: no gap agents were spawned; "
-                          "investigation continuation is driven by the autonomous agents and leads."
+
+                    # ---- gap remediation round: agents analyze and test remaining gaps ----
+                    previous_round = round_start
+                    if previous_round is not None and ledger.covered_count <= int(previous_round.get("covered") or 0):
+                        coverage_warning = (
+                            f"Coverage gap-remediation round {previous_round.get('round')} made no coverage progress: "
+                            f"{ledger.percent}% ({ledger.covered_count}/{len(ledger.assets)} assets covered), "
+                            f"{len(gaps)} gap(s) remain"
+                            + (f" ({gaps[0]['asset']})" if gaps else "")
+                            + ". Stopping gap remediation rather than repeating the same result; target is NOT complete."
+                        )
+                        break
+                    if max_rounds > 0 and ledger.gap_rounds >= max_rounds:
+                        coverage_warning = (
+                            f"Coverage self-evaluation did not confirm 100% coverage after "
+                            f"{ledger.gap_rounds} gap-remediation round(s) and {round_no} evaluation(s): "
+                            f"{ledger.percent}% ({ledger.covered_count}/{len(ledger.assets)} assets covered), "
+                            f"{len(gaps)} gap(s) remain"
+                            + (f" ({gaps[0]['asset']})" if gaps else "")
+                            + "."
+                        )
+                        break
+                    with lock:
+                        if engine_cfg.maxAgentsPerTarget > 0:
+                            slots = max(0, engine_cfg.maxAgentsPerTarget - state["agent_count"])
+                        else:
+                            slots = max(1, len(gaps))
+                    if slots <= 0:
+                        coverage_warning = (
+                            f"Coverage self-evaluation did not confirm 100% coverage and no agent "
+                            f"spawn slots remain (limit {engine_cfg.maxAgentsPerTarget}): "
+                            f"{ledger.percent}% covered, {len(gaps)} gap(s) remain."
+                        )
+                        break
+                    available_gaps: list[dict[str, Any]] = []
+                    seen_gap_assets: set[str] = set()
+                    for gap_item in gaps:
+                        gap_asset = str(gap_item.get("asset") or ledger.scope_root or target.host).strip()
+                        gap_key_lower = gap_asset.lower()
+                        if not gap_asset or gap_key_lower in seen_gap_assets:
+                            continue
+                        seen_gap_assets.add(gap_key_lower)
+                        available_gaps.append({**gap_item, "asset": gap_asset})
+                    if not available_gaps:
+                        coverage_warning = (
+                            "Coverage self-evaluation did not confirm 100% coverage and no gap "
+                            "entries could be assigned to gap-remediation agents."
+                        )
+                        break
+                    gap_round = ledger.gap_rounds + 1
+                    if max_gap_agents > 0:
+                        n_gap = min(max_gap_agents, slots, len(available_gaps))
+                        offset = ((gap_round - 1) * n_gap) % len(available_gaps)
+                        chosen_gaps = [available_gaps[(offset + i) % len(available_gaps)]
+                                       for i in range(n_gap)]
+                    else:
+                        chosen_gaps = (available_gaps[:slots]
+                                       if engine_cfg.maxAgentsPerTarget > 0 else list(available_gaps))
+                    if not chosen_gaps:
+                        coverage_warning = (
+                            "Coverage self-evaluation did not confirm 100% coverage and no gap "
+                            "agents could be selected for the next round."
+                        )
+                        break
+                    ledger.gap_rounds = gap_round
+                    round_start = {"round": gap_round, "covered": ledger.covered_count,
+                                   "gapCount": len(gaps), "assets": len(ledger.assets)}
+                    self._event(
+                        run_id, tid, None, "coverage.round.started",
+                        (f"[{tid}] Coverage gap-remediation round {gap_round}: assigning "
+                         f"{len(chosen_gaps)} of {len(available_gaps)} gap(s) to focused agents")[:900],
+                        {"targetId": tid, "round": round_no, "gapRound": gap_round,
+                         "gapCount": len(gaps), "assigned": len(chosen_gaps),
+                         "assetsCovered": ledger.covered_count, "assetsTotal": len(ledger.assets),
+                         "coveragePercent": ledger.percent},
                     )
-                    break
+                    gap_children: list[dict[str, Any]] = []
+                    for i, gap in enumerate(chosen_gaps, start=1):
+                        if should_stop():
+                            self.db.finish_orphan_agents(run_id, tid, "stopped", error="Stopped by operator.")
+                            return finish("stopped", target_summary(),
+                                          f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
+                        asset = str(gap.get("asset") or ledger.scope_root or target.host).strip()
+                        role = str(gap.get("suggestedRole") or "").strip()[:120] or "scope coverage agent"
+                        gap_text = str(gap.get("gap") or "coverage not confirmed").strip()
+                        next_action = str(gap.get("nextAction") or "verify this asset with recorded sandbox evidence").strip()
+                        objective = str(gap.get("suggestedObjective") or "").strip()[:3600]
+                        if not objective:
+                            objective = (
+                                f"Close the coverage gap on {asset}: {gap_text}. "
+                                f"Next action: {next_action}. Work only within scope root "
+                                f"{ledger.scope_root}, gather real evidence in your execution sandbox "
+                                "and declare covered assets in coverage."
+                            )
+                        ack_item = next(
+                            (a for a in ledger.acknowledgements
+                             if str(a.get("asset") or "").lower() == asset.lower()),
+                            None,
+                        )
+                        if ack_item:
+                            objective += (
+                                f" Prior acknowledgement ({ack_item.get('category')}): "
+                                f"{ack_item.get('reason')}"
+                            )
+                        objective += (
+                            f" [coverage remediation round {gap_round}; gap {i} of "
+                            f"{len(chosen_gaps)}; previously covered {ledger.covered_count}/"
+                            f"{len(ledger.assets)} assets]"
+                        )
+                        objective = objective[:4000]
+                        gap_key = _coverage_gap_purpose_key(asset, gap_round)
+                        spec = {
+                            "name": unique_gap_agent_name(
+                                f"gap-r{gap_round}-{i}-{_slugify_asset(asset)}"
+                            ),
+                            "role": role,
+                            "objective": objective,
+                            "purposeKey": gap_key,
+                        }
+                        child, reject_reason = create_agent_record(
+                            root_done, spec, depth=1, purpose_key_override=gap_key,
+                        )
+                        if child is None:
+                            coverage_warning = (
+                                f"Coverage self-evaluation did not confirm 100% coverage: could not "
+                                f"spawn gap agent for {asset} ({reject_reason})."
+                            )
+                            break
+                        self.db.bump_agent(root_done["id"], children=1)
+                        self.db.add_action(
+                            run_id=run_id, target_id=tid, agent_id=root_done["id"],
+                            tool="agent.spawn", category="orchestration",
+                            label=f"{root_done['name']} → coverage gap agent {child['name']} ({child['role']})",
+                            arguments={"parentAgentId": root_done["id"], "parentName": root_done["name"],
+                                       "name": child["name"], "role": child["role"],
+                                       "objective": child["objective"], "depth": child["depth"],
+                                       "purposeKey": gap_key,
+                                       "step": 0, "reason": "coverage-gap", "gapAsset": asset,
+                                       "round": gap_round, "gap": gap.get("gap") or "",
+                                       "nextAction": gap.get("nextAction") or ""},
+                            result={"agentId": child["id"], "name": child["name"],
+                                    "role": child["role"], "depth": child["depth"],
+                                    "purposeKey": gap_key,
+                                    "status": "queued", "reason": "coverage-gap",
+                                    "gapAsset": asset, "round": gap_round},
+                            output_text=(f"Spawned coverage gap agent {child['id']} · "
+                                         f"{child['name']} ({child['role']}) · asset {asset} · "
+                                         f"round {gap_round}")[:600],
+                            ok=True,
+                        )
+                        gap_children.append(child)
+                    if coverage_warning:
+                        for orphan in gap_children:
+                            self.db.finish_agent(orphan["id"], "stopped",
+                                                 summary="Coverage gap round ended before the agent started.")
+                        break
+                    if should_stop():
+                        self.db.finish_orphan_agents(run_id, tid, "stopped", error="Stopped by operator.")
+                        return finish("stopped", target_summary(),
+                                      f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
+                    try:
+                        completed_gap_agents = run_agent_batch(
+                            root_done, gap_children, wrap_child_failure=False,
+                        )
+                    except _AgentStopped:
+                        self.db.finish_orphan_agents(run_id, tid, "stopped", error="Stopped by operator.")
+                        return finish("stopped", target_summary(),
+                                      f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
+                    except _AgentFailed as exc:
+                        round_child_ids = {c["id"] for c in gap_children}
+                        for current in self.db.list_agents(run_id=run_id, target_id=tid):
+                            if current["id"] not in round_child_ids:
+                                continue
+                            if current.get("status") in ("completed", "failed", "stopped"):
+                                self.db.close_agent(
+                                    current["id"], closed_by="engine:coverage-gap",
+                                    note=f"Engine verified coverage gap agent finished with status "
+                                         f"'{current.get('status')}' in round {gap_round}.",
+                                )
+                        self.db.finish_orphan_agents(
+                            run_id, tid, "failed",
+                            error=f"Coverage gap agent failed in round {gap_round}: {exc.message}",
+                        )
+                        coverage_warning = (
+                            f"Coverage gap agent failed in round {gap_round}: {exc.message}"
+                        )
+                        break
+                    for gap_done in completed_gap_agents:
+                        fresh_gap = self.db.get_agent(gap_done["id"]) or gap_done
+                        if fresh_gap.get("status") not in ("completed", "failed", "stopped"):
+                            continue
+                        note = (
+                            f"Engine verified coverage gap agent finished with status "
+                            f"'{fresh_gap.get('status')}' in round {gap_round}."
+                        )
+                        closed_gap = self.db.close_agent(
+                            fresh_gap["id"], closed_by="engine:coverage-gap", note=note,
+                        ) or fresh_gap
+                        snap = _lifecycle_snapshot(closed_gap, active=False)
+                        self.db.add_action(
+                            run_id=run_id, target_id=tid, agent_id=root_done["id"],
+                            tool="agent.control", category="orchestration",
+                            label=(f"engine → verify & close coverage gap agent "
+                                   f"{closed_gap['name']} ({closed_gap['role']})"),
+                            arguments={"agentId": root_done["id"], "agentName": "engine:coverage-gap",
+                                       "agentRole": "coverage-gap-verifier", "step": gap_round,
+                                       "finalize": False, "action": "close",
+                                       "target": closed_gap["id"], "note": note,
+                                       "engineVerified": True,
+                                       "purposeKey": closed_gap.get("purposeKey") or ""},
+                            result={"action": "close", "ok": True, "closed": True,
+                                    "closureVerified": True, "agent": snap},
+                            output_text=f"Verified and closed coverage gap agent {closed_gap['name']}: {note}"[:900],
+                            ok=True,
+                        )
+                        self._event(
+                            run_id, tid, None, "agent.closed",
+                            (f"[engine → closed coverage gap agent {closed_gap['name']}] "
+                             f"verified status {closed_gap.get('status')} · {note}")[:900],
+                            {"targetId": tid, "agentId": closed_gap["id"],
+                             "name": closed_gap["name"], "role": closed_gap.get("role"),
+                             "status": closed_gap.get("status"), "closed": True,
+                             "closureVerified": True, "closedBy": "engine:coverage-gap",
+                             "closedAt": closed_gap.get("closedAt"), "closureNote": note,
+                             "purposeKey": closed_gap.get("purposeKey") or "",
+                             "controllerAgentId": root_done["id"],
+                             "controllerAgentName": root_done["name"],
+                             "verifiedBy": "engine", "round": gap_round,
+                             "agent": snap},
+                        )
                 if not coverage_ok:
                     coverage_warning = coverage_warning or (
                         "Coverage self-evaluation did not reach 100% coverage."
@@ -6193,10 +6444,12 @@ class RunEngine:
                             coverage_warning += suffix
                     self._event(
                         run_id, tid, None, "coverage.incomplete",
-                        (f"[{tid}] {coverage_warning} Continuing with partial coverage "
-                         f"({ledger.percent}% · {ledger.covered_count}/{len(ledger.assets)} assets covered).")[:900],
+                        (f"[{tid}] {coverage_warning} Target is marked failed until coverage "
+                         f"is proven complete ({ledger.percent}% · {ledger.covered_count}/{len(ledger.assets)} "
+                         "assets covered).")[:900],
                         {"targetId": tid, "warning": coverage_warning, "error": coverage_warning,
                          "coveragePercent": ledger.percent, "coverageComplete": False,
+                         "targetStatus": "failed",
                          "assetsTotal": len(ledger.assets),
                          "assetsCovered": ledger.covered_count, "rounds": round_no,
                          "gapRounds": ledger.gap_rounds,
@@ -6228,17 +6481,24 @@ class RunEngine:
                 {"targetId": tid, "nodeCount": graph_stats["nodes"], "edgeCount": graph_stats["edges"],
                  "boards": views, "board": BOARD_KEY, "action": "target-rebuild"},
             )
-            final_summary = target_summary(warning_text=coverage_warning)
+            coverage_failed = bool(engine_cfg.coverageReview and not coverage_ok)
+            final_summary = target_summary(
+                error_text=coverage_warning if coverage_failed else None,
+                warning_text=coverage_warning,
+            )
+            if coverage_failed:
+                final_message = (
+                    f"[{tid}] Testing failed: coverage incomplete · {state['request_count']} tool call(s) · "
+                    f"{len(findings_recorded)} finding(s) · {state['agent_count']} agent(s) · "
+                    f"coverage {ledger.percent}% ({ledger.covered_count}/{len(ledger.assets)} assets) · "
+                    f"{ledger.gap_rounds} gap round(s)"
+                )
+                return finish("failed", final_summary, final_message[:900])
             final_message = (
                 f"[{tid}] Testing completed · {state['request_count']} tool call(s) · "
                 f"{len(findings_recorded)} finding(s) · {state['agent_count']} agent(s) · "
                 f"{graph_stats['nodes']} graph node(s) across {len(views)} board(s)"
             )
-            if coverage_warning:
-                final_message += (
-                    f" · partial coverage {ledger.percent}% "
-                    f"({ledger.covered_count}/{len(ledger.assets)} assets covered)"
-                )
             return finish("completed", final_summary, final_message)
         finally:
             if report_pool is not None:

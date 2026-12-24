@@ -548,15 +548,20 @@ class EngineConfig(BaseModel):
     )
     coverageReview: bool = Field(
         default=True,
-        description="Run observational coverage self-evaluation after the team finishes (reporting only; no gap agents).",
+        description="Run coverage self-evaluation and dispatch gap-remediation agent rounds until "
+                    "100% coverage is proven, the operator stops, a gap round makes no coverage progress, "
+                    "or maxCoverageRounds is reached.",
     )
     maxCoverageRounds: int = Field(
-        default=8, ge=0, le=20,
-        description="Deprecated compatibility field; coverage review is reporting only and runs no gap rounds.",
+        default=0, ge=0, le=1000,
+        description="Maximum gap-remediation rounds after the initial team run; 0 = unlimited "
+                    "(continuation stops when coverage completes, no progress is made in a round, or "
+                    "the operator stops the run).",
     )
     maxGapAgentsPerRound: int = Field(
-        default=4, ge=1, le=8,
-        description="Deprecated compatibility field; coverage review spawns no gap agents.",
+        default=0, ge=0, le=1000,
+        description="Maximum gap-remediation agents dispatched per coverage round; 0 = one agent "
+                    "for every remaining gap (bounded by maxParallelAgents concurrency).",
     )
     sandboxBackend: Literal["docker", "instabox", "local"] = "docker"
     instaboxMachine: str = ""

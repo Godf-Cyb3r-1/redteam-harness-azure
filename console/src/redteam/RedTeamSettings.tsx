@@ -121,8 +121,8 @@ function engineFormFrom(e: any) {
     maxParallelAgents: String(d.maxParallelAgents ?? 8),
     maxDepth: String(d.maxDepth ?? 0),
     maxSandboxSeconds: String(d.maxSandboxSeconds ?? 3600),
-    maxCoverageRounds: String(d.maxCoverageRounds ?? 8),
-    maxGapAgentsPerRound: String(d.maxGapAgentsPerRound ?? 4),
+    maxCoverageRounds: String(d.maxCoverageRounds ?? 0),
+    maxGapAgentsPerRound: String(d.maxGapAgentsPerRound ?? 0),
     coverageReview: d.coverageReview !== false,
     sandboxBackend: String(d.sandboxBackend || "docker"),
     instaboxMachine: String(d.instaboxMachine || ""),
@@ -957,13 +957,16 @@ export function RedTeamSettings({ notify }: Props) {
         title="Engine limits & parallelism"
         description={
           <>
-            Technical guards and execution environment for every run. The main root agent spawns a flat set of
-            subagents; duplicate-purpose agents are rejected, root communicates bidirectionally with subagents,
-            resumes the same agent for follow-up and must verify/close every subagent before root completion.
-            Agent batches execute concurrently up to the parallel-agent limit. Agents work adaptively from
-            neutral observation cards and a dynamic leads board with independent verification; coverage
-            self-evaluation is observational reporting only (no gap agents). Choose Docker containers,
-            Instabox shell via ibx.sh, or local host workspace. Changes apply to the next run.
+            Execution environment and tunable guardrails for every run. The root agent leads the target team
+            and every agent may delegate focused work to its own subagents; duplicate-purpose agents are
+            rejected, agents communicate bidirectionally with parent/root, resume the same agent for follow-up
+            and verify/close their own direct subagents. Agent batches execute concurrently up to the
+            parallel-agent limit. Agents work adaptively from neutral observation cards and a dynamic leads
+            board with independent verification. When coverage is incomplete after the team finishes, the
+            engine dispatches gap-remediation agents for the remaining gaps and re-evaluates in further rounds
+            until 100% coverage is proven (or a round makes no coverage progress / the configured round limit
+            is reached); incomplete coverage fails the target instead of marking it completed. Choose Docker
+            containers, Instabox shell via ibx.sh, or local host workspace. Changes apply to the next run.
           </>
         }
       >
@@ -1132,36 +1135,36 @@ export function RedTeamSettings({ notify }: Props) {
             />
           </label>
           <label className="pp-field">
-            <span>Coverage gap rounds (deprecated, 0–20)</span>
+            <span>Max coverage gap-remediation rounds (0 = unlimited, up to 1000)</span>
             <input
               className="pp-input"
               type="number"
               min={0}
-              max={20}
+              max={1000}
               value={engineForm.maxCoverageRounds}
               onChange={(e) => setEngineField({ maxCoverageRounds: e.target.value })}
             />
           </label>
           <label className="pp-field">
-            <span>Gap agents per round (deprecated, 1–8)</span>
+            <span>Gap agents per round (0 = one per remaining gap, up to 1000)</span>
             <input
               className="pp-input"
               type="number"
-              min={1}
-              max={8}
+              min={0}
+              max={1000}
               value={engineForm.maxGapAgentsPerRound}
               onChange={(e) => setEngineField({ maxGapAgentsPerRound: e.target.value })}
             />
           </label>
           <label className="pp-field">
-            <span>Coverage self-evaluation (reporting only)</span>
+            <span>Coverage self-evaluation &amp; gap remediation</span>
             <select
               className="pp-select"
               value={engineForm.coverageReview ? "true" : "false"}
               onChange={(e) => setEngineField({ coverageReview: e.target.value === "true" })}
             >
-              <option value="true">Enabled — report coverage/gaps only</option>
-              <option value="false">Disabled — skip coverage report self-evaluation</option>
+              <option value="true">Enabled — evaluate coverage and dispatch gap agents until proven 100%</option>
+              <option value="false">Disabled — skip coverage review and gap-remediation rounds</option>
             </select>
           </label>
         </div>
@@ -1172,14 +1175,14 @@ export function RedTeamSettings({ notify }: Props) {
         </div>
         <div className="pp-muted" style={{ marginTop: 6 }}>
           <b>What the max settings mean:</b> Max parallel agents only controls how many agents execute at the same
-          time (root + subagents); it does not limit how many agents the root may create — extra agents queue
-          automatically. Duplicate names/purposeKeys/objectives are blocked and every subagent must be explicitly
-          verified and closed by root before root completion. Max total agents is the team-size safety ceiling
-          (default 256). Max steps per agent is a per-agent safety cap on LLM turns (the last turn is a tool-free
-          finalize turn) — it is not a fixed run limit; the adaptive agents and leads board drive investigation,
-          and coverage self-evaluation only reports coverage and remaining gaps (no gap agents are spawned;
-          incomplete coverage completes with a warning). Coverage gap rounds / gap agents per round are accepted
-          for config compatibility but deprecated and unused. <b>Docker</b> uses containers on this host;
+          time; extra agents queue automatically. Duplicate names/purposeKeys/objectives are blocked and every
+          agent must explicitly verify and close its own direct subagents before completing. Max total agents
+          (default 0 = unlimited) and max subagent depth (default 0 = unlimited) are optional ceilings. Max steps
+          per agent (default 0 = unlimited) is an optional per-agent cap; when set, the last turn is a tool-free
+          finalize turn. Coverage self-evaluation dispatches gap-remediation agents for remaining gaps after the
+          team finishes and after every gap round; rounds continue until coverage is proven 100%, a round makes
+          no coverage progress, the configured max coverage rounds is reached (0 = unlimited), or the operator
+          stops. Incomplete coverage fails the target instead of completing it. <b>Docker</b> uses containers on this host;
           <b>Local host shell</b> runs on the machine hosting the harness (on this deployment that host is itself
           an Instabox VM, so uname shows instabox); <b>Instabox shell</b> sends commands to another Instabox machine
           via ibx.sh using the account, machine and script configured above.
