@@ -3279,18 +3279,23 @@ class RunEngine:
                     if isinstance(item, dict) and item.get("name"):
                         query_parts.append(str(item["name"])[:120])
             try:
-                for obs in self.db.list_observations(run_id=run_id, target_id=tid, limit=8):
+                for obs in self.db.list_observations(target_id=tid, limit=10):
                     if obs.get("summary"):
-                        query_parts.append(str(obs.get("summary"))[:180])
+                        query_parts.append(str(obs.get("summary"))[:200])
                     if obs.get("input_preview"):
-                        query_parts.append(str(obs.get("input_preview"))[:140])
-                for lead in self.db.list_leads(run_id=run_id, target_id=tid, limit=12):
+                        query_parts.append(str(obs.get("input_preview"))[:160])
+                for lead in self.db.list_leads(target_id=tid, limit=12):
                     if lead.get("status") in ("verified", "rejected", "parked"):
                         continue
                     if lead.get("title"):
                         query_parts.append(str(lead.get("title"))[:140])
                     if lead.get("hypothesis"):
                         query_parts.append(str(lead.get("hypothesis"))[:200])
+                for prior_finding in self.db.list_findings(target_id=tid, limit=10):
+                    for field in ("title", "category", "location", "description"):
+                        val = str(prior_finding.get(field) or "").strip()
+                        if val:
+                            query_parts.append(val[:180])
                 cov = ledger.prompt_payload(limit=10)
                 for gap in (cov.get("gaps") or [])[:10]:
                     if isinstance(gap, dict) and gap.get("asset"):

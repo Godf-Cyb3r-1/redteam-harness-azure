@@ -7,6 +7,7 @@ static playbook in their system prompt.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
@@ -15,6 +16,29 @@ from typing import Any
 
 _SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,80}$")
 _HEADING_RE = re.compile(r"^#{1,4}\s+(.+?)\s*$", re.M)
+
+_SEARCH_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "this", "that", "into", "over", "under", "about",
+    "using", "use", "used", "all", "any", "are", "was", "were", "will", "would", "can",
+    "could", "should", "must", "may", "might", "not", "but", "its", "it's", "their", "there",
+    "these", "those", "then", "than", "when", "where", "which", "while", "who", "how", "why",
+    "what", "your", "you", "our", "we", "they", "them", "his", "her", "him", "she", "he",
+    "is", "of", "to", "in", "on", "at", "by", "as", "or", "an", "be", "do", "if", "so",
+    "continue", "deeper", "deep", "full", "spectrum", "attacks", "attack", "attacking",
+    "observed", "items", "findings", "finding", "leads", "lead", "knowledge", "graph",
+    "snapshot", "coverage", "gaps", "gap", "target", "targets", "run", "running", "testing",
+    "test", "tests", "checked", "checks", "check", "scan", "scans", "scanning", "scanner",
+    "scanners", "right", "dynamic", "dynamically", "avoid", "default", "generic", "sweeps",
+    "sweep", "skills", "skill", "tools", "tool", "prior", "more", "plan", "planned", "planning",
+    "objective", "roles", "role", "report", "reporting", "evidence", "results", "result",
+    "new", "existing", "current", "latest", "next", "follow", "agent", "agents", "task",
+    "tasks", "work", "working", "steps", "step", "context", "memory", "output", "outputs",
+    "until", "drive", "driven", "agent", "agents", "approach", "methodology", "purpose",
+    "goal", "goals", "scope", "in-scope", "inscope", "wildcard", "domain", "domains",
+    "chain", "chains", "chaining", "exploit", "exploits", "exploitation", "observation",
+    "observations", "consult", "spawn", "resume", "useful", "path", "paths", "advanced",
+    "dynamic", "intelligent", "prioritize", "observe", "observed", "continue", "continue",
+})
 
 
 def _parse_frontmatter(text: str) -> tuple[str, str]:
@@ -88,30 +112,51 @@ class SkillLibrary:
     def search(self, query: str, limit: int = 15) -> dict[str, Any]:
         skills = self._load()
         q = str(query or "").strip().lower()
-        tokens = [t for t in re.split(r"[^a-z0-9_+.-]+", q) if t]
-        scored: list[tuple[float, str]] = []
-        for sid, item in skills.items():
-            hay_id = sid.lower()
-            hay_name = item["name"].lower()
-            hay_desc = item["description"].lower()
-            hay_head = " ".join(item["headings"]).lower()
-            if not tokens:
-                score = 1.0
-            else:
+        raw_tokens = [t for t in re.split(r"[^a-z0-9_+.-]+", q) if len(t) >= 2]
+        tokens = [t for t in dict.fromkeys(raw_tokens) if t not in _SEARCH_STOPWORDS]
+        if not tokens:
+            tokens = list(dict.fromkeys(raw_tokens))[:40]
+        tokens = tokens[:60]
+        if not tokens:
+            # Empty query: return a stable catalog sample.
+            scored = [(1.0, sid) for sid in sorted(skills)]
+        else:
+            docs: dict[str, dict[str, str]] = {}
+            for sid, item in skills.items():
+                docs[sid] = {
+                    "id": sid.lower(),
+                    "name": item["name"].lower(),
+                    "desc": item["description"].lower(),
+                    "headings": " ".join(item["headings"]).lower(),
+                }
+            total_docs = max(1, len(docs))
+            df = {tok: sum(1 for doc in docs.values() if tok in " ".join(doc.values())) for tok in tokens}
+            weights = {
+                tok: (1.0 + math.log((total_docs + 1) / (df[tok] + 0.5))) if df[tok] > 0 else 0.0
+                for tok in tokens
+            }
+            scored = []
+            for sid, doc in docs.items():
                 score = 0.0
-                for token in tokens:
-                    if token in hay_id:
-                        score += 5
-                    if token in hay_name:
-                        score += 3
-                    if token in hay_desc:
-                        score += 2
-                    if token in hay_head:
-                        score += 1
-                if score <= 0:
-                    continue
-            scored.append((score, sid))
-        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+                for tok in tokens:
+                    w = weights[tok]
+                    if w <= 0:
+                        continue
+                    if tok in doc["id"]:
+                        score += 3.0 * w
+                    if tok in doc["name"]:
+                        score += 2.5 * w
+                    if tok in doc["desc"]:
+                        score += 1.8 * w
+                    if tok in doc["headings"]:
+                        score += 1.0 * w
+                # Bonus for exact phrase matches in the name/description.
+                for phrase in (q[:120], " ".join(tokens[:4])):
+                    if phrase and len(phrase) >= 4 and (phrase in doc["name"] or phrase in doc["desc"]):
+                        score += 2.0
+                if score > 0:
+                    scored.append((score, sid))
+            scored.sort(key=lambda pair: (-pair[0], pair[1]))
         lim = max(1, min(int(limit or 15), 50))
         return {
             "query": q,
