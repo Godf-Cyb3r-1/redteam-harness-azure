@@ -1290,7 +1290,9 @@ def test_coverage_incomplete_fails_target_at_configured_wave_limit(lab_server, m
     assert target_summary["coverage"]["assetsTotal"] == 1
     assert target_summary["coverage"]["assetsCovered"] == 0
     warning = target_summary["coverageWarning"]
-    assert "after 1 coverage attack wave(s) and 2 evaluation(s)" in warning
+    assert "Coverage attack wave 1 made no coverage progress" in warning
+    assert "Stopping further coverage waves to avoid wasted tokens" in warning
+    assert "target is NOT complete" in warning
     assert "Acknowledged untouched/gap assets (NOT marked covered): 1 — inconclusive 1." in warning
     assert target_summary["error"] == warning
     ack = target_summary["coverageAcknowledgement"]
@@ -1314,7 +1316,7 @@ def test_coverage_incomplete_fails_target_at_configured_wave_limit(lab_server, m
     assert incomplete_event["payload"]["targetStatus"] == "failed"
     assert incomplete_event["payload"]["rounds"] == 2
     assert incomplete_event["payload"]["gapRounds"] == 1
-    assert "after 1 coverage attack wave(s)" in incomplete_event["payload"]["warning"]
+    assert "made no coverage progress" in incomplete_event["payload"]["warning"]
 
     report = client.get(f"/api/runs/{run_id}/report", params={"format": "json"}).json()["report"]
     assert report["meta"]["status"] == "failed"

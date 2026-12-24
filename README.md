@@ -467,6 +467,16 @@ records acknowledgement reason/attempted-agent for remaining gaps:
   dynamically plans, spawns/resumes agents and updates the graph — acknowledgements only
   record history and never count as covered.
 
+### Blocker handling and token discipline
+
+Agents are instructed to diagnose blockers (WAF/ELB 403, captcha, auth wall, timeout, DNS/connect
+failure) and try a small number of genuinely different approaches grounded in skills, rt-research,
+browser/MITM proxy, source/JS/archive review and graph context instead of repeating cosmetic probe
+variants. If 2–3 distinct approaches still hit the same block with no new evidence, they record a
+blocked/inconclusive coverage acknowledgement, note it in the graph and pivot. Coverage attack
+waves are skipped or stopped when no progress is made or remaining gaps are only blocked/unreachable
+after a bypass attempt, avoiding wasted LLM tokens.
+
 ### Using Google Gemini free API (OpenAI-compatible endpoint)
 
 Google AI Studio's Gemini API exposes an OpenAI-compatible Chat Completions endpoint.
