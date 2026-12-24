@@ -22,6 +22,7 @@ from .llm_billing import fetch_vendor_usage
 from .recon import fetch_http
 from .report import render_report_html
 from .settings import SettingsError, SettingsManager
+from .toolusage import summarize_run_tools
 from .vuln_report import (
     ChromiumError,
     generate_finding_report,
@@ -541,10 +542,18 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.get("/api/runs/{run_id}/trace")
     def get_run_trace(run_id: str) -> dict[str, Any]:
         run = run_detail(run_id)
-        return {"run": run, "agents": run["agents"], "actions": db.list_actions(run_id),
+        actions = db.list_actions(run_id)
+        return {"run": run, "agents": run["agents"], "actions": actions,
+                "tools": summarize_run_tools(run, actions, run["agents"]),
                 "leads": db.list_leads(run_id=run_id, limit=1000),
                 "observations": db.list_observations(run_id=run_id, limit=500),
                 "findings": db.list_run_findings(run_id)}
+
+    @app.get("/api/runs/{run_id}/tools")
+    def get_run_tools(run_id: str) -> dict[str, Any]:
+        run = run_detail(run_id)
+        actions = db.list_actions(run_id)
+        return summarize_run_tools(run, actions, run["agents"])
 
     @app.get("/api/leads")
     def list_leads(runId: str | None = Query(default=None), targetId: str | None = Query(default=None),

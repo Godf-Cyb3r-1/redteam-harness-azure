@@ -3472,6 +3472,7 @@ class RunEngine:
                     },
                 },
                 "observationCount": len(observations_now),
+                "sandboxInventory": copy.deepcopy(sandbox_inventory) if sandbox_inventory else {},
                 "skillCallCount": state["skill_calls"],
                 "knowledgeActionCount": state["knowledge_actions"],
                 "skillsLoaded": sorted(

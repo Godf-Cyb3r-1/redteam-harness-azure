@@ -1407,6 +1407,19 @@ def test_dynamic_leads_observations_and_independent_verification(lab_server, mak
     assert client.get(f"/api/runs/{run_id}/observations").json()["count"] == 5
     assert client.get("/api/leads", params={"runId": "missing-run"}).json()["count"] == 0
 
+    tools_data = client.get(f"/api/runs/{run_id}/tools").json()
+    assert tools_data["runId"] == run_id and tools_data["status"] == "completed"
+    assert tools_data["summary"]["sandboxCommands"] == 4
+    assert tools_data["summary"]["mcpCalls"] == 1
+    assert "curl" in [t["tool"] for t in tools_data["usedTools"]]
+    assert any(m["tool"] == "check_installed" for m in tools_data["mcpTools"])
+    assert tools_data["inventory"]["targets"]
+    assert tools_data["inventory"]["targets"][0]["targetId"] == "lab"
+    assert isinstance(tools_data["inventory"]["availableTools"], list)
+    assert tools_data["inventory"]["availableTools"]
+    assert trace["tools"]["summary"]["sandboxCommands"] == 4
+    assert client.get("/api/runs/run-missing/tools").status_code == 404
+
     report = client.get(f"/api/runs/{run_id}/report", params={"format": "json"}).json()["report"]
     assert report["meta"]["leadCount"] == 3
     assert report["meta"]["leadsByStatus"] == run["summary"]["leadsByStatus"]

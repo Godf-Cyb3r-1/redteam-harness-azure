@@ -426,7 +426,36 @@ function RunDetail({
     () => (activeAgent ? agentsFor.filter((a: any) => String(a.id) === activeAgent) : agentsFor),
     [agentsFor, activeAgent],
   );
-  const actionsForAgent = (agentId: string) => actions.filter((a: any) => String(a.agentId || "") === agentId);
+  const actionsForAgent = (agentId: string) => actions
+    .filter((a: any) => String(a.agentId || "") === agentId)
+    .sort((a: any, b: any) => Number(a.id) - Number(b.id));
+  const agentProgress = (agentId: string) => {
+    const own = actionsForAgent(agentId);
+    const steps = own
+      .filter((a: any) => a.tool === "agent.step")
+      .map((a: any) => {
+        const ar = a.arguments || {};
+        const r = a.result || {};
+        return {
+          id: a.id, step: ar.step ?? r.step, finalize: !!ar.finalize,
+          thought: String(ar.thought || ""), summary: String(ar.summary || r.summary || ""),
+          done: !!(ar.done ?? r.done), ok: !!a.ok,
+          spawnCount: Number(r.spawnCount ?? 0), mcpCount: Number(r.mcpCount ?? 0),
+          sandboxCount: Number(r.sandboxCount ?? 0), findingCount: Number(r.findingCount ?? 0),
+          leadCount: Number(r.leadCount ?? 0),
+        };
+      });
+    const last = steps[steps.length - 1] || null;
+    const meaningful = own.filter((a: any) => [
+      "sandbox.exec", "mcp.call", "skill.call", "lead.action", "finding.record", "agent.message",
+    ].includes(String(a.tool || "")));
+    const lastTool = meaningful[meaningful.length - 1]
+      || own.filter((a: any) => a.tool !== "agent.step").slice(-1)[0] || null;
+    return { steps, last, lastTool };
+  };
+  const toolsData: any = trace?.tools || {};
+  const toolsSummary: any = toolsData.summary || {};
+  const toolsInventory: any = toolsData.inventory || {};
   const preflightActions = actions.filter(
     (a: any) => !a.agentId && (!selTarget || String(a.targetId) === selTarget),
   );
@@ -770,6 +799,318 @@ function RunDetail({
 
       {trace && (
         <CollapsiblePanel
+          collapseKey={`run:${runId}:agent-activity`}
+          panelClass="ppx-panel"
+          icon={<Bot size={15} />}
+          title="Agent activity — what each agent is trying to do"
+          subtitle={
+            <>
+              {agentsFor.length} agent(s) · live objective, latest thought, last tool and reasoning timeline
+              {selTarget ? ` · ${selTarget}` : ""}
+            </>
+          }
+        >
+          {!agentsFor.length ? (
+            <div className="ppx-muted">No agents recorded for this run yet.</div>
+          ) : (
+            <div className="ppx-results-list">
+              {agentsFor.map((a: any) => {
+                const parent = a.parentId ? agentById.get(String(a.parentId)) : null;
+                const prog = agentProgress(String(a.id));
+                const last = prog.last;
+                const focus = last ? (last.thought || last.summary) : "";
+                const active = a.status === "running" || a.status === "queued";
+                const recent = [...prog.steps].reverse().slice(0, 10);
+                const lt = prog.lastTool;
+                return (
+                  <div className="ppx-result-card" key={a.id}>
+                    <div className="ppx-result-head">
+                      <b className="ppx-agent-role">
+                        <Bot size={13} /> {a.name}
+                        <span className="ppx-muted"> · {a.role}</span>
+                      </b>
+                      <StatusPill status={a.status} />
+                      <span className="ppx-muted ppx-small">
+                        {parent ? `by ${parent.name}` : "root orchestrator"} · {fmtNum(a.steps)} step(s) ·{" "}
+                        {fmtNum(a.requests)} tool(s) · {fmtDur(a.durationMs)}
+                        {last?.step != null ? ` · latest step ${last.step}${last.finalize ? " (finalize)" : ""}` : ""}
+                      </span>
+                    </div>
+                    <div className="ppx-result-block">
+                      <div className="ppx-drawer-label">Objective</div>
+                      <div className="ppx-result-output">{a.objective || "—"}</div>
+                    </div>
+                    <div className="ppx-result-block">
+                      <div className="ppx-drawer-label">
+                        {active ? "Currently working on / latest thought" : "Latest thought / outcome"}
+                      </div>
+                      <div className="ppx-result-output" style={{ whiteSpace: "pre-wrap" }}>
+                        {focus || (active
+                          ? "Waiting for the next LLM step…"
+                          : "No step thought recorded for this agent.")}
+                      </div>
+                    </div>
+                    {last?.summary && last.thought && last.summary !== last.thought && (
+                      <div className="ppx-result-block">
+                        <div className="ppx-drawer-label">Latest step summary</div>
+                        <div className="ppx-result-output">{last.summary}</div>
+                      </div>
+                    )}
+                    {lt && (
+                      <div className="ppx-result-block">
+                        <div className="ppx-drawer-label">Last tool action</div>
+                        <div className="ppx-result-output">
+                          <span className="ppx-mono">{lt.tool}</span> · {actionArg(String(lt.tool || ""), lt.arguments || {})}
+                          {" → "}
+                          <span className={lt.ok ? "ppx-tool-ok" : "ppx-tool-fail"}>
+                            {lt.ok ? "ok" : "failed"} · {actionResultText(lt)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                    {a.error && <div className="ppx-error">{String(a.error)}</div>}
+                    {recent.length > 0 && (
+                      <details>
+                        <summary className="ppx-small ppx-muted" style={{ cursor: "pointer" }}>
+                          Recent thoughts / step timeline ({prog.steps.length} step(s); showing latest {recent.length})
+                        </summary>
+                        <div style={{ marginTop: 6 }}>
+                          {recent.map((st: any) => (
+                            <div className="ppx-result-delegation" key={st.id}>
+                              <div className="ppx-result-head" style={{ marginBottom: 2 }}>
+                                <b>Step {st.step ?? "?"}{st.finalize ? " · finalize" : ""}</b>
+                                <span className="ppx-muted ppx-small">
+                                  spawn {st.spawnCount} · mcp {st.mcpCount} · sandbox {st.sandboxCount} · findings {st.findingCount} · leads {st.leadCount}
+                                  {st.done ? " · done" : ""}
+                                </span>
+                              </div>
+                              {st.thought && <div className="ppx-result-output">{st.thought}</div>}
+                              {st.summary && (
+                                <div className="ppx-small ppx-muted" style={{ marginTop: 3 }}>
+                                  Summary: {st.summary}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CollapsiblePanel>
+      )}
+
+      {trace && (
+        <CollapsiblePanel
+          collapseKey={`run:${runId}:tools`}
+          panelClass="ppx-panel"
+          icon={<Terminal size={15} />}
+          title="Tools installed & used"
+          subtitle={
+            <>
+              {fmtNum(toolsSummary.distinctToolsUsed ?? 0)} tool(s) used ·{" "}
+              {fmtNum(toolsSummary.availableToolCount ?? 0)} available ·{" "}
+              {fmtNum(toolsSummary.installedCommands ?? 0)} install command(s) ·{" "}
+              {fmtNum(toolsSummary.mcpCalls ?? 0)} MCP call(s)
+            </>
+          }
+        >
+          <div className="pp-subhead">Sandbox inventory discovered for this run</div>
+          {!Array.isArray(toolsInventory.targets) || !toolsInventory.targets.length ? (
+            <div className="ppx-muted">No sandbox inventory was recorded for this run (older run or sandbox never started).</div>
+          ) : (
+            (toolsInventory.targets || []).map((inv: any) => (
+              <div key={inv.targetId || "target"} className="ppx-result-block">
+                <div className="ppx-result-head" style={{ marginBottom: 4 }}>
+                  <b className="ppx-mono">{inv.targetId || "—"}</b>
+                  <span className="ppx-muted ppx-small">
+                    {inv.availableTools?.length ?? 0} tool(s) · {inv.wordlists?.length ?? 0} wordlist(s) · nuclei templates:{" "}
+                    {inv.nucleiTemplates ? "yes" : "no"}
+                  </span>
+                </div>
+                {(inv.availableTools || []).length > 0 ? (
+                  <div className="ppx-row" style={{ gap: "0.3rem", flexWrap: "wrap" }}>
+                    {(inv.availableTools || []).map((t: string) => (
+                      <span key={t} className="ppx-pill ppx-st-muted ppx-mono">{t}</span>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="ppx-muted ppx-small">No tools reported by the inventory probe.</div>
+                )}
+                {(inv.wordlists || []).length > 0 && (
+                  <div className="ppx-muted ppx-small" style={{ marginTop: 4 }}>
+                    Wordlists: <span className="ppx-mono">{inv.wordlists.join(", ")}</span>
+                  </div>
+                )}
+                {inv.probeNote && <div className="ppx-muted ppx-small">Probe note: {inv.probeNote}</div>}
+              </div>
+            ))
+          )}
+
+          <div className="pp-subhead" style={{ marginTop: 12 }}>
+            Tools actually used in sandbox commands
+          </div>
+          {(toolsData.usedTools || []).length === 0 ? (
+            <div className="ppx-muted">No known security/recon tools were executed in sandbox commands.</div>
+          ) : (
+            <div className="pp-table-wrap pm2-scroll" style={{ maxHeight: 360 }}>
+              <table className="pm2-table">
+                <thead>
+                  <tr>
+                    <th>Tool</th>
+                    <th>Commands</th>
+                    <th>Agents</th>
+                    <th>Example command / outcome</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(toolsData.usedTools || []).map((t: any) => {
+                    const sample = (t.samples || [])[0];
+                    return (
+                      <tr key={t.tool}>
+                        <td className="pm2-mono"><b>{t.tool}</b></td>
+                        <td>{fmtNum(t.count)}</td>
+                        <td className="ppx-small">{(t.agents || []).join(", ") || "—"}</td>
+                        <td>
+                          {sample ? (
+                            <>
+                              <div className="pm2-mono ppx-small" style={{ whiteSpace: "pre-wrap" }}>
+                                {shortText(sample.command || "", 220)}
+                              </div>
+                              <div className="pm2-muted ppx-small">
+                                {sample.agentName || "—"}
+                                {sample.step != null ? ` · step ${sample.step}` : ""} ·{" "}
+                                {sample.ok ? "ok" : "failed"}
+                                {sample.exitCode != null ? ` · exit ${sample.exitCode}` : ""}
+                                {sample.actionId != null && (
+                                  <>
+                                    {" · "}
+                                    <button
+                                      type="button"
+                                      className="ppx-link"
+                                      style={{ background: "none", border: 0, padding: 0, cursor: "pointer" }}
+                                      onClick={() => setActionId(Number(sample.actionId))}
+                                    >
+                                      open action
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </>
+                          ) : "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {(toolsData.checkedTools || []).length > 0 && (
+            <div className="ppx-muted ppx-small" style={{ marginTop: 6 }}>
+              Availability checks only (not executed as scans):{" "}
+              {(toolsData.checkedTools || []).map((t: any) => t.tool).join(", ")}
+            </div>
+          )}
+
+          {(toolsData.mcpTools || []).length > 0 && (
+            <>
+              <div className="pp-subhead" style={{ marginTop: 12 }}>MCP tools called</div>
+              <div className="pp-table-wrap pm2-scroll" style={{ maxHeight: 300 }}>
+                <table className="pm2-table">
+                  <thead>
+                    <tr>
+                      <th>Server / tool</th>
+                      <th>Calls</th>
+                      <th>Agents</th>
+                      <th>Last result preview</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(toolsData.mcpTools || []).map((m: any) => {
+                      const sample = (m.samples || [])[(m.samples || []).length - 1];
+                      return (
+                        <tr key={`${m.server}:${m.tool}`}>
+                          <td className="pm2-mono">
+                            <b>{m.tool}</b>
+                            <div className="pm2-muted ppx-small">{m.server}</div>
+                          </td>
+                          <td>{fmtNum(m.count)} ({fmtNum(m.okCount)} ok)</td>
+                          <td className="ppx-small">{(m.agents || []).join(", ") || "—"}</td>
+                          <td className="ppx-small" style={{ whiteSpace: "pre-wrap" }}>
+                            {shortText(sample?.resultPreview || sample?.arguments || "—", 200)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {(toolsData.skills || []).length > 0 && (
+            <>
+              <div className="pp-subhead" style={{ marginTop: 12 }}>Skills searched / loaded</div>
+              <div className="ppx-row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+                {(toolsData.skills || []).map((sk: any) => (
+                  <span key={`${sk.action}:${sk.id}:${sk.input}`} className="ppx-pill ppx-st-muted">
+                    {sk.action} · <span className="ppx-mono">{sk.id || sk.input || "—"}</span>
+                    {sk.count > 1 ? ` ×${sk.count}` : ""}
+                    {sk.agents?.length ? ` · ${sk.agents.join(", ")}` : ""}
+                  </span>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="pp-subhead" style={{ marginTop: 12 }}>Installed during this run</div>
+          {(toolsData.installedDuringRun || []).length === 0 ? (
+            <div className="ppx-muted ppx-small">
+              No package-install commands were recorded in sandbox commands. Tools installed ad-hoc inside a
+              sandbox container are removed with that container when the target finishes.
+            </div>
+          ) : (
+            <div className="pp-table-wrap pm2-scroll" style={{ maxHeight: 260 }}>
+              <table className="pm2-table">
+                <thead>
+                  <tr>
+                    <th>Agent / step</th>
+                    <th>Packages</th>
+                    <th>Command</th>
+                    <th>Outcome</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(toolsData.installedDuringRun || []).map((ins: any) => (
+                    <tr key={ins.actionId ?? `${ins.agentName}-${ins.step}-${ins.command}`}>
+                      <td>
+                        {ins.agentName || "—"}
+                        <div className="pm2-muted ppx-small">step {ins.step ?? "—"} · {fmtWhen(ins.createdAt)}</div>
+                      </td>
+                      <td className="pm2-mono ppx-small">{(ins.packages || []).join(", ") || "—"}</td>
+                      <td className="pm2-mono ppx-small" style={{ whiteSpace: "pre-wrap" }}>
+                        {shortText(ins.command || "", 220)}
+                      </td>
+                      <td>
+                        <span className={`ppx-pill ${ins.ok ? "ppx-st-ok" : "ppx-st-bad"}`}>
+                          {ins.ok ? "ok" : `failed${ins.exitCode != null ? ` ${ins.exitCode}` : ""}`}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CollapsiblePanel>
+      )}
+
+      {trace && (
+        <CollapsiblePanel
           collapseKey={`run:${runId}:leads`}
           panelClass="ppx-panel"
           icon={<GitBranch size={15} />}
@@ -1045,6 +1386,15 @@ function RunDetail({
                       {a.id}
                     </div>
                     <div className="ppx-small">Objective: {shortText(a.objective || "", 200)}</div>
+                    {(() => {
+                      const prog = agentProgress(String(a.id));
+                      const focus = prog.last?.thought || prog.last?.summary || "";
+                      return focus ? (
+                        <div className="ppx-small">
+                          <b>Latest focus:</b> {shortText(focus, 240)}
+                        </div>
+                      ) : null;
+                    })()}
                     {a.summary && (
                       <div className="ppx-small">
                         <b>Result:</b> {shortText(a.summary, 240)}

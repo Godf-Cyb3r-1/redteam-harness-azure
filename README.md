@@ -139,9 +139,17 @@ agent and hands control to the live LLM:
    from built-in list rates (or tokens-only if the model has no matching rate). Totals
    appear in the Overview **LLM cost · USD vendor rates** KPI, per run, per agent and in
    the connection test; alongside token counts.
-9. **Collapsible panels** — major panels in Overview, Runs/run detail, Ask Agent,
-   Activity Log and Settings are collapsible (with state remembered in `localStorage`),
-   including Report, Findings, Targets & agents, Agents & actions and Agent results.
+9. **Collapsible panels & operator visibility** — major panels in Overview, Runs/run detail,
+   Ask Agent, Activity Log and Settings are collapsible (with state remembered in
+   `localStorage`), including Report, Findings, **Agent activity**, **Tools installed & used**,
+   Leads & observations, Targets & agents, Agents & actions and Agent results. **Agent
+   activity** shows each agent's objective, live/latest reasoning `thought`, latest step
+   summary, last tool action and an expandable recent-thought timeline — no need to open raw
+   agent-step JSON. **Tools installed & used** shows the real sandbox inventory discovered for
+   the run (`availableTools`, wordlists, nuclei templates), security/recon tools executed in
+   sandbox commands with per-agent counts and sample commands, availability-check-only tools,
+   MCP tools called, skills searched/loaded, and package-install commands run inside sandboxes
+   (with packages and outcome).
 10. **Resume failed/stopped runs in place** — a failed or stopped run (or a run with
    incomplete targets) can be resumed with `POST /api/runs/{id}/resume` or the **Resume
    run** button on the run page. The same run id is reopened: earlier agents, actions,
@@ -548,7 +556,7 @@ redteam-harness/
 ├── install.sh           one-command installer: venvs, bundled MCPs, browser MCPs, console build, starter config
 ├── console/             React + Vite console (shares PatchPilot's design system)
 │   └── src/redteam/     Runs (agents, MCP/sandbox timeline), ScopeGraph, ActivityLog, RedTeamSettings
-├── tests/               pytest backend suite (137 tests) with a real local fake LLM + HTTP lab + MCP + Docker
+├── tests/               pytest backend suite (140 tests) with a real local fake LLM + HTTP lab + MCP + Docker
 ├── config.yaml          live config
 ├── config.example.yaml  documented template
 ├── secrets/llm.key      write-only LLM key, mode 600 (gitignored)
@@ -588,7 +596,8 @@ All query parameters are camelCase. Reads return camelCase fields.
 | GET | `/api/runs`, `/api/runs/{id}` | List/detail runs (detail includes persisted agents) |
 | POST | `/api/runs/{id}/stop` | Stop at the next safe step |
 | POST | `/api/runs/{id}/resume` | Resume a failed/stopped run (or one with incomplete targets) in place on the same run id |
-| GET | `/api/runs/{id}/trace` | Agents, actions, leads, neutral observations and findings for the run |
+| GET | `/api/runs/{id}/trace` | Agents, actions, leads, neutral observations, findings and aggregated `tools` usage/inventory for the run |
+| GET | `/api/runs/{id}/tools` | Aggregated tool summary: sandbox inventory, tools used/checked in sandbox commands, install commands (packages/outcome), MCP tools called and skills searched/loaded |
 | GET | `/api/runs/{id}/actions/{actionId}` | Exact action input/output |
 | GET | `/api/leads` | Dynamic leads board (`runId`, `targetId`, `programId`, `status`, `limit`) |
 | GET | `/api/runs/{id}/leads`, `/api/runs/{id}/observations` | Run leads / neutral observation cards |
@@ -601,7 +610,9 @@ All query parameters are camelCase. Reads return camelCase fields.
 | GET | `/api/events` | Filterable activity log (`runId`, `targetId`, `type`, `failedOnly`) |
 | GET | `/api/graph/targets`, `/api/graph/stats`, `/api/graph/target/{id}?board=...`, `/api/graph/program/{programId}?board=...` | Knowledge graph directory, target boards and aggregated program graph (`attack-surface`, `findings`, `knowledge`, custom) |
 
-Run detail includes `program`, `summary.leadCount`, `summary.leadsByStatus`,
+Target summaries include `sandboxInventory` (`availableTools`, `wordlists`,
+`nucleiTemplates`, optional `probeNote`) discovered from the sandbox. Run detail includes
+`program`, `summary.leadCount`, `summary.leadsByStatus`,
 `summary.observationCount`, `summary.authorizationMode`, `summary.redTeamMode`,
 `summary.unrestrictedAuthorization`, `summary.dataIntegrityRule` and `summary.hardcodedRule`; target summaries include `program`, `coverageAcknowledgement`
 (`total`, `byCategory`, `items`, `note`), `leadsByStatus`, `observationCount` and
@@ -623,7 +634,7 @@ Run detail includes `program`, `summary.leadCount`, `summary.leadsByStatus`,
 
 ```bash
 # Backend
-.venv/bin/python -m pytest tests -q  # 137 tests collected
+.venv/bin/python -m pytest tests -q  # 140 tests collected
 
 # Console
 cd console
