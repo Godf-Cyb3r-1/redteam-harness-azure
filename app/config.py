@@ -401,6 +401,22 @@ class LLMConfig(BaseModel):
     timeoutSeconds: float = Field(default=120.0, ge=5.0, le=600.0)
     maxRetries: int = Field(default=2, ge=0, le=5)
     retryBackoffSeconds: float = Field(default=1.0, ge=0.0, le=30.0)
+    reasoningEffort: str = Field(
+        default="auto",
+        description=(
+            "OpenAI-compatible reasoning_effort control: auto (omit for OpenRouter, "
+            "low for Google Gemini, none otherwise), omit (send no reasoning_effort "
+            "field), none, minimal, low, medium or high."
+        ),
+    )
+
+    @field_validator("reasoningEffort", mode="before")
+    @classmethod
+    def _reasoning_effort(cls, v: Any) -> str:
+        s = str(v if v is not None else "auto").strip().lower() or "auto"
+        if s not in {"auto", "omit", "none", "minimal", "low", "medium", "high"}:
+            raise ValueError("reasoningEffort must be auto, omit, none, minimal, low, medium or high")
+        return s
 
     @field_validator("maxRetries", mode="before")
     @classmethod
@@ -854,6 +870,7 @@ class AppConfig(BaseModel):
             "timeoutSeconds": self.llm.timeoutSeconds,
             "maxRetries": self.llm.maxRetries,
             "retryBackoffSeconds": self.llm.retryBackoffSeconds,
+            "reasoningEffort": self.llm.reasoningEffort,
             "configured": configured,
             "keyRequired": key_required,
             "keyPresent": key_present,

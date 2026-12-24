@@ -36,6 +36,28 @@ def _is_google_gemini_base_url(url: str) -> bool:
     return host == "generativelanguage.googleapis.com"
 
 
+def _is_openrouter_base_url(url: str) -> bool:
+    try:
+        host = (urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def _openai_reasoning_effort(base_url: str, configured: str | None = "auto") -> str | None:
+    """Return reasoning_effort to send for an OpenAI-compatible endpoint (None = omit)."""
+    value = str(configured or "auto").strip().lower() or "auto"
+    if value != "auto":
+        return None if value == "omit" else value
+    if _is_openrouter_base_url(base_url):
+        # Some OpenRouter models (GLM reasoning free tiers, etc.) reject reasoning_effort=none.
+        # Omitting the field lets each model/provider use its own forced/default reasoning.
+        return None
+    if _is_google_gemini_base_url(base_url):
+        return "low"
+    return "none"
+
+
 class LLMError(Exception):
     """Raised when the configured LLM cannot be reached or returns unusable output."""
 
@@ -606,12 +628,17 @@ class LLMClient:
             "max_tokens": int(max_tokens),
             "stream": False,
             "response_format": {"type": "json_object"},
-            # `reasoning_effort` is understood by OpenAI-style gateways; Ollama's
-            # non-standard `think` field is rejected by some of them, so it is only
-            # sent on the native Ollama path. Google Gemini rejects "none" on
-            # Gemini 3.x models, so use "low" (about 1024 thinking tokens) there.
-            "reasoning_effort": ("low" if _is_google_gemini_base_url(self.llm.baseUrl) else "none"),
         }
+        # `reasoning_effort` is understood by OpenAI-style gateways; Ollama's
+        # non-standard `think` field is rejected by some of them, so it is only
+        # sent on the native Ollama path. Auto omits it for OpenRouter (some models
+        # require reasoning), uses low for Gemini (none is rejected on Gemini 3.x),
+        # and keeps none for other OpenAI-compatible endpoints.
+        effort = _openai_reasoning_effort(
+            self.llm.baseUrl, getattr(self.llm, "reasoningEffort", "auto")
+        )
+        if effort is not None:
+            payload["reasoning_effort"] = effort
         headers = {"Authorization": f"Bearer {self._api_key}", **self._request_headers()}
         try:
             with self._client() as client:
@@ -800,7 +827,9 @@ def test_connection(config: AppConfig,
             user="Return the connection test result JSON.",
             schema=schema,
             schema_name="connection_test",
-            max_tokens=(2048 if _is_google_gemini_base_url(config.llm.baseUrl) else 160),
+            # Reasoning-heavy models (OpenRouter mandatory reasoning, Gemini) can spend
+            # hidden thinking tokens against the output budget before emitting JSON.
+            max_tokens=2048,
             temperature=0.0,
             usage_sink=usage_sink,
         )

@@ -169,13 +169,25 @@ def test_sandbox_proxy_env_override(monkeypatch):
 
 
 def test_google_gemini_openai_compat_endpoint_detection():
-    from app.llm import _is_google_gemini_base_url
+    from app.llm import _is_google_gemini_base_url, _is_openrouter_base_url, _openai_reasoning_effort
     assert _is_google_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/openai/")
     assert _is_google_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/openai")
     assert not _is_google_gemini_base_url("https://opencode.ai/zen/go/v1")
     assert not _is_google_gemini_base_url("https://api.openai.com/v1")
     assert not _is_google_gemini_base_url("http://127.0.0.1:9000/v1")
     assert not _is_google_gemini_base_url("")
+    assert _is_openrouter_base_url("https://openrouter.ai/api/v1")
+    assert not _is_openrouter_base_url("https://opencode.ai/zen/go/v1")
+    # Auto: OpenRouter omits reasoning_effort (required-reasoning models reject none),
+    # Gemini uses low, and ordinary OpenAI-compatible endpoints keep none.
+    assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "auto") is None
+    assert _openai_reasoning_effort("https://openrouter.ai/api/v1") is None
+    assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "omit") is None
+    assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "low") == "low"
+    assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "none") == "none"
+    assert _openai_reasoning_effort("https://generativelanguage.googleapis.com/v1beta/openai", "auto") == "low"
+    assert _openai_reasoning_effort("https://opencode.ai/zen/go/v1", "auto") == "none"
+    assert _openai_reasoning_effort("http://127.0.0.1:9000/v1", "auto") == "none"
 
 
 def test_engine_config_defaults_and_public_exposure(tmp_path: Path):
@@ -347,6 +359,7 @@ def test_llm_defaults_are_the_opencode_go_backend():
     assert llm.timeoutSeconds == 120.0
     assert llm.maxRetries == 2
     assert llm.retryBackoffSeconds == 1.0
+    assert llm.reasoningEffort == "auto"
 
 
 def test_llm_provider_and_endpoint_validation():
@@ -366,6 +379,10 @@ def test_llm_provider_and_endpoint_validation():
         LLMConfig(maxRetries=True)
     with pytest.raises(ValidationError):
         LLMConfig(retryBackoffSeconds=-1)
+    with pytest.raises(ValidationError):
+        LLMConfig(reasoningEffort="off")
+    assert LLMConfig(reasoningEffort=" AUTO ").reasoningEffort == "auto"
+    assert LLMConfig(reasoningEffort="omit").reasoningEffort == "omit"
     # Codex CLI manages its own session; model and baseUrl are optional there.
     codex = LLMConfig(provider="codex", baseUrl="", model="")
     assert codex.provider == "codex"

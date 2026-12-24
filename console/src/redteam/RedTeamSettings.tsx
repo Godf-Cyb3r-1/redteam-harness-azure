@@ -58,6 +58,7 @@ function llmFormFrom(l: any) {
     timeoutSeconds: String(d.timeoutSeconds ?? 120),
     maxRetries: String(d.maxRetries ?? 2),
     retryBackoffSeconds: String(d.retryBackoffSeconds ?? 1),
+    reasoningEffort: String(d.reasoningEffort || "auto"),
     apiKey: "",
   };
 }
@@ -463,6 +464,7 @@ export function RedTeamSettings({ notify }: Props) {
       timeoutSeconds: timeout,
       maxRetries: Math.trunc(maxRetries),
       retryBackoffSeconds,
+      reasoningEffort: String(llmForm.reasoningEffort || "auto"),
     };
     const key = String(llmForm.apiKey || "").trim();
     if (key) payload.apiKey = key;
@@ -1301,6 +1303,23 @@ export function RedTeamSettings({ notify }: Props) {
               value={llmForm.retryBackoffSeconds}
               onChange={(e) => setLlmField({ retryBackoffSeconds: e.target.value })}
             />
+          </label>
+          <label className="pp-field">
+            <span>Reasoning effort (OpenAI-compatible)</span>
+            <select
+              className="pp-select"
+              value={llmForm.reasoningEffort || "auto"}
+              onChange={(e) => setLlmField({ reasoningEffort: e.target.value })}
+              title="Auto omits the field for OpenRouter, sends low for Gemini, and none for other OpenAI-compatible endpoints."
+            >
+              <option value="auto">Auto — recommended (OpenRouter omit · Gemini low · others none)</option>
+              <option value="omit">Omit field — provider/model default</option>
+              <option value="none">none</option>
+              <option value="minimal">minimal</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
           </label>
         </div>
         <label className="pp-field">

@@ -458,7 +458,11 @@ In **Settings → LLM** choose:
 
 For Gemini endpoints the client sends `reasoning_effort: "low"` (Gemini rejects `"none"`
 on Gemini 3.x models) and gives the connection test enough output-token headroom for
-thinking. Free-tier quotas are low and vary by account/model (Flash-Lite models generally
+thinking. For **OpenRouter**, auto mode omits `reasoning_effort` (some free reasoning models
+reject `reasoning_effort: "none"` with HTTP 400 "Reasoning is mandatory for this endpoint and
+cannot be disabled"); **Settings → LLM → Reasoning effort** also exposes an explicit
+selector (`auto`, `omit`, `none`, `minimal`, `low`, `medium`, `high`) for other gateways.
+Free-tier quotas are low and vary by account/model (Flash-Lite models generally
 allow far more requests/day than full Flash models; check AI Studio → Rate limits). One
 multi-agent run makes many LLM calls, so a single free-tier daily quota may be exhausted
 quickly. Google may use free-tier prompts to improve its products — avoid sending sensitive
