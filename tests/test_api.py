@@ -33,6 +33,10 @@ def test_health_status_and_initial_state(make_app, fake_llm):
     assert "policy" not in cfg
     assert "requestBudgetPerTarget" not in json.dumps(status)
     assert "rateLimitRps" not in json.dumps(status)
+    assert cfg["authorization"]["mode"] == "unrestricted"
+    assert cfg["authorization"]["redTeamMode"] is False
+    assert cfg["authorization"]["dataIntegrityRule"] is True
+    assert cfg["authorization"]["hardcodedRule"] == "Never modify or delete data you do not own."
     assert cfg["llm"]["provider"] == "openai-compatible"
     assert cfg["llm"]["baseUrl"] == fake_llm.url + "/v1"
     assert cfg["llm"]["model"] == "fake-llm"
@@ -89,7 +93,8 @@ def test_target_crud_without_authorization_gate(make_app, tmp_path):
     saved = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     assert saved["targets"][0]["id"] == "lab"
     assert saved["targets"][0] == {"id": "lab", "kind": "web", "url": "http://127.0.0.1:8080/",
-                                   "description": "Local test lab", "tags": ["lab", "test"]}
+                                   "description": "Local test lab", "tags": ["lab", "test"],
+                                   "program": ""}
     assert "policy" not in saved
 
     # update in place (same id)
@@ -305,6 +310,7 @@ def test_engine_settings_update_is_validated_and_applied(make_app):
     cfg = client.get("/api/config").json()
     assert cfg["engine"]["maxParallelAgents"] == 1  # deterministic integration-test default
     res = client.put("/api/config/engine", json={
+        "unrestrictedAuthorization": False, "redTeamMode": True, "dataIntegrityRule": False,
         "maxParallelAgents": 3, "maxStepsPerAgent": 25,
         "sandboxBackend": "instabox", "instaboxAccount": "jrpro",
         "instaboxMachine": "tesla-box", "instaboxScript": "/opt/ibx.sh",
@@ -318,6 +324,14 @@ def test_engine_settings_update_is_validated_and_applied(make_app):
     })
     assert res.status_code == 200, res.text
     body = res.json()
+    assert body["engine"]["unrestrictedAuthorization"] is False
+    assert body["engine"]["redTeamMode"] is True
+    assert body["engine"]["dataIntegrityRule"] is False
+    assert body["config"]["authorization"]["mode"] == "red-team"
+    assert body["config"]["authorization"]["dataIntegrityRule"] is False
+    assert body["config"]["authorization"]["hardcodedRule"] == ""
+    assert body["config"]["hardcodedRule"] == ""
+    assert body["config"]["dataIntegrityRule"] is False
     assert body["engine"]["maxParallelAgents"] == 3
     assert body["engine"]["maxStepsPerAgent"] == 25
     assert body["engine"]["maxAgentsPerTarget"] == 256
@@ -333,6 +347,9 @@ def test_engine_settings_update_is_validated_and_applied(make_app):
     }
     assert body["config"]["engine"]["maxParallelAgents"] == 3
     saved = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert saved["engine"]["unrestrictedAuthorization"] is False
+    assert saved["engine"]["redTeamMode"] is True
+    assert saved["engine"]["dataIntegrityRule"] is False
     assert saved["engine"]["maxParallelAgents"] == 3
     assert saved["engine"]["maxStepsPerAgent"] == 25
     assert saved["engine"]["sandboxBackend"] == "instabox"
@@ -340,7 +357,10 @@ def test_engine_settings_update_is_validated_and_applied(make_app):
     assert client.get("/api/status").json()["config"]["engine"]["maxParallelAgents"] == 3
     res = client.put("/api/config/engine", json={"sandboxBackend": "local"})
     assert res.status_code == 200 and res.json()["engine"]["sandboxBackend"] == "local"
-    for bad in ({"maxParallelAgents": 0}, {"maxParallelAgents": 33}, {"maxParallelAgents": "4"},
+    for bad in ({"unrestrictedAuthorization": "false"}, {"unrestrictedAuthorization": 0},
+                {"redTeamMode": "true"}, {"redTeamMode": 1},
+                {"dataIntegrityRule": "false"}, {"dataIntegrityRule": 0},
+                {"maxParallelAgents": 0}, {"maxParallelAgents": 33}, {"maxParallelAgents": "4"},
                 {"maxParallelAgents": True}, {"bogus": 1}, {"requestBudget": 10},
                 {"sandboxBackend": "shell"}, {"sandboxBackend": "instabox", "instaboxMachine": ""},
                 {"sandboxBackend": "instabox", "instaboxMachine": "tesla-box", "instaboxAccount": ""},
@@ -496,3 +516,65 @@ def test_llm_transient_failure_is_retried(make_app, fake_llm):
     body = res.json()
     assert body["ok"] is True
     assert [c["kind"] for c in fake_llm.calls] == ["test", "test"]
+
+
+def test_program_batch_add_programs_api_and_validation(make_app):
+    client, app, _ = make_app()
+    res = client.post("/api/config/targets", json={
+        "program": "Acme Bounty!",
+        "description": "Acme mixed program",
+        "tags": ["program:acme"],
+        "targets": [
+            "https://www.acme.test/",
+            "https://api.acme.test/v1",
+            {"kind": "api", "url": "https://api.acme.test/v1/"},
+            "*.acme.test",
+            "acme.test",
+            "203.0.113.10-203.0.113.20",
+        ],
+    })
+    assert res.status_code == 201, res.text
+    body = res.json()
+    assert body["createdCount"] == 6 and body["updatedCount"] == 0
+    saved = body["targets"]
+    assert all(t["program"] == "acme-bounty" for t in saved)
+    assert {t["kind"] for t in saved} == {"web", "api", "wildcard", "domain", "ip_range"}
+
+    programs = client.get("/api/programs").json()
+    assert programs["count"] == 1
+    prog = programs["programs"][0]
+    assert prog["id"] == "acme-bounty" and prog["targetCount"] == 6
+    assert prog["targetIds"] == [t["id"] for t in saved]
+    assert prog["kinds"] == ["api", "domain", "ip_range", "web", "wildcard"]
+    assert "program:acme" in prog["tags"]
+    assert client.get("/api/config").json()["programs"] == programs["programs"]
+    graph_targets = client.get("/api/graph/targets").json()
+    assert graph_targets["programs"] == programs["programs"]
+
+    # A standalone batch does not join the program unless explicitly assigned.
+    res = client.post("/api/config/targets", json={"targets": ["https://standalone.test/"]})
+    assert res.status_code == 201, res.text
+    assert res.json()["targets"][-1]["program"] == ""
+    assert client.get("/api/programs").json()["count"] == 1
+
+    # Updating a target can move it to another program.
+    moved = res.json()["targets"][-1]
+    res = client.post("/api/config/targets", json={
+        "id": moved["id"], "kind": "web", "url": "https://standalone.test/",
+        "description": "moved", "tags": [], "program": "Other Program",
+    })
+    assert res.status_code == 200, res.text
+    assert res.json()["target"]["program"] == "other-program"
+    by_id = {p["id"]: p for p in client.get("/api/programs").json()["programs"]}
+    assert set(by_id) == {"acme-bounty", "other-program"}
+    assert by_id["other-program"]["targetIds"] == [moved["id"]]
+
+    # Invalid program values reject clearly.
+    res = client.post("/api/config/targets", json={
+        "kind": "web", "url": "https://bad.test/", "program": "!!!",
+    })
+    assert res.status_code == 400
+    res = client.post("/api/config/targets", json={"program": "!!!", "targets": ["https://x.test/"]})
+    assert res.status_code == 400
+    res = client.post("/api/runs", json={"programId": "missing-program"})
+    assert res.status_code == 400 and "no configured targets" in res.json()["detail"].lower()

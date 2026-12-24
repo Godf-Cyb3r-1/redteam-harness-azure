@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from .config import AppConfig
+from .config import UNTRUSTED_DATA_POLICY, AppConfig
 from .db import Database, now_iso
 from .llm import LLMClient, LLMError, LLMOutputError
 from .mcp_client import MCPClient, MCPError
@@ -47,6 +47,9 @@ MAX_REPORT_ATTEMPTS = 3
 MAX_COMPACT_TOKENS = 4000
 MAX_SCREENSHOTS = 6
 MAX_LINKED_RUNS = 12
+MIN_IMPACT_TEXT_CHARS = 60
+MAX_IMPACT_DATA_LINES = 58
+IMPACT_WRAP_WIDTH = 112
 
 PLAIN_GET_LIMITATION = (
     "Screenshots rely on a fresh headless-browser plain GET re-navigation to the recorded "
@@ -57,6 +60,12 @@ EXTERNAL_SCREENSHOT_LIMITATION = (
     "Includes an imported external screenshot (ProofFrame kind imported_external_screenshot); "
     "its capture origin cannot be independently verified by ProofFrame, and strict PoC "
     "packaging requires explicit external opt-in."
+)
+IMPACT_EVIDENCE_LIMITATION = (
+    "The impact-evidence screenshot is a ProofFrame render_terminal_log rendering of the "
+    "actual response/evidence text recorded in the run (PII masking disabled; ProofFrame's "
+    "built-in credential-pattern redaction can still apply); it is not a native browser or "
+    "window screenshot, and the raw source excerpt is retained with the report."
 )
 
 # ProofFrame provenance kinds.
@@ -307,7 +316,10 @@ REPORT_SYSTEM = (
     "inferred. Describe screenshots only as the supplied metadata allows: a captured screenshot is "
     "a fresh plain-GET headless-browser re-navigation; reused screenshots are existing ProofFrame "
     "evidence; imported_external_screenshot entries are external images whose origin ProofFrame "
-    "cannot independently verify and must be labeled as unverified. Mention the screenshot status "
+    "cannot independently verify and must be labeled as unverified. An impact-evidence screenshot "
+    "(role impact_evidence) is a ProofFrame rendering of the actual response/evidence text "
+    "recorded in the run, not a native browser/window screenshot; cite the actual disclosed data "
+    "shown there honestly and describe how it was rendered. Mention the screenshot status "
     "and any capture failure in evidenceNotes or limitations when relevant.\n\n"
     "Field guidance: title is concise and specific; affectedAsset names the host/asset; "
     "affectedLocation names the endpoint/path/parameter; description explains the technical "
@@ -321,7 +333,7 @@ REPORT_SYSTEM = (
     "13 fields. For responseMode 'compact', return ONLY the nine core fields title, summary, "
     "affectedAsset, affectedLocation, description, impact, proofOfConcept, remediation and "
     "cvssVector. Return ONLY one JSON object matching the supplied schema, with no markdown "
-    "fences or prose."
+    "fences or prose. " + UNTRUSTED_DATA_POLICY
 )
 
 
@@ -510,12 +522,14 @@ def resolve_managed_screenshot_bytes(record: dict[str, Any], shot_id: str, data_
     return None
 
 
-def _new_managed_path(data_dir: Path, finding_id: str, tag: str) -> Path:
+def _new_managed_path(data_dir: Path, finding_id: str, tag: str, *, suffix: str = ".png") -> Path:
     managed_dir = data_dir / MANAGED_SUBDIR
     managed_dir.mkdir(parents=True, exist_ok=True)
     safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", str(finding_id))[:40] or "finding"
+    if suffix not in (".png", ".txt"):
+        raise ValueError(f"unsupported managed file suffix: {suffix}")
     for _ in range(8):
-        name = f"{safe_id}-{int(time.time() * 1000)}-{secrets.token_hex(4)}-{tag}.png"
+        name = f"{safe_id}-{int(time.time() * 1000)}-{secrets.token_hex(4)}-{tag}{suffix}"
         path = managed_dir / name
         if not path.exists():
             return path
@@ -576,7 +590,9 @@ def _make_shot(
     requires_external_opt_in: bool, label: str, caption: str, original_path: str,
     provenance_path: str, provenance: dict[str, Any], created_at: str,
     source_url: str | None = None, full_page: bool | None = None,
-    target_title: str | None = None,
+    target_title: str | None = None, role: str = "screenshot",
+    sensitive_data: bool = False, contains_actual_data: bool = False,
+    source_file: str | None = None, source_label: str | None = None,
 ) -> dict[str, Any]:
     try:
         rel = managed.resolve().relative_to(data_dir.resolve()).as_posix()
@@ -591,6 +607,11 @@ def _make_shot(
         "width": int(width),
         "height": int(height),
         "source": source,
+        "role": role,
+        "sensitiveData": bool(sensitive_data),
+        "containsActualData": bool(contains_actual_data),
+        "sourceFile": source_file,
+        "sourceLabel": source_label,
         "kind": kind,
         "method": method,
         "external": bool(external),
@@ -753,6 +774,11 @@ def _prompt_screenshots(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
         "method": shot.get("method"),
         "external": bool(shot.get("external")),
         "requiresExternalOptIn": bool(shot.get("requiresExternalOptIn")),
+        "role": shot.get("role"),
+        "sensitiveData": bool(shot.get("sensitiveData")),
+        "containsActualData": bool(shot.get("containsActualData")),
+        "sourceFile": shot.get("sourceFile"),
+        "sourceLabel": shot.get("sourceLabel"),
         "sha256": shot.get("sha256"),
         "width": shot.get("width"),
         "height": shot.get("height"),
@@ -870,6 +896,20 @@ class _ProofFrame:
             "output_path": str(output_path),
             "full_page": True,
         })
+
+    def render_terminal_log(self, *, source_path: Path, output_path: Path,
+                            title: str, last_lines: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        raw = self.ensure_client().call_tool("render_terminal_log", {
+            "file_path": str(source_path),
+            "output_path": str(output_path),
+            "title": _clip(title, 120),
+            "last_lines": int(last_lines),
+            "mask_pii": False,
+        })
+        parsed = raw.get("parsed")
+        if not isinstance(parsed, dict):
+            raise MCPError(f"render_terminal_log returned no JSON object: {_clip(raw.get('text') or '', 200)}")
+        return raw, parsed
 
     def stop(self) -> None:
         client = self.client
@@ -1088,11 +1128,510 @@ def _collect_reused_screenshots(
             requires_external_opt_in=bool(info.get("requires_external_opt_in") or external),
             label=label, caption=caption, original_path=str(source_path), provenance_path=sidecar,
             provenance=_provenance_snapshot(info), created_at=str(info.get("created_utc") or now_iso()),
+            role="external_evidence" if external else "native_evidence",
         ))
     audit["reusedCount"] = len(shots)
     audit["rejected"] = rejected[:20]
     audit["rejectedCount"] = len(rejected)
     return shots, audit
+
+
+# --------------------------------------------------------------------------- impact evidence render
+def _is_artifact_reference(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".proofframe.json")):
+        return True
+    if low.startswith("data:image/"):
+        return True
+    if len(s) > 300 and s.startswith("iVBOR"):
+        return True
+    return False
+
+
+def _clean_evidence_for_render(value: Any, *, depth: int = 0) -> Any:
+    if depth > 6:
+        return None
+    if isinstance(value, str):
+        if _is_artifact_reference(value):
+            return None
+        text = value.strip()
+        return text or None
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if str(key).lower() in ("screenshots", "screenshot_paths", "images", "proof_paths",
+                                    "managedfiles", "managed_files"):
+                continue
+            cleaned = _clean_evidence_for_render(item, depth=depth + 1)
+            if cleaned not in (None, "", {}, []):
+                out[str(key)] = cleaned
+        return out
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            cleaned = _clean_evidence_for_render(item, depth=depth + 1)
+            if cleaned not in (None, "", {}, []):
+                items.append(cleaned)
+        return items[:50]
+    return value
+
+
+def _format_impact_text(value: Any) -> str:
+    cleaned = _clean_evidence_for_render(value)
+    if cleaned in (None, "", {}, []):
+        return ""
+    if isinstance(cleaned, dict) and set(cleaned.keys()) == {"observed"} and isinstance(cleaned.get("observed"), str):
+        return str(cleaned["observed"]).strip()
+    if isinstance(cleaned, (dict, list)):
+        return json.dumps(cleaned, ensure_ascii=False, indent=2, default=str)
+    return str(cleaned).strip()
+
+
+def _pretty_if_json(text: str) -> str:
+    stripped = str(text or "").strip()
+    if not stripped or stripped[0] not in "{[":
+        return stripped
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return stripped
+    if isinstance(parsed, (dict, list)):
+        return json.dumps(parsed, ensure_ascii=False, indent=2, default=str)
+    return stripped
+
+
+_ARTIFACT_METADATA_KEYS = frozenset({
+    "path", "provenance_path", "sidecar", "sha256", "target_id", "target_title",
+    "source_type", "status", "method", "label", "poc_primary", "full_page",
+    "activated_tab", "verify", "message", "error", "iserror", "source",
+    "width", "height", "bytes", "id", "type", "ok",
+})
+
+
+def _json_has_only_artifact_metadata(text: str) -> bool:
+    stripped = str(text or "").strip()
+    if not stripped or stripped[0] not in "{[":
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return False
+
+    def leaves(value: Any) -> list[Any]:
+        if isinstance(value, dict):
+            out: list[Any] = []
+            for key, item in value.items():
+                if str(key).lower() in _ARTIFACT_METADATA_KEYS:
+                    continue
+                out.extend(leaves(item))
+            return out
+        if isinstance(value, list):
+            out = []
+            for item in value:
+                out.extend(leaves(item))
+            return out
+        return [value]
+
+    meaningful: list[str] = []
+    for value in leaves(parsed):
+        if value is None or isinstance(value, bool):
+            continue
+        s = str(value).strip()
+        if not s or _is_artifact_reference(s):
+            continue
+        meaningful.append(s)
+    if not meaningful:
+        return True
+    return all(
+        len(item) <= 24 and re.fullmatch(r"[A-Za-z0-9_.:/+-]+", item) is not None
+        for item in meaningful
+    ) and len(meaningful) <= 2
+
+
+def _substantive_impact_text(text: str) -> bool:
+    s = str(text or "").strip()
+    if len(s) < MIN_IMPACT_TEXT_CHARS:
+        return False
+    low = s.lower()
+    if low in ("none", "ok", "success", "true", "false"):
+        return False
+    if "base64" in low and "data:image" in low:
+        return False
+    if _json_has_only_artifact_metadata(s):
+        return False
+    return True
+
+
+def _impact_data_bonus(text: str) -> int:
+    s = str(text or "").strip()
+    if not s:
+        return 0
+    bonus = 0
+    low = s.lower()
+    if s.startswith(("{", "[")):
+        try:
+            json.loads(s)
+            bonus += 6
+        except Exception:
+            if '"' in s and ":" in s:
+                bonus += 3
+    elif '"' in s and ":" in s and ("{" in s or "[" in s):
+        bonus += 3
+    if "\n" in s:
+        bonus += 2
+    if len(s) >= 240:
+        bonus += 3
+    elif len(s) >= 120:
+        bonus += 1
+    keyword_hits = 0
+    for key in ("email", "user", "account", "policy", "claim", "phone", "address",
+                "password", "question", "answer", "secret", "token", "role", "admin",
+                "name", "customer", "record", "data"):
+        keyword_hits += low.count(key)
+    if keyword_hits:
+        bonus += min(8, 2 * keyword_hits)
+    return bonus
+
+
+_FILE_LISTING_RE = re.compile(r"^[-dl][rwxstST-]{9}[ .]")
+_META_EVIDENCE_RE = re.compile(
+    r"(?i)(screenshot capture not completed|windows_capture_available|cdp_not_available|"
+    r"proof ?frame screenshot|capture (?:tool )?(?:failed|unavailable)|screenshot not (?:completed|available))"
+)
+_WRITE_REDIRECT_RE = re.compile(r"(?i)\b(?:cat|tee)\b[^\n]*(?:<<|>>?|\s>\s*)")
+_HTTP_CMD_RE = re.compile(
+    r"(?i)\b(curl|wget|http|https|urllib|requests|fetch|playwright|browser|navigate|"
+    r"graphql|grpc|socket|api|mitm|proxy)\b"
+)
+
+
+def _looks_like_file_listing_output(text: str) -> bool:
+    s = str(text or "")
+    lines = s.splitlines()[:40]
+    perm_lines = sum(1 for line in lines if _FILE_LISTING_RE.match(line.strip()))
+    if perm_lines >= 2:
+        return True
+    if perm_lines >= 1 and "total " in s[:300]:
+        return True
+    return False
+
+
+def _looks_like_non_data_output(text: str, detail: str, tool: str) -> bool:
+    if _looks_like_file_listing_output(text):
+        return True
+    if tool == "sandbox.exec":
+        cmd = str(detail or "")
+        if _WRITE_REDIRECT_RE.search(cmd):
+            return True
+        if re.search(r"(?i)\b(?:mkdir|rm|mv|cp|chmod|chown|touch|ls|find|stat|du|file)\b", cmd) \
+                and not re.search(r"(?i)\b(?:curl|wget|python|node|playwright|urllib|requests)\b", cmd):
+            return True
+    return False
+
+
+def _looks_like_meta_evidence(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s or not _META_EVIDENCE_RE.search(s):
+        return False
+    # If the evidence also embeds actual structured/response data, keep it.
+    if re.search(r'"[^"\n]{1,40}"\s*:\s*', s) or "@" in s:
+        return False
+    return True
+
+
+def _action_impact_output(action: dict[str, Any]) -> tuple[str, str]:
+    tool = str(action.get("tool") or "")
+    args = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+    res = action.get("result") if isinstance(action.get("result"), dict) else {}
+    if tool == "sandbox.exec":
+        stdout = res.get("stdout")
+        if isinstance(stdout, str) and stdout.strip():
+            return stdout.strip(), str(args.get("command") or "")
+        return "", str(args.get("command") or "")
+    if tool == "mcp.call":
+        inner: Any = res
+        if isinstance(res, dict):
+            if res.get("isError"):
+                return "", str(args.get("tool") or "")
+            if "result" in res:
+                inner = res.get("result")
+        text = ""
+        if isinstance(inner, str):
+            text = inner
+        elif isinstance(inner, (dict, list)):
+            text = json.dumps(inner, ensure_ascii=False, indent=2, default=str)
+        if not text:
+            out = action.get("outputText")
+            if isinstance(out, str):
+                text = out
+        if len(text) > 12000:
+            text = text[:12000]
+        return text.strip(), str(args.get("tool") or "")
+    return "", ""
+
+
+def _impact_key_tokens(finding: dict[str, Any]) -> set[str]:
+    tokens: set[str] = set()
+    location = str(finding.get("location") or "")
+    for match in re.findall(r"https?://[^\s<>\"']+", location, re.IGNORECASE):
+        try:
+            path = urlsplit(match).path or ""
+            query = urlsplit(match).query or ""
+        except Exception:
+            continue
+        for segment in path.split("/"):
+            seg = segment.strip().lower()
+            if len(seg) >= 3:
+                tokens.add(seg)
+        for piece in query.split("&"):
+            piece = piece.strip().lower()
+            if len(piece) >= 3:
+                tokens.add(piece[:60])
+    for endpoint in re.findall(r"endpoint=([^\s),]+)", location, re.IGNORECASE):
+        endpoint = endpoint.strip().lower()
+        for segment in endpoint.split("/"):
+            if len(segment) >= 3:
+                tokens.add(segment)
+    for word in re.findall(r"[A-Za-z0-9_.-]{4,}", str(finding.get("title") or "")):
+        cleaned = word.strip(".-").lower()
+        if len(cleaned) >= 4 and cleaned not in {
+            "with", "from", "that", "this", "unauthenticated", "exposes", "access",
+            "recorded", "finding", "endpoint", "return", "returns",
+        }:
+            tokens.add(cleaned[:60])
+    return tokens
+
+
+def _select_impact_candidate(
+    finding: dict[str, Any], target_dict: dict[str, Any] | None,
+    linked_run_ids: list[str], actions_by_run: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any] | None:
+    tokens = _relevance_tokens(finding, target_dict)
+    key_tokens = _impact_key_tokens(finding)
+    target_id = str(finding.get("targetId") or "")
+    candidates: list[dict[str, Any]] = []
+
+    evidence_text = _format_impact_text(finding.get("evidence"))
+    if _substantive_impact_text(evidence_text) and not _looks_like_meta_evidence(evidence_text):
+        text = _pretty_if_json(evidence_text)
+        low = text.lower()
+        score = (
+            6
+            + sum(3 for token in tokens if token and token in low)
+            + 5 * sum(1 for token in key_tokens if token in low)
+            + _impact_data_bonus(text)
+        )
+        candidates.append({
+            "text": text,
+            "score": score,
+            "source_label": "finding evidence recorded by the agent",
+            "kind": "evidence",
+            "detail": "",
+            "created_at": str(finding.get("lastSeen") or finding.get("firstSeen") or ""),
+        })
+
+    for rid in linked_run_ids:
+        for action in actions_by_run.get(rid) or []:
+            if target_id and str(action.get("targetId") or "") != target_id:
+                continue
+            tool = str(action.get("tool") or "")
+            if tool not in ("sandbox.exec", "mcp.call"):
+                continue
+            text, detail = _action_impact_output(action)
+            if not _substantive_impact_text(text):
+                continue
+            stripped = text.strip()
+            if _looks_like_non_data_output(stripped, detail, tool):
+                continue
+            text_low = stripped.lower()
+            cmd_low = detail.lower()
+            score = (
+                4 * sum(3 for token in tokens if token and token in text_low)
+                + sum(3 for token in tokens if token and token in cmd_low)
+                + 5 * sum(1 for token in key_tokens if token in text_low)
+                + 2 * sum(1 for token in key_tokens if token in cmd_low)
+                + _impact_data_bonus(stripped)
+            )
+            if _HTTP_CMD_RE.search(detail):
+                score += 4
+            if tool == "sandbox.exec":
+                score += 1
+            args = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+            agent_name = str(args.get("agentName") or "agent")
+            step = args.get("step")
+            if tool == "sandbox.exec":
+                source_label = (
+                    f"sandbox stdout · {agent_name} step {step} · command: {_clip(detail, 100)}"
+                )
+                kind = "sandbox"
+            else:
+                source_label = f"MCP tool {detail or 'result'} · {agent_name} step {step}"
+                kind = "mcp"
+            candidates.append({
+                "text": _pretty_if_json(stripped),
+                "score": score,
+                "source_label": source_label,
+                "kind": kind,
+                "detail": detail,
+                "created_at": str(action.get("createdAt") or ""),
+            })
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-int(item["score"]), -len(str(item["text"]))))
+    return candidates[0]
+
+
+def _wrap_impact_line(line: str, width: int) -> list[str]:
+    text = str(line or "").replace("\t", "  ")
+    if len(text) <= width:
+        return [text]
+    stripped = text.lstrip()
+    indent = text[: len(text) - len(stripped)]
+    out: list[str] = []
+    rest = text
+    continuation = indent + "  "
+    while len(rest) > width:
+        cut = rest.rfind(" ", 0, width)
+        if cut <= len(indent):
+            cut = width
+        out.append(rest[:cut].rstrip())
+        rest = continuation + rest[cut:].lstrip()
+    out.append(rest.rstrip())
+    return out
+
+
+def _build_impact_source_text(finding: dict[str, Any], finding_id: str,
+                              candidate: dict[str, Any]) -> tuple[str, list[str]]:
+    header = [
+        "RedTeam Harness - recorded impact evidence",
+        f"Finding: {finding_id} - {_clip(finding.get('title') or '', 90)}",
+        f"Severity/category: {_clip(finding.get('severity') or 'unknown', 30)} / {_clip(finding.get('category') or '', 50)}",
+        f"Location: {_clip(finding.get('location') or '', 100)}",
+        f"Source: {_clip(candidate.get('source_label') or 'recorded run evidence', 100)}",
+        f"Recorded: {_clip(candidate.get('created_at') or finding.get('lastSeen') or '', 70)}",
+        "------------------------------------------------------------------------------------------------",
+    ]
+    data_lines: list[str] = []
+    truncated_chars = 0
+    data_text = str(candidate.get("text") or "")
+    for raw_line in data_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw_line)
+        clean = "".join(ch if ch == "\t" or ord(ch) >= 32 else " " for ch in clean)
+        wrapped = _wrap_impact_line(clean, IMPACT_WRAP_WIDTH) or [""]
+        for segment in wrapped:
+            if len(data_lines) >= MAX_IMPACT_DATA_LINES:
+                truncated_chars += len(segment) + 1
+                continue
+            data_lines.append(segment)
+    if truncated_chars:
+        data_lines = data_lines[: max(0, MAX_IMPACT_DATA_LINES - 1)]
+        data_lines.append(
+            f"... [excerpt truncated: {truncated_chars}+ more recorded characters; see raw source file]"
+        )
+    lines = header + data_lines
+    return "\n".join(lines) + "\n", lines
+
+
+def _render_impact_evidence_screenshot(
+    *, config: AppConfig, pf: _ProofFrame, finding: dict[str, Any], finding_id: str,
+    target_dict: dict[str, Any] | None, linked_run_ids: list[str],
+    actions_by_run: dict[str, list[dict[str, Any]]], data_dir: Path,
+    created_paths: list[Path], audit: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not pf.configured:
+        audit["impactSkipped"] = (
+            f"ProofFrame MCP server '{pf.server_name or '(blank)'}' is not configured."
+        )
+        return None
+    candidate = _select_impact_candidate(finding, target_dict, linked_run_ids, actions_by_run)
+    if candidate is None:
+        audit["impactSkipped"] = (
+            "No substantive recorded response/evidence text was available for an impact evidence screenshot."
+        )
+        return None
+    managed_dir = (data_dir / MANAGED_SUBDIR).resolve()
+    source_path: Path | None = None
+    output_path: Path | None = None
+    sidecar: Path | None = None
+    rendered_path: Path | None = None
+    try:
+        source_text, lines = _build_impact_source_text(finding, finding_id, candidate)
+        source_path = _new_managed_path(data_dir, finding_id, "impact-source", suffix=".txt")
+        source_path.write_text(source_text, encoding="utf-8")
+        created_paths.append(source_path)
+        output_path = _new_managed_path(data_dir, finding_id, "impact", suffix=".png")
+        sidecar = output_path.with_name(output_path.name + ".proofframe.json")
+        raw, parsed = pf.render_terminal_log(
+            source_path=source_path, output_path=output_path,
+            title=f"Recorded impact data - {finding_id}",
+            last_lines=max(1, min(75, len(lines))),
+        )
+        if raw.get("isError") or str(parsed.get("status") or "") != "OK":
+            raise MCPError(
+                "render_terminal_log failed: "
+                + _clip(parsed.get("message") or parsed.get("status") or raw.get("text") or "", 200)
+            )
+        rendered_path = Path(str(parsed.get("path") or output_path)).expanduser().resolve()
+        if rendered_path.parent != managed_dir or rendered_path.suffix.lower() != ".png":
+            raise MCPError("ProofFrame render_terminal_log returned an unexpected output path.")
+        sidecar = rendered_path.with_name(rendered_path.name + ".proofframe.json")
+        info = pf.inspect(rendered_path)
+        if not info.get("tracked") or not info.get("integrity_ok") or str(info.get("kind") or "") != "rendered_terminal_log":
+            raise MCPError(
+                "rendered impact evidence failed ProofFrame provenance verification "
+                f"(kind={info.get('kind') or 'untracked'})"
+            )
+        data = rendered_path.read_bytes()
+        png = _png_info_from_bytes(data)
+        if png is None:
+            raise MCPError("rendered impact evidence is not a valid PNG")
+        sha = _sha256_bytes(data)
+        expected = str(info.get("sha256") or "").strip().lower()
+        if expected and expected != sha:
+            raise MCPError("rendered impact evidence hash did not match ProofFrame provenance")
+        rel_file = f"{MANAGED_SUBDIR}/{rendered_path.name}"
+        shot = _make_shot(
+            shot_id=_shot_id(finding_id, rel_file, sha),
+            managed=rendered_path, data_dir=data_dir, sha256=sha,
+            width=int(png["width"]), height=int(png["height"]), size=len(data),
+            source="impact_rendered", kind="rendered_terminal_log",
+            method=str(info.get("method") or "offline_text_visualization"),
+            external=False, requires_external_opt_in=False,
+            label="Impact evidence — actual data disclosed (rendered from recorded response)",
+            caption=(
+                f"Rendered by ProofFrame render_terminal_log (mask_pii=false) from "
+                f"{candidate['source_label']}; shows the actual recorded data for {finding_id}. "
+                "This is an evidence-text rendering generated from the recorded response/evidence, "
+                "not a native browser or window screenshot."
+            ),
+            original_path=str(rendered_path),
+            provenance_path=str(info.get("sidecar") or sidecar),
+            provenance=_provenance_snapshot(info),
+            created_at=str(info.get("created_utc") or now_iso()),
+            role="impact_evidence", sensitive_data=True, contains_actual_data=True,
+            source_file=f"{MANAGED_SUBDIR}/{source_path.name}",
+            source_label=str(candidate.get("source_label") or ""),
+        )
+        if rendered_path not in created_paths:
+            created_paths.append(rendered_path)
+        if sidecar.exists() and sidecar not in created_paths:
+            created_paths.append(sidecar)
+        audit["impactRendered"] = True
+        audit["impactSourceFile"] = shot["sourceFile"]
+        audit["impactSourceLabel"] = shot["sourceLabel"]
+        return shot
+    except Exception as exc:
+        _discard_created(output_path, created_paths)
+        if rendered_path != output_path:
+            _discard_created(rendered_path, created_paths)
+        if sidecar is not None:
+            _discard_created(sidecar, created_paths)
+        _discard_created(source_path, created_paths)
+        audit["impactError"] = _clip(f"{type(exc).__name__}: {exc}", 300)
+        return None
 
 
 # --------------------------------------------------------------------------- Chromium resolution + capture
@@ -1414,6 +1953,7 @@ def _capture_fresh_screenshot(
             provenance=_provenance_snapshot(info), created_at=str(info.get("created_utc") or now_iso()),
             source_url=normalized_url, full_page=bool(parsed.get("full_page", True)),
             target_title=_clip(parsed.get("target_title") or page.get("title") or "", 300),
+            role="fresh_capture",
         )
         for path in (captured, captured_sidecar):
             if path.exists() and path not in created_paths:
@@ -1479,20 +2019,41 @@ def generate_finding_report(
             actions_by_run=actions_by_run, pf=pf, data_dir=data_dir,
             finding_id=finding_id, created_paths=created_paths,
         )
+        audit.setdefault("impactRendered", False)
+        audit.setdefault("impactSkipped", None)
+        audit.setdefault("impactError", None)
+
+        # 1b) Render a truthful impact-evidence screenshot from the actual recorded
+        # response/evidence data (PII masking disabled; explicit rendered provenance).
+        impact_shot = _render_impact_evidence_screenshot(
+            config=config, pf=pf, finding=finding, finding_id=finding_id,
+            target_dict=target_dict, linked_run_ids=linked_run_ids,
+            actions_by_run=actions_by_run, data_dir=data_dir,
+            created_paths=created_paths, audit=audit,
+        )
 
         # 2) Optionally capture one fresh screenshot via ephemeral headless Chromium + ProofFrame.
         capture_requested = bool(capture_screenshot)
         capture_result: dict[str, Any] = {"status": "skipped", "reason": None, "shot": None, "url": None}
         if capture_requested:
-            capture_url = explicit_url if explicit_url is not None else extract_capture_url(finding)
-            capture_result = _capture_fresh_screenshot(
-                config=config, pf=pf, finding_id=finding_id, url=capture_url,
-                data_dir=data_dir, created_paths=created_paths,
-            )
-            if capture_result.get("url"):
-                capture_url = capture_result["url"]
-            if not capture_result.get("reason") and capture_result.get("status") == "captured":
-                capture_result["reason"] = None
+            if impact_shot is not None and explicit_url is None:
+                capture_url = extract_capture_url(finding)
+                capture_result = {
+                    "status": "skipped",
+                    "reason": ("Impact-evidence screenshot was generated from recorded data; "
+                               "fresh plain-GET browser navigation was skipped."),
+                    "shot": None, "url": capture_url,
+                }
+            else:
+                capture_url = explicit_url if explicit_url is not None else extract_capture_url(finding)
+                capture_result = _capture_fresh_screenshot(
+                    config=config, pf=pf, finding_id=finding_id, url=capture_url,
+                    data_dir=data_dir, created_paths=created_paths,
+                )
+                if capture_result.get("url"):
+                    capture_url = capture_result["url"]
+                if not capture_result.get("reason") and capture_result.get("status") == "captured":
+                    capture_result["reason"] = None
         else:
             capture_url = None
 
@@ -1500,6 +2061,8 @@ def generate_finding_report(
         capture_status = str(capture_result.get("status") or "skipped")
         capture_reason = capture_result.get("reason")
         shots: list[dict[str, Any]] = []
+        if impact_shot is not None:
+            shots.append(impact_shot)
         if captured_shot is not None:
             shots.append(captured_shot)
         shots.extend(reused_shots)
@@ -1507,6 +2070,8 @@ def generate_finding_report(
 
         if captured_shot is not None:
             screenshot_status = "captured"
+        elif impact_shot is not None:
+            screenshot_status = "impact_rendered"
         elif not capture_requested:
             screenshot_status = "reused" if reused_shots else "none"
         elif capture_status in ("unavailable", "failed"):
@@ -1588,10 +2153,14 @@ def generate_finding_report(
         add_limitation(PLAIN_GET_LIMITATION)
         if any(bool(shot.get("external")) for shot in shots):
             add_limitation(EXTERNAL_SCREENSHOT_LIMITATION)
-        if capture_requested and screenshot_status in ("unavailable", "failed"):
-            note = f"Screenshot capture was {screenshot_status}: {capture_reason or 'unknown reason'}"
+        if impact_shot is not None:
+            add_limitation(IMPACT_EVIDENCE_LIMITATION)
+        if capture_requested and capture_status in ("unavailable", "failed"):
+            note = f"Screenshot capture was {capture_status}: {capture_reason or 'unknown reason'}"
             if reused_shots:
                 note += f" {len(reused_shots)} verified reused screenshot(s) were kept."
+            if impact_shot is not None:
+                note += " The recorded impact-evidence screenshot was kept."
             add_limitation(note)
         report["limitations"] = limitations[:30]
 
@@ -1602,6 +2171,12 @@ def generate_finding_report(
             "captureReason": capture_reason,
             "reason": capture_reason,
             "captureUrl": capture_url,
+            "impactEvidenceRendered": impact_shot is not None,
+            "impactEvidenceCount": 1 if impact_shot is not None else 0,
+            "impactEvidenceSourceFile": audit.get("impactSourceFile"),
+            "impactEvidenceSourceLabel": audit.get("impactSourceLabel"),
+            "impactEvidenceSkipped": audit.get("impactSkipped"),
+            "impactEvidenceError": audit.get("impactError"),
             "reusedCount": len(reused_shots),
             "capturedCount": 1 if captured_shot is not None else 0,
             "candidateCount": audit.get("candidateCount", 0),
@@ -1622,6 +2197,12 @@ def generate_finding_report(
             "captureUrl": capture_url,
             "captureStatus": capture_status,
             "captureReason": capture_reason,
+            "impactEvidenceRendered": impact_shot is not None,
+            "impactEvidenceCount": 1 if impact_shot is not None else 0,
+            "impactEvidenceSourceFile": audit.get("impactSourceFile"),
+            "impactEvidenceSourceLabel": audit.get("impactSourceLabel"),
+            "impactEvidenceSkipped": audit.get("impactSkipped"),
+            "impactEvidenceError": audit.get("impactError"),
             "reusedScreenshotCount": len(reused_shots),
             "capturedScreenshotCount": 1 if captured_shot is not None else 0,
             "candidateScreenshotCount": audit.get("candidateCount", 0),
@@ -1751,10 +2332,12 @@ def render_report_markdown(record: dict[str, Any], data_dir: Path | None = None)
             continue
         included += 1
         ext = "yes — external origin unverified" if shot.get("external") else "no"
+        role = str(shot.get("role") or "screenshot")
+        sensitivity = " · **Sensitive actual data:** yes" if shot.get("sensitiveData") else ""
         lines.extend([
             f"### Screenshot {index} — {shot.get('label') or shot.get('kind') or 'Screenshot'}",
             "",
-            f"- **Kind:** `{shot.get('kind') or 'unknown'}` · **Method:** `{shot.get('method') or '—'}`",
+            f"- **Role:** {role} · **Kind:** `{shot.get('kind') or 'unknown'}` · **Method:** `{shot.get('method') or '—'}`{sensitivity}",
             f"- **Source:** {shot.get('source') or '—'} · **External:** {ext}",
             f"- **Dimensions:** {shot.get('width')}×{shot.get('height')} · **Bytes:** {shot.get('bytes')}",
             f"- **SHA-256:** `{shot.get('sha256') or '—'}`",
@@ -1809,6 +2392,7 @@ li { margin: 3px 0; }
 .badge { display: inline-block; font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
   border: 1px solid #b7d7c7; background: #eefaf3; color: #16613f; margin-left: 6px; vertical-align: middle; }
 .badge.ext { border-color: #f0c36b; background: #fff4e5; color: #8a4200; }
+.badge.impact { border-color: #f0c36b; background: #fff7e6; color: #7a4300; }
 .badge.sev { margin-left: 0; }
 .sev-critical { border-color: #f0a3a3; background: #fdeaea; color: #9b1c1c; }
 .sev-high { border-color: #f3b58b; background: #fff0e3; color: #9a4b00; }
@@ -1922,10 +2506,12 @@ def render_report_html(record: dict[str, Any], data_dir: Path) -> str:
         included += 1
         b64 = base64.b64encode(raw).decode("ascii")
         external = bool(shot.get("external"))
-        badge = (
-            '<span class="badge ext">External — origin unverified</span>' if external
-            else '<span class="badge">ProofFrame provenance verified</span>'
-        )
+        if shot.get("role") == "impact_evidence" or shot.get("sensitiveData"):
+            badge = '<span class="badge impact">Actual data disclosed — rendered evidence</span>'
+        elif external:
+            badge = '<span class="badge ext">External — origin unverified</span>'
+        else:
+            badge = '<span class="badge">ProofFrame provenance verified</span>'
         parts.append(f'<figure id="shot-{_esc(shot.get("id"))}">')
         parts.append(f'<img src="data:image/png;base64,{b64}" alt="{_esc(shot.get("label") or "Report screenshot")}" />')
         parts.append("<figcaption>")

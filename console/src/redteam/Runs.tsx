@@ -13,7 +13,6 @@ import {
   X,
 } from "lucide-react";
 import { REDTEAM_BASE, rt, rtPost } from "../redteam";
-import { RunAskPanel } from "./RunAsk";
 import {
   CollapsiblePanel,
   fmtDur,
@@ -37,6 +36,7 @@ function actionCategory(category: string): { label: string; color: string } {
   if (c === "recon") return { label: "recon", color: "var(--cat-probe)" };
   if (c === "sandbox") return { label: "sandbox", color: "var(--cat-probe)" };
   if (c === "analysis") return { label: "finding", color: "var(--cat-finding)" };
+  if (c === "lead") return { label: "lead", color: "var(--cat-knowledge)" };
   if (c === "message") return { label: "message", color: "var(--cat-team)" };
   if (c === "skill") return { label: "skill", color: "var(--cat-knowledge)" };
   if (c === "graph") return { label: "graph", color: "var(--cat-knowledge)" };
@@ -57,24 +57,40 @@ function actionArg(tool: string, args: any): string {
       const mcp = Array.isArray(args.mcp) ? args.mcp.length : 0;
       const sandbox = Array.isArray(args.sandbox) ? args.sandbox.length : 0;
       const findingCount = Array.isArray(args.findings) ? args.findings.length : 0;
+      const leads = Array.isArray(args.leads) ? args.leads.length : 0;
       const skills = Array.isArray(args.skills) ? args.skills.length : 0;
       const knowledge = (Array.isArray(args.knowledge) ? args.knowledge.length : 0) +
         (Array.isArray(args.links) ? args.links.length : 0);
       return `step ${args.step ?? "?"} · spawn ${spawn} · mcp ${mcp} · sandbox ${sandbox} · ${findingCount} finding(s)${
-        skills ? ` · ${skills} skill` : ""}${knowledge ? ` · ${knowledge} graph` : ""}${
+        leads ? ` · ${leads} lead action(s)` : ""}${skills ? ` · ${skills} skill` : ""}${knowledge ? ` · ${knowledge} graph` : ""}${
         args.done ? " · done" : ""
       }${args.model ? ` · ${args.model}` : ""}`;
     }
     case "agent.spawn":
       return `${args.parentName || "agent"} → ${args.name || args.spec?.name || "child"} (${
         args.role || args.spec?.role || "role"
-      }) · depth ${args.depth ?? args.spec?.depth ?? "?"}`;
+      }) · depth ${args.depth ?? args.spec?.depth ?? "?"}${
+        args.purposeKey || args.spec?.purposeKey ? ` · ${args.purposeKey || args.spec?.purposeKey}` : ""
+      }`;
+    case "agent.control":
+      return `${args.action || "control"} → ${args.targetAgentName || args.target || "?"}${
+        args.message ? ` · ${shortText(args.message, 80)}` : ""}${
+        args.note ? ` · ${shortText(args.note, 60)}` : ""
+      }`;
+    case "agent.close.required":
+      return `done deferred · ${Array.isArray(args.unclosedAgentIds) ? args.unclosedAgentIds.length : 0} subagent(s) not verified closed`;
+    case "agent.message":
+      return `${args.fromAgentName || args.agentName || "agent"} → ${args.to || "main"} · ${
+        shortText(args.message || "", 100)
+      }`;
     case "llm.ready":
       return [args.provider, args.model].filter(Boolean).join(" · ");
     case "finding.record":
       return `${args.category || "finding"} · ${shortText(args.fingerprint || "", 90)}`;
-    case "agent.message":
-      return `→ ${args.to || "main"} · ${shortText(args.message || "", 110)}`;
+    case "lead.action":
+      return `${args.action || "?"} · ${shortText(args.title || args.hypothesis || args.leadId || "", 100)}${
+        args.leadId && args.action !== "create" ? ` · ${args.leadId}` : ""
+      }`;
     case "skill.call":
       return `${args.action || "?"} · ${shortText(args.input || "", 110)}`;
     case "graph.knowledge":
@@ -112,13 +128,47 @@ function actionResultText(a: any): string {
     } sandbox · ${r.findingCount ?? 0} finding(s) · done=${r.done ?? "?"} · ${fmtDur(r.durationMs)}`;
   }
   if (a.tool === "agent.spawn") {
-    return `spawned ${r.agentId || "?"} · depth ${r.depth ?? "?"}`;
+    if (!a.ok) return shortText(a.error || r.error || "rejected", 80);
+    return `spawned ${r.agentId || "?"} · depth ${r.depth ?? "?"}${
+      r.purposeKey ? ` · ${shortText(r.purposeKey, 40)}` : ""
+    }`;
+  }
+  if (a.tool === "agent.control") {
+    const action = a.arguments?.action || r.action || "control";
+    if (!a.ok) return `${action} rejected · ${shortText(a.error || r.error || "", 70)}`;
+    if (action === "status") {
+      const count = Array.isArray(r.agents) ? r.agents.length : r.agent ? 1 : 0;
+      const first = r.agent || (Array.isArray(r.agents) ? r.agents[0] : null);
+      return `${count} subagent(s)${first ? ` · ${first.name}: ${first.status} · closed=${first.closed ? "yes" : "NO"}` : ""}`;
+    }
+    if (action === "close") {
+      return `${r.alreadyClosed ? "already closed" : "verified closed"} · ${
+        r.agent?.name || a.arguments?.targetAgentName || a.arguments?.target || "subagent"
+      }`;
+    }
+    if (action === "resume") {
+      const ag = r.agent || {};
+      return `resumed SAME agent ${ag.name || a.arguments?.target || "?"} · status ${ag.status || r.status || "?"} · round ${
+        Number(ag.resumeCount || 0) + 1
+      }`;
+    }
+    return shortText(r, 70);
+  }
+  if (a.tool === "agent.close.required") {
+    return `done deferred · ${r.unclosedCount ?? 0} unclosed subagent(s)`;
   }
   if (a.tool === "llm.ready") {
     return `${r.provider || "llm"} · ${r.model || ""}`.trim();
   }
   if (a.tool === "finding.record") {
     return `${r.severity || "finding"} · ${r.findingId || ""}${r.isNew ? " · new" : " · re-observed"}`;
+  }
+  if (a.tool === "lead.action") {
+    if (r.error) return `rejected · ${shortText(r.error, 70)}`;
+    if ((r.action || a.arguments?.action) === "verify") {
+      return `verified ${r.leadId || ""} → ${r.findingId || ""}${r.isNew === false ? " · re-observed" : ""}`;
+    }
+    return `${r.action || a.arguments?.action || "?"} · ${r.status || "?"} · ${r.leadId || ""}`;
   }
   if (a.tool === "agent.message") {
     const delivered = Array.isArray(r.deliveredTo) ? r.deliveredTo.join(", ") : "";
@@ -141,6 +191,37 @@ function actionResultText(a: any): string {
 
 function isTerminal(status: string) {
   return status === "completed" || status === "stopped" || status === "failed";
+}
+
+function closureBadge(a: any): { label: string; title: string; cls: string } {
+  const closed = !!(a.closureVerified || a.closed);
+  const note = a.closureNote ? ` · ${a.closureNote}` : "";
+  if (!a.parentId) {
+    return closed
+      ? { label: "root closed", title: `Root orchestrator closed${note}`, cls: "ok" }
+      : { label: "root active", title: "Root orchestrator lifecycle", cls: "root" };
+  }
+  if (closed) {
+    return {
+      label: "closed verified",
+      title: `Verified and closed by ${a.closedBy || "root"}${a.closedAt ? ` at ${a.closedAt}` : ""}${note}`,
+      cls: "ok",
+    };
+  }
+  if (!a.purposeKey) {
+    return {
+      label: "legacy run",
+      title: "Recorded before root-controlled closure verification existed; no verified closure state was stored.",
+      cls: "legacy",
+    };
+  }
+  return {
+    label: "closure pending",
+    title:
+      "Completion is not closure: the main root agent must verify this subagent finished and close it before root done completes." +
+      note,
+    cls: "pending",
+  };
 }
 
 function ActionRows({ rows, onOpen }: { rows: any[]; onOpen: (id: number) => void }) {
@@ -321,6 +402,17 @@ function RunDetail({
   const agents: any[] = trace?.agents || [];
   const actions: any[] = trace?.actions || [];
   const findings: any[] = trace?.findings || [];
+  const leads: any[] = trace?.leads || [];
+  const observations: any[] = trace?.observations || [];
+  const leadsShown = selTarget ? leads.filter((l: any) => String(l.targetId) === selTarget) : leads;
+  const observationsShown = selTarget
+    ? observations.filter((o: any) => String(o.targetId) === selTarget)
+    : observations;
+  const leadStatusCounts = leadsShown.reduce((acc: Record<string, number>, l: any) => {
+    const k = String(l.status || "open");
+    acc[k] = (acc[k] || 0) + 1;
+    return acc;
+  }, {});
 
   const agentById = useMemo(() => new Map<string, any>(agents.map((a: any) => [String(a.id), a])), [agents]);
   const mcpCount = actions.filter((a: any) => a.tool === "mcp.call").length;
@@ -432,6 +524,11 @@ function RunDetail({
             <div className="ppx-row" style={{ gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
               <span className="ppx-run-id">{run.id}</span>
               <StatusPill status={st} />
+              {run.program && (
+                <span className="ppx-pill" title="Targets in this run share program knowledge and sequential continuation">
+                  program {run.program}
+                </span>
+              )}
               <span className="ppx-muted">
                 {fmtWhen(run.startedAt || run.createdAt)} →{" "}
                 {run.finishedAt ? fmtWhen(run.finishedAt) : st === "running" || st === "queued" ? "in progress" : "—"} ·{" "}
@@ -540,24 +637,13 @@ function RunDetail({
       )}
 
       {run && (
-        <RunAskPanel
-          runId={runId}
-          agents={agentsFor}
-          running={st === "running" || st === "queued"}
-          runStatus={st}
-          selectedTargetId={selTarget}
-          selectedAgentId={activeAgent}
-          notify={notify}
-        />
-      )}
-
-      {run && (
         <CollapsiblePanel
-          collapseKey={`run:${runId}:report`}
+          collapseKey={`run:${runId}:report:v2`}
           panelClass="ppx-panel ppx-report-panel"
           icon={<FileText size={15} />}
           title="Report"
           subtitle="Agent-authored narrative + factual trace · human-readable, no raw logs"
+          defaultCollapsed
         >
           {!terminal ? (
             <div className="ppx-muted">
@@ -683,6 +769,142 @@ function RunDetail({
       )}
 
       {trace && (
+        <CollapsiblePanel
+          collapseKey={`run:${runId}:leads`}
+          panelClass="ppx-panel"
+          icon={<GitBranch size={15} />}
+          title="Leads & observations"
+          subtitle={
+            <>
+              {leadsShown.length} lead(s) · {observationsShown.length} neutral observation(s)
+              {selTarget ? ` · ${selTarget}` : ""}
+            </>
+          }
+        >
+          <div className="ppx-muted ppx-small" style={{ marginBottom: 8 }}>
+            Dynamic agent-authored hypotheses and neutral measurement cards from real MCP/sandbox tool
+            outputs. Candidates are promoted only after independent verification; coverage is reporting only.
+          </div>
+          {Object.keys(leadStatusCounts).length > 0 && (
+            <div className="ppx-row" style={{ gap: "0.4rem", flexWrap: "wrap", marginBottom: 10 }}>
+              {Object.entries(leadStatusCounts).map(([st, n]) => (
+                <span key={st} className="ppx-row" style={{ gap: "0.3rem", alignItems: "center" }}>
+                  <StatusPill status={st} />
+                  <span className="ppx-muted ppx-small">{n}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="pp-subhead">Dynamic leads board</div>
+          {!leadsShown.length ? (
+            <div className="ppx-muted">No leads were recorded{selTarget ? ` for ${selTarget}` : ""} in this run.</div>
+          ) : (
+            <div className="pp-table-wrap pm2-scroll" style={{ maxHeight: 420 }}>
+              <table className="pm2-table">
+                <thead>
+                  <tr>
+                    <th>Status</th>
+                    <th>Lead / hypothesis</th>
+                    <th>Evidence / next step</th>
+                    <th>Agent / verifier</th>
+                    <th>Target</th>
+                    <th>Updated</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {leadsShown.map((l: any) => (
+                    <tr key={l.id}>
+                      <td>
+                        <StatusPill status={l.status} />
+                        <div className="pm2-muted pm2-mono">{l.id}</div>
+                      </td>
+                      <td>
+                        <b>{shortText(l.title || "Untitled lead", 120)}</b>
+                        {l.hypothesis && (
+                          <div className="pm2-muted" style={{ whiteSpace: "pre-wrap" }}>
+                            {shortText(l.hypothesis, 260)}
+                          </div>
+                        )}
+                        {l.confidence && <div className="pm2-muted pm2-mono">confidence {l.confidence}</div>}
+                      </td>
+                      <td>
+                        <div style={{ whiteSpace: "pre-wrap" }}>{shortText(l.evidence || "—", 280)}</div>
+                        {l.nextStep && (
+                          <div className="pm2-muted">next: {shortText(l.nextStep, 180)}</div>
+                        )}
+                        {l.findingId && <div className="pm2-mono">finding {l.findingId}</div>}
+                      </td>
+                      <td>
+                        <div>{l.agentName || "—"}</div>
+                        {l.verifiedBy && (
+                          <div className="pm2-muted">verified by {shortText(l.verifiedBy, 100)}</div>
+                        )}
+                      </td>
+                      <td className="pm2-mono">{l.targetId || "—"}</td>
+                      <td className="pm2-muted">{fmtWhen(l.updatedAt)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="pp-subhead" style={{ marginTop: 14 }}>
+            Recent neutral observations
+          </div>
+          {!observationsShown.length ? (
+            <div className="ppx-muted">No neutral observations were recorded{selTarget ? ` for ${selTarget}` : ""} in this run.</div>
+          ) : (
+            <div className="pp-table-wrap pm2-scroll" style={{ maxHeight: 360 }}>
+              <table className="pm2-table">
+                <thead>
+                  <tr>
+                    <th>Tool</th>
+                    <th>Outcome</th>
+                    <th>Summary / input</th>
+                    <th>Output preview</th>
+                    <th>Agent / step</th>
+                    <th>Target</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {observationsShown.slice(0, 120).map((o: any) => (
+                    <tr key={o.id}>
+                      <td className="pm2-mono">{o.tool || "—"}</td>
+                      <td>
+                        <span className={`ppx-pill ${o.ok ? "ppx-st-ok" : "ppx-st-bad"}`}>
+                          {o.ok ? "ok" : `error${o.exitCode != null ? ` ${o.exitCode}` : ""}`}
+                        </span>
+                        <div className="pm2-muted pm2-mono">{o.outputHash ? String(o.outputHash).slice(0, 12) : ""}</div>
+                      </td>
+                      <td>
+                        <div>{shortText(o.summary || "—", 180)}</div>
+                        {o.inputPreview && (
+                          <div className="pm2-muted pm2-mono">{shortText(o.inputPreview, 160)}</div>
+                        )}
+                      </td>
+                      <td className="pm2-mono" style={{ whiteSpace: "pre-wrap" }}>
+                        {shortText(o.outputPreview || "—", 220)}
+                      </td>
+                      <td>
+                        <span className="pm2-mono">{shortText(o.agentId || "—", 18)}</span>
+                        <div className="pm2-muted">step {o.step ?? "—"}</div>
+                      </td>
+                      <td className="pm2-mono">{o.targetId || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {observationsShown.length > 120 && (
+            <div className="ppx-muted ppx-small" style={{ marginTop: 6 }}>
+              Showing the 120 most recent of {observationsShown.length} observation(s).
+            </div>
+          )}
+        </CollapsiblePanel>
+      )}
+
+      {trace && (
         <div className="ppx-run-body">
           <CollapsiblePanel
             collapseKey={`run:${runId}:team`}
@@ -745,6 +967,18 @@ function RunDetail({
                       )}
                     </div>
                     <div className="ppx-agent-parent">{t.url || t.host || sum.url || sum.host || "—"}</div>
+                    {t.program && (
+                      <div className="ppx-muted ppx-small">Program: {t.program}</div>
+                    )}
+                    {sum.coverageAcknowledgement && Number(sum.coverageAcknowledgement.total || 0) > 0 && (
+                      <div className="ppx-muted ppx-small">
+                        Coverage gaps acknowledged (NOT marked covered):{" "}
+                        {fmtNum(sum.coverageAcknowledgement.total)} ·{" "}
+                        {Object.entries(sum.coverageAcknowledgement.byCategory || {})
+                          .map(([k, v]) => `${k} ${v}`)
+                          .join(", ")}
+                      </div>
+                    )}
                     {sum.error && <div className="ppx-error">{String(sum.error)}</div>}
                     {t.configured === false && (
                       <div className="ppx-agent-parent">removed from configuration after this run</div>
@@ -780,9 +1014,18 @@ function RunDetail({
                         <span className="ppx-muted"> · {a.role}</span>
                       </span>
                       <StatusPill status={a.status} />
+                      {(() => {
+                        const cb = closureBadge(a);
+                        return (
+                          <span className={`ppx-closure-badge ${cb.cls}`} title={cb.title}>
+                            {cb.label}
+                          </span>
+                        );
+                      })()}
                     </div>
                     <div className="ppx-agent-meta">
                       <span>{Number(a.depth) === 0 ? "root" : `depth ${a.depth}`}</span>
+                      {a.purposeKey && <span title={a.purposeKey}>purpose {shortText(a.purposeKey, 34)}</span>}
                       <span>{fmtNum(a.steps)} step(s)</span>
                       <span>{fmtNum(a.requests)} tool(s)</span>
                       <span>{fmtNum(a.findings)} findings</span>
@@ -861,6 +1104,14 @@ function RunDetail({
                           <span className="ppx-muted">({a.role})</span>
                         </span>
                         <StatusPill status={a.status} />
+                        {(() => {
+                          const cb = closureBadge(a);
+                          return (
+                            <span className={`ppx-closure-badge ${cb.cls}`} title={cb.title}>
+                              {cb.label}
+                            </span>
+                          );
+                        })()}
                         <span className="ppx-muted">
                           {parent ? `spawned by ${parent.name}` : "root orchestrator"}
                         </span>
@@ -909,9 +1160,17 @@ function RunDetail({
                         status: x.status, summary: x.summary, error: x.error,
                         steps: x.steps, requests: x.requests, findings: x.findings,
                       }));
-                const agentMessages = actionsForAgent(String(a.id)).filter(
-                  (act: any) => act.tool === "agent.message",
-                );
+                const agentActions = actionsForAgent(String(a.id));
+                const agentMessages = actions.filter((act: any) => {
+                  if (act.tool !== "agent.message") return false;
+                  const ma = act.arguments || {};
+                  const delivered = Array.isArray(act.result?.deliveredTo) ? act.result.deliveredTo : [];
+                  return (
+                    String(ma.fromAgentId || ma.agentId || "") === String(a.id) ||
+                    String(ma.to || "").toLowerCase() === String(a.name || "").toLowerCase() ||
+                    delivered.includes(a.name)
+                  );
+                });
                 const recorded: any[] = Array.isArray(a.recordedFindings)
                   ? a.recordedFindings
                   : (() => {
@@ -937,11 +1196,30 @@ function RunDetail({
                         <span className="ppx-muted"> · {a.role}</span>
                       </b>
                       <StatusPill status={a.status} />
+                      {(() => {
+                        const cb = closureBadge(a);
+                        return (
+                          <span className={`ppx-closure-badge ${cb.cls}`} title={cb.title}>
+                            {cb.label}
+                          </span>
+                        );
+                      })()}
                       <span className="ppx-muted ppx-small">
                         {parent ? `spawned by ${parent.name}` : "root orchestrator"} · depth {a.depth} ·{" "}
                         {fmtNum(a.steps)} step(s) · {fmtNum(a.requests)} tool(s) · {fmtDur(a.durationMs)}
                       </span>
                     </div>
+                    {a.purposeKey && (
+                      <div className="ppx-muted ppx-small">
+                        Purpose key: <span className="ppx-mono">{a.purposeKey}</span>
+                        {a.closureVerified
+                          ? ` · verified closed by ${a.closedBy || "root"}${a.closedAt ? ` at ${fmtWhen(a.closedAt)}` : ""}`
+                          : a.parentId
+                            ? " · closure not yet verified by root"
+                            : ""}
+                        {a.closureNote ? ` · ${a.closureNote}` : ""}
+                      </div>
+                    )}
                     <div className="ppx-result-block">
                       <div className="ppx-drawer-label">Task objective</div>
                       <div className="ppx-result-output">{a.objective || "—"}</div>
@@ -962,7 +1240,7 @@ function RunDetail({
                     )}
                     {agentMessages.length > 0 && (
                       <div className="ppx-result-block">
-                        <div className="ppx-drawer-label">Messages ({agentMessages.length})</div>
+                        <div className="ppx-drawer-label">Conversation ({agentMessages.length})</div>
                         {agentMessages.map((m: any) => {
                           const ma = m.arguments || {};
                           const mr = m.result || {};
@@ -970,10 +1248,14 @@ function RunDetail({
                           return (
                             <div className="ppx-result-delegation" key={m.id}>
                               <div className="ppx-result-head" style={{ marginBottom: 2 }}>
-                                <b>→ {ma.to || "main"}</b>
+                                <b>
+                                  {ma.fromAgentName || ma.agentName || "agent"} → {ma.to || "main"}
+                                </b>
                                 <span className="ppx-muted ppx-small">
                                   {delivered ? `delivered: ${delivered}` : ""}
                                   {mr.viaMain ? ` · via main${mr.viaMainName ? ` (${mr.viaMainName})` : ""}` : ""}
+                                  {ma.expectReply ? " · expects reply" : ""}
+                                  {ma.inReplyTo ? ` · replies to ${ma.inReplyTo}` : ""}
                                   {ma.step != null ? ` · step ${ma.step}` : ""}
                                 </span>
                               </div>

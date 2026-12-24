@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .db import Database
+from .db import Database, _unjson
 
 PRIOR_RUN_LIMIT = 10
 PRIOR_RUN_DETAIL_LIMIT = 3
@@ -98,7 +98,7 @@ def _coverage_brief(summary: dict[str, Any], *, compact: bool) -> dict[str, Any]
                 "asset": _clip(gap.get("asset"), 180),
                 "note": _clip(gap.get("gap") or gap.get("note") or "", 180 if compact else 260),
             })
-    return {
+    out = {
         "percent": (summary.get("coveragePercent") if summary.get("coveragePercent") is not None
                     else cov.get("percent")),
         "complete": (bool(summary.get("coverageComplete")) if "coverageComplete" in summary
@@ -107,6 +107,226 @@ def _coverage_brief(summary: dict[str, Any], *, compact: bool) -> dict[str, Any]
         "assetsCovered": _as_int(cov.get("assetsCovered")),
         "gapCount": _as_int(cov.get("gapCount"), len(gaps)),
         "gaps": gaps,
+    }
+    ack = summary.get("coverageAcknowledgement")
+    if not isinstance(ack, dict):
+        ack = cov.get("acknowledgement") if isinstance(cov.get("acknowledgement"), dict) else None
+    if isinstance(ack, dict) and ack.get("items"):
+        out["acknowledgement"] = {
+            "total": _as_int(ack.get("total"), len(ack.get("items") or [])),
+            "byCategory": ack.get("byCategory") or {},
+            "note": _clip(ack.get("note") or "", 240),
+            "items": [{
+                "asset": _clip(a.get("asset"), 180),
+                "category": a.get("category") or "not_attempted",
+                "reason": _clip(a.get("reason"), 180 if compact else 260),
+                "nextAction": _clip(a.get("nextAction"), 160 if compact else 240),
+                "attemptedAgent": a.get("attemptedAgent") or "",
+            } for a in (ack.get("items") or [])[: (6 if compact else 12)] if isinstance(a, dict)],
+        }
+    return out
+
+
+def build_program_context(db: Database, target: Any, program_targets: list[Any], *,
+                          max_targets: int = 40, max_nodes: int = 60,
+                          max_edges: int = 30, max_findings: int = 60,
+                          max_ack_items: int = 30) -> dict[str, Any]:
+    """Shared memory and continuation context for targets grouped in the same program.
+
+    Program targets keep their own coverage/report records, but later targets (and later
+    runs) receive peer findings, peer coverage/acknowledgements, and peer knowledge-graph
+    observations so testing continues from prior work instead of starting over.
+    """
+    pid = str(getattr(target, "program", "") or "").strip()
+    if not pid:
+        return {}
+    pts = [t for t in program_targets if str(getattr(t, "program", "") or "") == pid]
+    if not pts:
+        pts = [target]
+    if not any(t.id == target.id for t in pts):
+        pts = [target, *pts]
+    peer_targets = [t for t in pts if t.id != target.id]
+    peer_ids = [t.id for t in peer_targets]
+
+    targets_digest: list[dict[str, Any]] = []
+    peer_coverage: list[dict[str, Any]] = []
+    peer_ack_items: list[dict[str, Any]] = []
+    for t in pts[:max_targets]:
+        latest_rows = db.list_runs(limit=1, target_id=t.id)
+        latest = (db.get_run(str(latest_rows[0].get("id"))) if latest_rows else None)
+        entry: dict[str, Any] = {
+            "id": t.id, "kind": t.kind, "url": t.url, "host": t.host,
+            "description": _clip(t.description, 220), "tags": list(t.tags or []),
+            "isCurrent": t.id == target.id,
+        }
+        if latest:
+            rt = next((x for x in (latest.get("targets") or [])
+                       if x.get("targetId") == t.id), {})
+            summ = rt.get("summary") if isinstance(rt.get("summary"), dict) else {}
+            cov = summ.get("coverage") if isinstance(summ.get("coverage"), dict) else {}
+            ack = summ.get("coverageAcknowledgement")
+            if not isinstance(ack, dict):
+                ack = cov.get("acknowledgement") if isinstance(cov.get("acknowledgement"), dict) else {}
+            progress = {
+                "runId": latest.get("id"), "status": rt.get("status") or latest.get("status"),
+                "findings": _as_int(rt.get("findings", latest.get("findings"))),
+                "coveragePercent": summ.get("coveragePercent", cov.get("percent")),
+                "coverageComplete": summ.get("coverageComplete", cov.get("complete")),
+                "gapCount": _as_int(cov.get("gapCount"), len(cov.get("gaps") or [])),
+                "acknowledgement": {
+                    "total": _as_int(ack.get("total"), 0),
+                    "byCategory": ack.get("byCategory") or {},
+                    "note": _clip(ack.get("note") or "", 200),
+                } if ack else {},
+            }
+            entry["latestRun"] = progress
+            if t.id != target.id:
+                peer_coverage.append({"targetId": t.id, **progress})
+                if ack:
+                    for item in ack.get("items") or []:
+                        if len(peer_ack_items) >= max_ack_items or not isinstance(item, dict):
+                            break
+                        peer_ack_items.append({
+                            "targetId": t.id,
+                            "asset": _clip(item.get("asset"), 180),
+                            "category": item.get("category") or "not_attempted",
+                            "reason": _clip(item.get("reason"), 180),
+                            "nextAction": _clip(item.get("nextAction"), 180),
+                        })
+        targets_digest.append(entry)
+
+    shared_nodes: list[dict[str, Any]] = []
+    shared_edges: list[dict[str, Any]] = []
+    if peer_ids:
+        placeholders = ",".join("?" for _ in peer_ids)
+        with db.session() as c:
+            rows = c.execute(
+                f"""SELECT target_id, graph, kind, key, name, updated_at, properties_json
+                    FROM kg_nodes WHERE target_id IN ({placeholders})
+                    ORDER BY updated_at DESC, rowid DESC LIMIT ?""",
+                (*peer_ids, max_nodes),
+            ).fetchall()
+            edge_rows = c.execute(
+                f"""SELECT sn.target_id AS target_id, e.graph, e.relation, e.properties_json,
+                           sn.name AS src_name, dn.name AS dst_name
+                    FROM kg_edges e
+                    JOIN kg_nodes sn ON sn.id=e.src_id
+                    JOIN kg_nodes dn ON dn.id=e.dst_id
+                    WHERE sn.target_id IN ({placeholders}) AND dn.target_id IN ({placeholders})
+                    ORDER BY e.id DESC LIMIT ?""",
+                (*peer_ids, *peer_ids, max_edges),
+            ).fetchall()
+        for r in rows:
+            props = _unjson(r["properties_json"], {})
+            if not isinstance(props, dict):
+                props = {}
+            note = props.get("note") or props.get("description") or props.get("evidence") or ""
+            shared_nodes.append({
+                "targetId": r["target_id"], "graph": r["graph"], "kind": r["kind"],
+                "key": r["key"], "name": r["name"],
+                "note": _clip(note, 200), "source": _clip(props.get("source"), 120),
+                "updatedAt": r["updated_at"],
+            })
+        for r in edge_rows:
+            props = _unjson(r["properties_json"], {})
+            note = (props.get("note") or props.get("evidence") or "") if isinstance(props, dict) else ""
+            shared_edges.append({
+                "targetId": r["target_id"], "graph": r["graph"],
+                "from": r["src_name"], "relation": r["relation"], "to": r["dst_name"],
+                "note": _clip(note, 160),
+            })
+
+    peer_findings: list[dict[str, Any]] = []
+    if peer_ids:
+        severity_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4}
+        for tid in peer_ids[:20]:
+            for f in db.list_findings(target_id=tid, limit=30):
+                if f.get("status") == "false_positive":
+                    continue
+                peer_findings.append({
+                    "id": f.get("id"), "targetId": f.get("targetId"),
+                    "title": _clip(f.get("title"), 180),
+                    "severity": f.get("severity"), "status": f.get("status"),
+                    "category": f.get("category"), "location": _clip(f.get("location"), 180),
+                })
+        peer_findings.sort(key=lambda f: (severity_rank.get(str(f.get("severity")), 4),
+                                          str(f.get("targetId") or ""), str(f.get("id") or "")))
+        peer_findings = peer_findings[:max_findings]
+
+    peer_leads: list[dict[str, Any]] = []
+    peer_observations: list[dict[str, Any]] = []
+    if peer_ids:
+        for lead in db.list_leads(program=pid, limit=80):
+            if str(lead.get("targetId") or "") not in peer_ids:
+                continue
+            if len(peer_leads) >= 30:
+                break
+            peer_leads.append({
+                "id": lead.get("id"), "targetId": lead.get("targetId"),
+                "title": _clip(lead.get("title"), 180),
+                "hypothesis": _clip(lead.get("hypothesis"), 260),
+                "status": lead.get("status"), "confidence": lead.get("confidence"),
+                "evidence": _clip(lead.get("evidence"), 200),
+                "nextStep": _clip(lead.get("nextStep"), 160),
+                "agentName": lead.get("agentName") or "",
+                "verifiedBy": lead.get("verifiedBy"),
+                "findingId": lead.get("findingId"),
+                "updatedAt": lead.get("updatedAt"),
+            })
+        peer_obs_all: list[dict[str, Any]] = []
+        for tid in peer_ids[:20]:
+            for obs in db.list_observations(target_id=tid, limit=4):
+                peer_obs_all.append(obs)
+        peer_obs_all.sort(key=lambda o: int(o.get("id") or 0), reverse=True)
+        for obs in peer_obs_all[:14]:
+            props = {
+                "id": obs.get("id"), "targetId": obs.get("targetId"),
+                "tool": obs.get("tool"), "actionId": obs.get("actionId"),
+                "inputPreview": _clip(obs.get("inputPreview"), 160),
+                "ok": bool(obs.get("ok")), "exitCode": obs.get("exitCode"),
+                "outputBytes": int(obs.get("outputBytes") or 0),
+                "outputLines": int(obs.get("outputLines") or 0),
+                "outputHash": str(obs.get("outputHash") or "")[:16],
+                "summary": _clip(obs.get("summary"), 220),
+                "outputPreview": _clip(obs.get("outputPreview"), 300),
+                "createdAt": obs.get("createdAt"),
+            }
+            peer_observations.append(props)
+
+    return {
+        "program": pid,
+        "targetCount": len(pts),
+        "targetIds": [t.id for t in pts[:max_targets]],
+        "targets": targets_digest,
+        "sharedKnowledge": {
+            "nodes": shared_nodes,
+            "edges": shared_edges,
+            "nodeCount": len(shared_nodes),
+            "edgeCount": len(shared_edges),
+            "note": ("Knowledge-graph observations recorded by peer targets in the same program. "
+                     "Reuse verified facts, discovered assets and tested paths instead of starting over; "
+                     "record new program facts with concise notes/evidence and source provenance."),
+        },
+        "peerFindings": peer_findings,
+        "peerLeads": peer_leads,
+        "peerObservations": peer_observations,
+        "peerCoverage": peer_coverage[:max_targets],
+        "peerAcknowledgements": peer_ack_items,
+        "continuation": (
+            f"Target '{target.id}' is part of program '{pid}' with {len(pts)} target(s). "
+            "Targets of the same program execute sequentially in a program run; this payload "
+            "carries peer findings, peer leads (dynamic hypotheses/candidates), peer neutral "
+            "observations, peer coverage/acknowledgements and shared knowledge. Continue from "
+            "that memory, avoid repeating already-verified work or closed gaps, follow up on "
+            "open/parked peer leads when relevant, form your own hypotheses from live evidence, "
+            "and keep findings and coverage honest (acknowledged gaps are not covered without new "
+            "recorded evidence)."
+        ),
+        "note": (
+            "Program memory is shared context across targets in the same program; findings, "
+            "leads and coverage remain target-specific and are never marked covered by "
+            "acknowledgement alone."
+        ),
     }
 
 

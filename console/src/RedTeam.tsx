@@ -122,6 +122,11 @@ export function RedTeam() {
   const [triageStatus, setTriageStatus] = useState("open");
   const [triageNote, setTriageNote] = useState("");
   const [captureScreenshot, setCaptureScreenshot] = useState(true);
+  const [shotPreview, setShotPreview] = useState<{
+    url: string;
+    label: string;
+    caption?: string;
+  } | null>(null);
 
   function notify(msg: string, bad = false) {
     setToast({ msg, bad });
@@ -177,12 +182,17 @@ export function RedTeam() {
     },
     enabled: !!drawerId,
     retry: false,
+    refetchInterval: 4000,
   });
 
   const status = statusQ.data;
   const findings: RTFinding[] = useMemo(() => findingsQ.data?.findings ?? [], [findingsQ.data]);
   const runs: any[] = useMemo(() => runsQ.data?.runs ?? [], [runsQ.data]);
   const targets: any[] = useMemo(() => targetsQ.data?.targets ?? [], [targetsQ.data]);
+  const programs: any[] = useMemo(
+    () => statusQ.data?.config?.programs ?? [],
+    [statusQ.data],
+  );
   const activeRun: any = status?.activeRun ?? null;
   const detail: RTFinding | undefined = detailQ.data?.finding;
   const findingReport: any = findingReportQ.data;
@@ -198,16 +208,19 @@ export function RedTeam() {
   useEffect(() => {
     setRunSel(null);
     setDrawerId(null);
+    setShotPreview(null);
   }, [targetId]);
 
   useEffect(() => {
     if (!drawerId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDrawerId(null);
+      if (e.key !== "Escape") return;
+      if (shotPreview) setShotPreview(null);
+      else setDrawerId(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [drawerId]);
+  }, [drawerId, shotPreview]);
 
   useEffect(() => {
     if (!detail) return;
@@ -245,6 +258,29 @@ export function RedTeam() {
       if (rid) setRunSel(String(rid));
       setGoal("");
       notify(rid ? `Recon run ${rid} started.` : "Recon run started.");
+      refreshAll();
+    } catch (e: any) {
+      notify(String(e?.message || e), true);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function startProgramRun(programId: string) {
+    if (!llmOk) {
+      notify("Configure a working LLM in Settings before starting a run.", true);
+      setView("settings");
+      return;
+    }
+    setBusy(`program-${programId}`);
+    try {
+      const body: any = { programId };
+      if (goal.trim()) body.goal = goal.trim();
+      const res = await rtPost<any>("/api/runs", body);
+      const rid = res?.run?.id;
+      if (rid) setRunSel(String(rid));
+      setGoal("");
+      notify(rid ? `Program ${programId} run ${rid} started across its targets.` : `Program ${programId} run started.`);
       refreshAll();
     } catch (e: any) {
       notify(String(e?.message || e), true);
@@ -542,6 +578,7 @@ export function RedTeam() {
               <b>{t.id}</b>
               <span>
                 {t.kind}
+                {t.program ? ` · ${t.program}` : ""}
                 {t.host ? ` · ${t.host}` : ""}
               </span>
             </button>
@@ -813,6 +850,24 @@ export function RedTeam() {
             ) : (
               <div className="ppx-muted ppx-small">
                 Includes all {targets.length} configured target{targets.length === 1 ? "" : "s"}.
+              </div>
+            )}
+            {programs.length > 0 && (
+              <div className="ppx-live-note">
+                <b>Programs</b>{" "}
+                {programs.map((p: any) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="pp-btn pp-btn-ghost pp-btn-sm"
+                    style={{ marginLeft: 6 }}
+                    disabled={busy !== null || !!activeRun || !llmOk}
+                    onClick={() => void startProgramRun(String(p.id))}
+                    title={`Run all ${p.targetCount} target(s) in program ${p.id} sequentially with shared program knowledge`}
+                  >
+                    {busy === `program-${p.id}` ? "Starting…" : `Run ${p.id} (${p.targetCount})`}
+                  </button>
+                ))}
               </div>
             )}
             <div className="pp-row" style={{ justifyContent: "flex-end" }}>
@@ -1284,31 +1339,55 @@ export function RedTeam() {
                           <div className="ppx-drawer-label">Screenshots</div>
                           {(findingReport.screenshots || []).length ? (
                             <div className="rt-report-shots">
-                              {(findingReport.screenshots || []).map((shot: any) => (
-                                <figure key={shot.id} className="rt-shot">
-                                  <img
-                                    src={`${findingReportBase}/screenshots/${encodeURIComponent(String(shot.id))}`}
-                                    alt={shot.label || "Report screenshot"}
-                                    loading="lazy"
-                                  />
-                                  <figcaption>
-                                    <div className="rt-shot-head">
-                                      <span>{shot.label || shot.kind || "Screenshot"}</span>
-                                      <span className={`rt-shot-badge${shot.external ? " ext" : ""}`}>
-                                        {shot.external
-                                          ? "External · origin unverified"
-                                          : "Provenance verified"}
+                              {(findingReport.screenshots || []).map((shot: any) => {
+                                const shotUrl = `${findingReportBase}/screenshots/${encodeURIComponent(String(shot.id))}`;
+                                const isImpact =
+                                  shot.role === "impact_evidence" || !!shot.sensitiveData;
+                                return (
+                                  <figure key={shot.id} className="rt-shot">
+                                    <button
+                                      type="button"
+                                      className="rt-shot-imgbtn"
+                                      title="Click to view full-size screenshot"
+                                      onClick={() =>
+                                        setShotPreview({
+                                          url: shotUrl,
+                                          label: shot.label || "Report screenshot",
+                                          caption: shot.caption || "",
+                                        })
+                                      }
+                                    >
+                                      <img
+                                        src={shotUrl}
+                                        alt={shot.label || "Report screenshot"}
+                                        loading="lazy"
+                                      />
+                                    </button>
+                                    <figcaption>
+                                      <div className="rt-shot-head">
+                                        <span>{shot.label || shot.kind || "Screenshot"}</span>
+                                        <span
+                                          className={`rt-shot-badge${isImpact ? " impact" : shot.external ? " ext" : ""}`}
+                                        >
+                                          {isImpact
+                                            ? "Actual data disclosed · rendered evidence"
+                                            : shot.external
+                                              ? "External · origin unverified"
+                                              : "Provenance verified"}
+                                        </span>
+                                      </div>
+                                      {shot.caption && <span>{shot.caption}</span>}
+                                      <span className="ppx-muted ppx-small">
+                                        {shot.kind}
+                                        {shot.method ? ` · ${shot.method}` : ""} · {shot.width}×
+                                        {shot.height} · sha256{" "}
+                                        {String(shot.sha256 || "").slice(0, 16)}… · click image to
+                                        enlarge
                                       </span>
-                                    </div>
-                                    {shot.caption && <span>{shot.caption}</span>}
-                                    <span className="ppx-muted ppx-small">
-                                      {shot.kind}
-                                      {shot.method ? ` · ${shot.method}` : ""} · {shot.width}×{shot.height} ·
-                                      sha256 {String(shot.sha256 || "").slice(0, 16)}…
-                                    </span>
-                                  </figcaption>
-                                </figure>
-                              ))}
+                                    </figcaption>
+                                  </figure>
+                                );
+                              })}
                             </div>
                           ) : (
                             <div className="ppx-muted ppx-small">No verified screenshots attached.</div>
@@ -1363,9 +1442,10 @@ export function RedTeam() {
                       </>
                     ) : (
                       <div className="ppx-muted ppx-small">
-                        No vulnerability report generated for this finding yet. Reports are grounded in the
-                        recorded finding, run evidence and verified ProofFrame screenshots; CVSS 3.1 is computed
-                        from the validated vector.
+                        No vulnerability report stored yet. Reports are drafted automatically in
+                        parallel as soon as a finding is recorded; this panel refreshes
+                        automatically. Manual draft also uses the recorded evidence and can render
+                        an actual disclosed-data screenshot.
                       </div>
                     )}
                     {findingReportQ.error && (
@@ -1436,6 +1516,54 @@ export function RedTeam() {
               </>
             )}
           </aside>
+        </div>
+      )}
+
+      {shotPreview && (
+        <div
+          className="rt-shot-lightbox"
+          onClick={() => setShotPreview(null)}
+          role="presentation"
+        >
+          <div
+            className="rt-shot-lightbox-body"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Screenshot preview"
+          >
+            <div className="rt-shot-lightbox-head">
+              <div>
+                <b>{shotPreview.label}</b>
+                {shotPreview.caption && (
+                  <div className="ppx-muted ppx-small">{shotPreview.caption}</div>
+                )}
+              </div>
+              <div className="ppx-row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+                <a
+                  className="pp-btn pp-btn-ghost pp-btn-sm"
+                  href={shotPreview.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Open image
+                </a>
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-ghost pp-btn-sm"
+                  aria-label="Close image preview"
+                  onClick={() => setShotPreview(null)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+            <img
+              className="rt-shot-lightbox-img"
+              src={shotPreview.url}
+              alt={shotPreview.label}
+            />
+          </div>
         </div>
       )}
 

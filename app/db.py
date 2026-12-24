@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS runs (
   new_finding_count INTEGER NOT NULL DEFAULT 0,
   stop_requested INTEGER NOT NULL DEFAULT 0,
   resume_count INTEGER NOT NULL DEFAULT 0,
+  program_id TEXT NOT NULL DEFAULT '',
   targets_json TEXT NOT NULL DEFAULT '[]',
   summary_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
@@ -120,6 +121,12 @@ CREATE TABLE IF NOT EXISTS agents (
   depth INTEGER NOT NULL DEFAULT 0,
   spawn_order INTEGER NOT NULL DEFAULT 0,
   attempt INTEGER NOT NULL DEFAULT 1,
+  purpose_key TEXT NOT NULL DEFAULT '',
+  closure_verified INTEGER NOT NULL DEFAULT 0,
+  closed_at TEXT,
+  closed_by TEXT,
+  closure_note TEXT NOT NULL DEFAULT '',
+  resume_count INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'queued',
   provider TEXT NOT NULL DEFAULT '',
   model TEXT NOT NULL DEFAULT '',
@@ -303,6 +310,52 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_run ON llm_usage(run_id, id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_target ON llm_usage(target_id, id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_agent ON llm_usage(run_id, agent_id);
+CREATE TABLE IF NOT EXISTS leads (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  program TEXT NOT NULL DEFAULT '',
+  agent_id TEXT,
+  agent_name TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  hypothesis TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open',
+  confidence TEXT NOT NULL DEFAULT 'medium',
+  evidence TEXT NOT NULL DEFAULT '',
+  next_step TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  finding_json TEXT NOT NULL DEFAULT '{}',
+  evidence_actions_json TEXT NOT NULL DEFAULT '[]',
+  verified_by TEXT,
+  verified_at TEXT,
+  finding_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leads_run ON leads(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_leads_target ON leads(target_id, status);
+CREATE INDEX IF NOT EXISTS idx_leads_program ON leads(program, updated_at);
+CREATE TABLE IF NOT EXISTS observations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  agent_id TEXT,
+  action_id INTEGER,
+  step INTEGER,
+  tool TEXT NOT NULL DEFAULT '',
+  input_preview TEXT NOT NULL DEFAULT '',
+  ok INTEGER NOT NULL DEFAULT 1,
+  exit_code INTEGER,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  output_bytes INTEGER NOT NULL DEFAULT 0,
+  output_lines INTEGER NOT NULL DEFAULT 0,
+  output_hash TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  output_preview TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_observations_run ON observations(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_observations_target ON observations(target_id, id);
 """
 
 
@@ -336,7 +389,16 @@ class Database:
         with self.session() as c:
             c.executescript(SCHEMA)
             self._ensure_column(c, "runs", "resume_count", "resume_count INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(c, "runs", "program_id", "program_id TEXT NOT NULL DEFAULT ''")
             self._ensure_column(c, "agents", "attempt", "attempt INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(c, "agents", "purpose_key", "purpose_key TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(c, "agents", "closure_verified",
+                                "closure_verified INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(c, "agents", "closed_at", "closed_at TEXT")
+            self._ensure_column(c, "agents", "closed_by", "closed_by TEXT")
+            self._ensure_column(c, "agents", "closure_note", "closure_note TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(c, "agents", "resume_count",
+                                "resume_count INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(c, "kg_nodes", "graph", "graph TEXT NOT NULL DEFAULT 'attack-surface'")
             self._ensure_column(c, "kg_edges", "graph", "graph TEXT NOT NULL DEFAULT 'attack-surface'")
             c.execute("CREATE INDEX IF NOT EXISTS idx_kg_nodes_target_graph ON kg_nodes(target_id, graph)")
@@ -368,13 +430,15 @@ class Database:
         return int(row["n"] or 0)
 
     # ------------------------------------------------------------------ runs
-    def create_run(self, run_id: str, *, goal: str, target_ids: list[str]) -> dict[str, Any]:
+    def create_run(self, run_id: str, *, goal: str, target_ids: list[str],
+                   program_id: str = "") -> dict[str, Any]:
         ts = now_iso()
         with self.session() as c:
             c.execute(
-                """INSERT INTO runs(id,status,phase,goal,started_at,created_at,targets_json,summary_json)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (run_id, "queued", "agentic-recon", goal, ts, ts, _j(target_ids), _j({})),
+                """INSERT INTO runs(id,status,phase,goal,started_at,created_at,targets_json,summary_json,program_id)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (run_id, "queued", "agentic-recon", goal, ts, ts, _j(target_ids), _j({}),
+                 str(program_id or "")[:64]),
             )
             for tid in target_ids:
                 c.execute("INSERT OR IGNORE INTO run_targets(run_id,target_id,status) VALUES (?,?,?)", (run_id, tid, "queued"))
@@ -462,6 +526,7 @@ class Database:
             "findings": d["finding_count"],
             "newFindings": d["new_finding_count"],
             "targetIds": targets,
+            "program": d.get("program_id") or "",
             "summary": summary,
             "reportAvailable": report_available,
             "stopRequested": bool(d["stop_requested"]),
@@ -574,6 +639,12 @@ class Database:
             "parentId": d["parent_id"], "name": d["name"], "role": d["role"],
             "objective": d["objective"], "depth": int(d["depth"]), "spawnOrder": int(d["spawn_order"]),
             "attempt": int(d.get("attempt") or 1),
+            "purposeKey": d.get("purpose_key") or "",
+            "closureVerified": bool(d.get("closure_verified")),
+            "closed": bool(d.get("closure_verified")),
+            "closedAt": d.get("closed_at"), "closedBy": d.get("closed_by"),
+            "closureNote": d.get("closure_note") or "",
+            "resumeCount": int(d.get("resume_count") or 0),
             "status": d["status"], "provider": d["provider"], "model": d["model"],
             "startedAt": d["started_at"], "finishedAt": d["finished_at"], "durationMs": d["duration_ms"],
             "steps": int(d["step_count"]), "requests": int(d["request_count"]),
@@ -584,15 +655,17 @@ class Database:
 
     def create_agent(self, *, run_id: str, target_id: str, parent_id: str | None, name: str,
                      role: str, objective: str, depth: int, spawn_order: int,
-                     provider: str = "", model: str = "", attempt: int = 1) -> dict[str, Any]:
+                     provider: str = "", model: str = "", attempt: int = 1,
+                     purpose_key: str = "") -> dict[str, Any]:
         agent_id = f"agt-{secrets_token_hex()}"
         ts = now_iso()
         with self.session() as c:
             c.execute(
                 """INSERT INTO agents(id,run_id,target_id,parent_id,name,role,objective,depth,spawn_order,
-                   attempt,status,provider,model,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   attempt,purpose_key,status,provider,model,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (agent_id, run_id, target_id, parent_id, name[:120], role[:120], objective[:4000],
-                 int(depth), int(spawn_order), int(attempt), "queued", provider, model, ts),
+                 int(depth), int(spawn_order), int(attempt), str(purpose_key or "")[:160],
+                 "queued", provider, model, ts),
             )
             row = c.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
         return self._agent_row(row)
@@ -646,6 +719,26 @@ class Database:
                    WHERE run_id=? AND target_id=? AND status IN ('queued','running')""",
                 (status, ts, error, run_id, target_id),
             )
+
+    def close_agent(self, agent_id: str, *, closed_by: str, note: str = "") -> dict[str, Any] | None:
+        ts = now_iso()
+        with self.session() as c:
+            c.execute(
+                """UPDATE agents SET closure_verified=1, closed_at=COALESCE(closed_at, ?),
+                   closed_by=?, closure_note=? WHERE id=?""",
+                (ts, str(closed_by or "")[:80], str(note or "")[:2000], agent_id),
+            )
+        return self.get_agent(agent_id)
+
+    def reopen_agent(self, agent_id: str) -> dict[str, Any] | None:
+        with self.session() as c:
+            c.execute(
+                """UPDATE agents SET status='queued', started_at=NULL, finished_at=NULL, duration_ms=NULL,
+                   error=NULL, closure_verified=0, closed_at=NULL, closed_by=NULL, closure_note='',
+                   resume_count=resume_count+1 WHERE id=?""",
+                (agent_id,),
+            )
+        return self.get_agent(agent_id)
 
     def bump_agent(self, agent_id: str, *, steps: int = 0, requests: int = 0,
                    findings: int = 0, children: int = 0) -> None:
@@ -707,6 +800,167 @@ class Database:
         if r is None:
             return None
         return self._action_row(r)
+
+    # ------------------------------------------------------------------ leads / observations
+    def _lead_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        return {
+            "id": d["id"], "runId": d["run_id"], "targetId": d["target_id"],
+            "program": d.get("program") or "", "agentId": d.get("agent_id"),
+            "agentName": d.get("agent_name") or "", "title": d.get("title") or "",
+            "hypothesis": d.get("hypothesis") or "", "status": d.get("status") or "open",
+            "confidence": d.get("confidence") or "medium",
+            "evidence": d.get("evidence") or "", "nextStep": d.get("next_step") or "",
+            "note": d.get("note") or "",
+            "finding": _unjson(d.get("finding_json"), {}),
+            "evidenceActionIds": _unjson(d.get("evidence_actions_json"), []),
+            "verifiedBy": d.get("verified_by"), "verifiedAt": d.get("verified_at"),
+            "findingId": d.get("finding_id"),
+            "createdAt": d.get("created_at"), "updatedAt": d.get("updated_at"),
+        }
+
+    def create_lead(self, *, run_id: str, target_id: str, program: str = "",
+                    agent_id: str | None, agent_name: str = "", title: str = "",
+                    hypothesis: str = "", status: str = "open", confidence: str = "medium",
+                    evidence: str = "", next_step: str = "", note: str = "",
+                    finding: dict[str, Any] | None = None,
+                    evidence_actions: list[Any] | None = None) -> dict[str, Any]:
+        lead_id = f"lead-{secrets_token_hex()}"
+        ts = now_iso()
+        with self.session() as c:
+            c.execute(
+                """INSERT INTO leads(id,run_id,target_id,program,agent_id,agent_name,title,
+                   hypothesis,status,confidence,evidence,next_step,note,finding_json,
+                   evidence_actions_json,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (lead_id, run_id, target_id, str(program or "")[:120], agent_id,
+                 str(agent_name or "")[:160], str(title or "")[:400],
+                 str(hypothesis or "")[:4000], str(status or "open")[:40],
+                 str(confidence or "medium")[:40], str(evidence or "")[:8000],
+                 str(next_step or "")[:2000], str(note or "")[:2000],
+                 _j(finding or {}), _j(evidence_actions or []), ts, ts),
+            )
+            row = c.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
+        return self._lead_row(row)
+
+    def update_lead(self, lead_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {"title", "hypothesis", "status", "confidence", "evidence", "next_step",
+                   "note", "verified_by", "verified_at", "finding_id", "program"}
+        sets: list[str] = []
+        params: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            sets.append(f"{key}=?")
+            if key in ("title", "status", "confidence"):
+                params.append(str(value or "")[:400])
+            elif key in ("hypothesis", "next_step", "note"):
+                params.append(str(value or "")[:4000])
+            elif key == "evidence":
+                params.append(str(value or "")[:8000])
+            elif key == "program":
+                params.append(str(value or "")[:120])
+            else:
+                params.append(value)
+        if "finding" in fields:
+            sets.append("finding_json=?")
+            params.append(_j(fields.get("finding") or {}))
+        if "evidence_actions" in fields:
+            sets.append("evidence_actions_json=?")
+            params.append(_j(fields.get("evidence_actions") or []))
+        if not sets:
+            return self.get_lead(lead_id)
+        sets.append("updated_at=?")
+        params.append(now_iso())
+        params.append(lead_id)
+        with self.session() as c:
+            c.execute(f"UPDATE leads SET {', '.join(sets)} WHERE id=?", params)
+        return self.get_lead(lead_id)
+
+    def get_lead(self, lead_id: str) -> dict[str, Any] | None:
+        with self.session() as c:
+            row = c.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
+        return self._lead_row(row) if row else None
+
+    def list_leads(self, *, run_id: str | None = None, target_id: str | None = None,
+                   program: str | None = None, status: str | None = None,
+                   limit: int = 200) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM leads"
+        where: list[str] = []
+        params: list[Any] = []
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if target_id:
+            where.append("target_id=?")
+            params.append(target_id)
+        if program:
+            where.append("program=?")
+            params.append(program)
+        if status:
+            where.append("status=?")
+            params.append(status)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY updated_at DESC, rowid DESC LIMIT ?"
+        params.append(max(1, min(int(limit or 200), 2000)))
+        with self.session() as c:
+            rows = c.execute(sql, params).fetchall()
+        return [self._lead_row(r) for r in rows]
+
+    def add_observation(self, *, run_id: str, target_id: str, agent_id: str | None,
+                        action_id: int | None, step: int | None, tool: str,
+                        input_preview: str = "", ok: bool = True, exit_code: int | None = None,
+                        duration_ms: int = 0, output_bytes: int = 0, output_lines: int = 0,
+                        output_hash: str = "", summary: str = "",
+                        output_preview: str = "") -> int:
+        with self.session() as c:
+            cur = c.execute(
+                """INSERT INTO observations(run_id,target_id,agent_id,action_id,step,tool,
+                   input_preview,ok,exit_code,duration_ms,output_bytes,output_lines,output_hash,
+                   summary,output_preview,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (run_id, target_id, agent_id, action_id, step, str(tool or "")[:80],
+                 str(input_preview or "")[:1000], 1 if ok else 0, exit_code,
+                 int(duration_ms or 0), int(output_bytes or 0), int(output_lines or 0),
+                 str(output_hash or "")[:64], str(summary or "")[:1200],
+                 str(output_preview or "")[:1800], now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    def _observation_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        return {
+            "id": int(d["id"]), "runId": d["run_id"], "targetId": d["target_id"],
+            "agentId": d.get("agent_id"), "actionId": d.get("action_id"),
+            "step": d.get("step"), "tool": d.get("tool") or "",
+            "inputPreview": d.get("input_preview") or "", "ok": bool(d.get("ok")),
+            "exitCode": d.get("exit_code"), "durationMs": int(d.get("duration_ms") or 0),
+            "outputBytes": int(d.get("output_bytes") or 0),
+            "outputLines": int(d.get("output_lines") or 0),
+            "outputHash": d.get("output_hash") or "",
+            "summary": d.get("summary") or "", "outputPreview": d.get("output_preview") or "",
+            "createdAt": d.get("created_at"),
+        }
+
+    def list_observations(self, *, run_id: str | None = None, target_id: str | None = None,
+                          limit: int = 50) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM observations"
+        where: list[str] = []
+        params: list[Any] = []
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if target_id:
+            where.append("target_id=?")
+            params.append(target_id)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(int(limit or 50), 1000)))
+        with self.session() as c:
+            rows = c.execute(sql, params).fetchall()
+        return [self._observation_row(r) for r in rows]
 
     # ------------------------------------------------------------------ findings
     def _finding_row(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -1104,7 +1358,7 @@ class Database:
         tid = str(target_id or "")
         counts = {"runs": 0, "agents": 0, "actions": 0, "findings": 0, "events": 0,
                   "reports": 0, "nodes": 0, "edges": 0, "runTargets": 0, "questions": 0,
-                  "tasks": 0, "llmUsage": 0, "findingReports": 0}
+                  "tasks": 0, "llmUsage": 0, "findingReports": 0, "leads": 0, "observations": 0}
         if not tid:
             return counts
         with self.session() as c:
@@ -1127,6 +1381,9 @@ class Database:
                     c.execute("DELETE FROM run_findings WHERE run_id=?", (run_id,))
                     counts["events"] += c.execute("DELETE FROM events WHERE run_id=?", (run_id,)).rowcount
                     counts["actions"] += c.execute("DELETE FROM run_actions WHERE run_id=?", (run_id,)).rowcount
+                    counts["leads"] += c.execute("DELETE FROM leads WHERE run_id=?", (run_id,)).rowcount
+                    counts["observations"] += c.execute(
+                        "DELETE FROM observations WHERE run_id=?", (run_id,)).rowcount
                     counts["agents"] += c.execute("DELETE FROM agents WHERE run_id=?", (run_id,)).rowcount
                     counts["runTargets"] += c.execute("DELETE FROM run_targets WHERE run_id=?", (run_id,)).rowcount
                     counts["runs"] += c.execute("DELETE FROM runs WHERE id=?", (run_id,)).rowcount
@@ -1137,6 +1394,10 @@ class Database:
                     "DELETE FROM run_actions WHERE run_id=? AND target_id=?", (run_id, tid)).rowcount
                 counts["events"] += c.execute(
                     "DELETE FROM events WHERE run_id=? AND target_id=?", (run_id, tid)).rowcount
+                counts["leads"] += c.execute(
+                    "DELETE FROM leads WHERE run_id=? AND target_id=?", (run_id, tid)).rowcount
+                counts["observations"] += c.execute(
+                    "DELETE FROM observations WHERE run_id=? AND target_id=?", (run_id, tid)).rowcount
                 counts["runTargets"] += c.execute(
                     "DELETE FROM run_targets WHERE run_id=? AND target_id=?", (run_id, tid)).rowcount
                 counts["reports"] += c.execute("DELETE FROM reports WHERE run_id=?", (run_id,)).rowcount
@@ -1169,6 +1430,8 @@ class Database:
             counts["agents"] += c.execute("DELETE FROM agents WHERE target_id=?", (tid,)).rowcount
             counts["actions"] += c.execute("DELETE FROM run_actions WHERE target_id=?", (tid,)).rowcount
             counts["events"] += c.execute("DELETE FROM events WHERE target_id=?", (tid,)).rowcount
+            counts["leads"] += c.execute("DELETE FROM leads WHERE target_id=?", (tid,)).rowcount
+            counts["observations"] += c.execute("DELETE FROM observations WHERE target_id=?", (tid,)).rowcount
             counts["runTargets"] += c.execute("DELETE FROM run_targets WHERE target_id=?", (tid,)).rowcount
             counts["questions"] += c.execute("DELETE FROM run_questions WHERE target_id=?", (tid,)).rowcount
             counts["tasks"] += c.execute("DELETE FROM run_tasks WHERE target_id=?", (tid,)).rowcount
@@ -1195,7 +1458,8 @@ class Database:
         orphan_ids: set[str] = set()
         with self.session() as c:
             for table in ("run_targets", "agents", "run_actions", "findings", "events", "kg_nodes",
-                          "run_questions", "run_tasks", "llm_usage", "finding_reports"):
+                          "run_questions", "run_tasks", "llm_usage", "finding_reports",
+                          "leads", "observations"):
                 for r in c.execute(
                     f"SELECT DISTINCT target_id FROM {table} WHERE target_id IS NOT NULL AND target_id <> ''"
                 ).fetchall():
@@ -1210,7 +1474,8 @@ class Database:
                             orphan_ids.add(str(tid))
         totals = {"runs": 0, "agents": 0, "actions": 0, "findings": 0, "events": 0,
                   "reports": 0, "nodes": 0, "edges": 0, "runTargets": 0, "questions": 0,
-                  "tasks": 0, "llmUsage": 0, "findingReports": 0, "targets": 0}
+                  "tasks": 0, "llmUsage": 0, "findingReports": 0, "leads": 0, "observations": 0,
+                  "targets": 0}
         for tid in sorted(orphan_ids):
             result = self.delete_target_data(tid, vacuum=False)
             totals["targets"] += 1

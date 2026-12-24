@@ -13,7 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from . import PHASE, PHASE_NAME, __version__
 from .ask import AskError, answer_run_question
-from .config import AppConfig, ConfigError
+from .config import AppConfig, ConfigError, normalize_program_id
 from .db import FINDING_STATUSES, Database
 from .engine import RunConflictError, RunEngine, resolve_host
 from .kg import BOARD_KEY, KnowledgeGraph
@@ -36,6 +36,7 @@ from .vuln_report import (
 class RunRequest(BaseModel):
     goal: str | None = None
     targetIds: list[str] | None = None
+    programId: str | None = None
 
 
 class AskRequest(BaseModel):
@@ -104,7 +105,8 @@ def _slim_run(run: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": run["id"], "status": run["status"], "goal": run["goal"], "startedAt": run["startedAt"],
         "requests": run["requests"], "findings": run["findings"], "newFindings": run["newFindings"],
-        "targetIds": run["targetIds"], "stopRequested": run["stopRequested"],
+        "targetIds": run["targetIds"], "program": run.get("program") or "",
+        "stopRequested": run["stopRequested"],
         "resumeCount": run.get("resumeCount", 0), "attempt": run.get("attempt", 1),
         "targets": [{"targetId": t["targetId"], "status": t["status"], "requests": t["requests"],
                      "findings": t["findings"], "newFindings": t["newFindings"]} for t in run.get("targets") or []],
@@ -161,6 +163,7 @@ def create_app(config: AppConfig) -> FastAPI:
             rt["host"] = t.host if t else summary.get("host")
             rt["kind"] = t.kind if t else None
             rt["description"] = t.description if t else ""
+            rt["program"] = t.program if t else str(summary.get("program") or "")
             rt["configured"] = t is not None
         agents = db.list_agents(run_id=run_id)
         children_by_parent: dict[str, list[dict[str, Any]]] = {}
@@ -252,6 +255,11 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.get("/api/targets")
     def list_targets() -> dict[str, Any]:
         return {"targets": current_targets()}
+
+    @app.get("/api/programs")
+    def list_programs() -> dict[str, Any]:
+        programs = settings.config.programs_public()
+        return {"programs": programs, "count": len(programs)}
 
     @app.get("/api/config")
     def get_public_config() -> dict[str, Any]:
@@ -492,7 +500,8 @@ def create_app(config: AppConfig) -> FastAPI:
     def create_run(payload: RunRequest | None = Body(default=None)) -> dict[str, Any]:
         payload = payload or RunRequest()
         try:
-            run = engine.start_run(goal=payload.goal, target_ids=payload.targetIds)
+            run = engine.start_run(goal=payload.goal, target_ids=payload.targetIds,
+                                   program_id=payload.programId)
         except RunConflictError as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
@@ -533,7 +542,48 @@ def create_app(config: AppConfig) -> FastAPI:
     def get_run_trace(run_id: str) -> dict[str, Any]:
         run = run_detail(run_id)
         return {"run": run, "agents": run["agents"], "actions": db.list_actions(run_id),
+                "leads": db.list_leads(run_id=run_id, limit=1000),
+                "observations": db.list_observations(run_id=run_id, limit=500),
                 "findings": db.list_run_findings(run_id)}
+
+    @app.get("/api/leads")
+    def list_leads(runId: str | None = Query(default=None), targetId: str | None = Query(default=None),
+                   programId: str | None = Query(default=None), status: str | None = Query(default=None),
+                   limit: int = Query(default=500, ge=1, le=2000)) -> dict[str, Any]:
+        program = None
+        if programId:
+            try:
+                program = normalize_program_id(programId)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        leads = db.list_leads(run_id=runId, target_id=targetId, program=program,
+                              status=status, limit=limit)
+        return {"leads": leads, "count": len(leads)}
+
+    @app.get("/api/runs/{run_id}/leads")
+    def list_run_leads(run_id: str, status: str | None = Query(default=None)) -> dict[str, Any]:
+        if db.get_run(run_id) is None:
+            raise HTTPException(404, f"Run '{run_id}' not found.")
+        leads = db.list_leads(run_id=run_id, status=status, limit=2000)
+        return {"runId": run_id, "leads": leads, "count": len(leads)}
+
+    @app.get("/api/runs/{run_id}/observations")
+    def list_run_observations(run_id: str, limit: int = Query(default=500, ge=1, le=2000)) -> dict[str, Any]:
+        if db.get_run(run_id) is None:
+            raise HTTPException(404, f"Run '{run_id}' not found.")
+        observations = db.list_observations(run_id=run_id, limit=limit)
+        return {"runId": run_id, "observations": observations, "count": len(observations)}
+
+    @app.get("/api/programs/{program_id}/leads")
+    def list_program_leads(program_id: str, status: str | None = Query(default=None)) -> dict[str, Any]:
+        try:
+            pid = normalize_program_id(program_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not settings.config.program_targets(pid):
+            raise HTTPException(404, f"No program '{pid}' with configured targets.")
+        leads = db.list_leads(program=pid, status=status, limit=2000)
+        return {"programId": pid, "leads": leads, "count": len(leads)}
 
     @app.get("/api/runs/{run_id}/actions/{action_id}")
     def get_run_action(run_id: str, action_id: int) -> dict[str, Any]:
@@ -656,7 +706,23 @@ def create_app(config: AppConfig) -> FastAPI:
     # ------------------------------------------------------------------ graph
     @app.get("/api/graph/targets")
     def graph_targets() -> dict[str, Any]:
-        return {"targets": kg.targets_overview(current_targets()), "stats": kg.stats()}
+        return {"targets": kg.targets_overview(current_targets()), "stats": kg.stats(),
+                "programs": settings.config.programs_public()}
+
+    @app.get("/api/graph/program/{program_id}")
+    def graph_program(program_id: str, board: str = Query(default=BOARD_KEY)) -> dict[str, Any]:
+        targets = settings.config.program_targets(program_id)
+        if not targets:
+            raise HTTPException(404, f"No program '{program_id}' with configured targets.")
+        payload = kg.program_graph_payload(targets[0].program, targets, board)
+        payload["program"] = {
+            "id": targets[0].program,
+            "targetIds": [t.id for t in targets],
+            "targetCount": len(targets),
+            "kinds": sorted({t.kind for t in targets}),
+        }
+        payload["targets"] = [t.public_dict() for t in targets]
+        return payload
 
     @app.get("/api/graph/stats")
     def graph_stats_endpoint(targetId: str | None = Query(default=None)) -> dict[str, Any]:

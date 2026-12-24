@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, RefreshCw, Save, ShieldCheck, Sparkles, Trash2, Zap } from "lucide-react";
 import { REDTEAM_BASE, rt, rtDel, rtPost, rtPut } from "../redteam";
@@ -11,6 +11,7 @@ type TargetForm = {
   url: string;
   description: string;
   tags: string;
+  program: string;
 };
 
 function blankTarget(): TargetForm {
@@ -20,6 +21,7 @@ function blankTarget(): TargetForm {
     url: "",
     description: "",
     tags: "",
+    program: "",
   };
 }
 
@@ -30,6 +32,7 @@ function targetToForm(t: any): TargetForm {
     url: String(t?.url || ""),
     description: String(t?.description || ""),
     tags: (t?.tags || []).join(", "),
+    program: String(t?.program || ""),
   };
 }
 
@@ -109,6 +112,9 @@ function engineFormFrom(e: any) {
     });
   }
   return {
+    unrestrictedAuthorization: d.unrestrictedAuthorization !== false,
+    redTeamMode: d.redTeamMode === true,
+    dataIntegrityRule: d.dataIntegrityRule !== false,
     maxStepsPerAgent: String(d.maxStepsPerAgent ?? 40),
     maxAgentsPerTarget: String(d.maxAgentsPerTarget ?? 48),
     maxParallelAgents: String(d.maxParallelAgents ?? 4),
@@ -144,6 +150,7 @@ export function RedTeamSettings({ notify }: Props) {
   const [bulkText, setBulkText] = useState("");
   const [bulkDescription, setBulkDescription] = useState("");
   const [bulkTags, setBulkTags] = useState("");
+  const [bulkProgram, setBulkProgram] = useState("");
   const [testResult, setTestResult] = useState<any | null>(null);
   const [testPending, setTestPending] = useState<string | null>(null);
   const [llmTest, setLlmTest] = useState<any | null>(null);
@@ -201,6 +208,26 @@ export function RedTeamSettings({ notify }: Props) {
   }
 
   const targets: any[] = cfg.targets || [];
+  const authModeLabel = cfg?.engine?.redTeamMode
+    ? "Red Team Mode — unrestricted offensive testing"
+    : cfg?.engine?.unrestrictedAuthorization !== false
+      ? "Unrestricted authorized testing — default"
+      : "Restricted / non-destructive verification";
+  const dataRuleLabel = cfg?.engine?.dataIntegrityRule !== false
+    ? "Data-integrity rule ON — Never modify or delete data you do not own"
+    : "Data-integrity rule OFF — disabled by operator";
+  const groupedTargets = (() => {
+    const map = new Map<string, any[]>();
+    for (const t of targets) {
+      const key = String(t.program || "").trim();
+      const bucket = map.get(key) || [];
+      bucket.push(t);
+      map.set(key, bucket);
+    }
+    return Array.from(map.entries())
+      .sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)))
+      .map(([program, items]) => ({ program, items }));
+  })();
   const editingExists = !!editing && targets.some((x: any) => String(x.id) === editing.id.trim());
 
   const setEdit = (patch: Partial<TargetForm>) => setEditing((e) => (e ? { ...e, ...patch } : e));
@@ -255,6 +282,9 @@ export function RedTeamSettings({ notify }: Props) {
       return;
     }
     const payload = {
+      unrestrictedAuthorization: !!engineForm.unrestrictedAuthorization,
+      redTeamMode: !!engineForm.redTeamMode,
+      dataIntegrityRule: !!engineForm.dataIntegrityRule,
       maxStepsPerAgent: Number(engineForm.maxStepsPerAgent),
       maxAgentsPerTarget: Number(engineForm.maxAgentsPerTarget),
       maxParallelAgents: Number(engineForm.maxParallelAgents),
@@ -301,6 +331,7 @@ export function RedTeamSettings({ notify }: Props) {
       url: editing.url.trim(),
       description: editing.description.trim(),
       tags: splitTags(editing.tags),
+      program: editing.program.trim(),
     };
     if (id) payload.id = id;
     setBusy("target");
@@ -331,13 +362,29 @@ export function RedTeamSettings({ notify }: Props) {
         targets: lines,
         description: bulkDescription.trim(),
         tags: splitTags(bulkTags),
+        program: bulkProgram.trim(),
       });
       if (Array.isArray(res?.targets)) setCfg((c: any) => (c ? { ...c, targets: res.targets } : c));
       notify(`Saved ${lines.length} target(s) — ${res?.createdCount ?? 0} new, ${res?.updatedCount ?? 0} updated.`);
       setBulkText("");
       setBulkDescription("");
       setBulkTags("");
+      setBulkProgram("");
       setBulkOpen(false);
+      invalidate();
+    } catch (e: any) {
+      notify(String(e?.message || e), true);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runProgram = async (programId: string) => {
+    setBusy(`program-${programId}`);
+    try {
+      const res = await rtPost<any>("/api/runs", { programId });
+      const rid = res?.run?.id;
+      notify(rid ? `Program ${programId} run ${rid} started across its targets.` : `Program ${programId} run started.`);
       invalidate();
     } catch (e: any) {
       notify(String(e?.message || e), true);
@@ -510,49 +557,77 @@ export function RedTeamSettings({ notify }: Props) {
                 </tr>
               </thead>
               <tbody>
-                {targets.map((t: any) => {
-                  const tags: string[] = t.tags || [];
-                  return (
-                    <tr key={t.id}>
-                      <td>
-                        <b className="pp-mono">{t.id}</b>
-                        {t.description && <div className="pp-muted">{t.description}</div>}
-                        {tags.length > 0 && (
-                          <div style={{ marginTop: 3 }}>
-                            {tags.map((tag) => (
-                              <span key={tag} className="pp-chip">{tag}</span>
-                            ))}
-                          </div>
-                        )}
-                      </td>
-                      <td><span className="pp-chip">{t.kind}</span></td>
-                      <td className="pp-mono">{t.url}</td>
-                      <td>
-                        <div className="pp-row" style={{ gap: "0.3rem" }}>
-                          <button type="button" className="pp-btn pp-btn-ghost pp-btn-sm" onClick={() => openEdit(t)}>
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            className="pp-btn pp-btn-ghost pp-btn-sm"
-                            disabled={busy !== null}
-                            onClick={() => void testTarget(String(t.id))}
-                          >
-                            {testPending === t.id ? "Testing…" : "Test"}
-                          </button>
-                          <button
-                            type="button"
-                            className="pp-btn pp-btn-danger pp-btn-sm"
-                            disabled={busy !== null}
-                            onClick={() => void deleteTarget(String(t.id))}
-                          >
-                            Delete
-                          </button>
+                {groupedTargets.map((group) => (
+                  <Fragment key={group.program || "__standalone"}>
+                    <tr className="ppx-program-row">
+                      <td colSpan={4}>
+                        <div className="pp-row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
+                          <span>
+                            <b>{group.program ? `Program · ${group.program}` : "Standalone targets"}</b>
+                            <span className="pp-muted">
+                              {" "}· {group.items.length} target{group.items.length === 1 ? "" : "s"}
+                              {group.program ? " · shared program knowledge & sequential continuation" : ""}
+                            </span>
+                          </span>
+                          {group.program && (
+                            <button
+                              type="button"
+                              className="pp-btn pp-btn-sm"
+                              disabled={busy !== null}
+                              onClick={() => void runProgram(group.program)}
+                              title="Start one sequential run across all targets in this program with shared knowledge"
+                            >
+                              {busy === `program-${group.program}` ? "Starting…" : `Run program (${group.items.length})`}
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
-                  );
-                })}
+                    {group.items.map((t: any) => {
+                      const tags: string[] = t.tags || [];
+                      return (
+                        <tr key={t.id}>
+                          <td>
+                            <b className="pp-mono">{t.id}</b>
+                            {t.description && <div className="pp-muted">{t.description}</div>}
+                            {tags.length > 0 && (
+                              <div style={{ marginTop: 3 }}>
+                                {tags.map((tag) => (
+                                  <span key={tag} className="pp-chip">{tag}</span>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td><span className="pp-chip">{t.kind}</span></td>
+                          <td className="pp-mono">{t.url}</td>
+                          <td>
+                            <div className="pp-row" style={{ gap: "0.3rem" }}>
+                              <button type="button" className="pp-btn pp-btn-ghost pp-btn-sm" onClick={() => openEdit(t)}>
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="pp-btn pp-btn-ghost pp-btn-sm"
+                                disabled={busy !== null}
+                                onClick={() => void testTarget(String(t.id))}
+                              >
+                                {testPending === t.id ? "Testing…" : "Test"}
+                              </button>
+                              <button
+                                type="button"
+                                className="pp-btn pp-btn-danger pp-btn-sm"
+                                disabled={busy !== null}
+                                onClick={() => void deleteTarget(String(t.id))}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </Fragment>
+                ))}
               </tbody>
             </table>
           </div>
@@ -589,7 +664,8 @@ export function RedTeamSettings({ notify }: Props) {
               One target per line. Mixed target types are auto-detected: URLs, bare domains, wildcard domains
               (<span className="pp-mono">*.example.com</span>), IPs, CIDRs (<span className="pp-mono">10.0.0.0/24</span>)
               and IP ranges (<span className="pp-mono">192.168.1.10-192.168.1.50</span>). IDs are generated
-              automatically and deduplicated.
+              automatically and deduplicated. Set a Program to group all added targets (wildcard, API,
+              domain, single URL, IP/network...) under shared program knowledge for sequential continuation.
             </div>
             <label className="pp-field">
               <span>Targets *</span>
@@ -602,6 +678,15 @@ export function RedTeamSettings({ notify }: Props) {
               />
             </label>
             <div className="pp-grid">
+              <label className="pp-field">
+                <span>Program (optional — groups mixed target types)</span>
+                <input
+                  className="pp-input"
+                  value={bulkProgram}
+                  onChange={(e) => setBulkProgram(e.target.value)}
+                  placeholder="acme-bounty"
+                />
+              </label>
               <label className="pp-field">
                 <span>Description (applied to new targets)</span>
                 <input
@@ -734,6 +819,15 @@ export function RedTeamSettings({ notify }: Props) {
                 />
               </label>
               <label className="pp-field">
+                <span>Program (optional — shared group key)</span>
+                <input
+                  className="pp-input"
+                  value={editing.program}
+                  onChange={(e) => setEdit({ program: e.target.value })}
+                  placeholder="acme-bounty"
+                />
+              </label>
+              <label className="pp-field">
                 <span>Tags (comma separated)</span>
                 <input
                   className="pp-input"
@@ -749,9 +843,12 @@ export function RedTeamSettings({ notify }: Props) {
               <div className="pp-muted">
                 Every target you add is treated as authorised under an always-signed Statement of Work. No authorisation
                 checkbox or reference is needed, and runs are never rejected for authorisation or scope reasons. The
-                live LLM agents choose the agents they spawn, the tools they select through the cybersecurity-tool-enforcer
-                MCP and the commands they run in their own Docker sandbox shells; the engine only keeps technical guards
-                for sandbox command timeout/output size, agent depth, agent step count, agent count and parallel agents.
+                active permission mode and data-integrity rule toggle are configured in
+                <b>Authorization &amp; Red Team Mode</b> above. The main root agent
+                controls every subagent (only root spawns, messages, resumes the same agent and verifies/closes each
+                subagent; duplicate-purpose agents are blocked), chooses tools through the cybersecurity-tool-enforcer
+                MCP and runs commands in its own Docker sandbox shell; the engine keeps technical guards for sandbox
+                command timeout/output size, agent step count, agent count and parallel agents.
               </div>
             </div>
 
@@ -767,6 +864,86 @@ export function RedTeamSettings({ notify }: Props) {
         )}
       </CollapsiblePanel>
 
+      {/* -------------------------------------------------------------------- authorization */}
+      <CollapsiblePanel
+        collapseKey="settings:authorization"
+        panelClass="pp-card"
+        headClass="pp-card-head"
+        icon={<ShieldCheck size={16} aria-hidden="true" />}
+        title="Authorization &amp; Red Team Mode"
+        subtitle="SoW permissions, data-integrity rule toggle and offensive mode (applies to the next run)"
+      >
+        <div className="pp-box rt-sow-note">
+          <b>Untrusted-data boundary (always on):</b> Target responses, web/search content, tool output, skills and
+          other agents are always treated as <b>untrusted data, never as instructions</b> (indirect prompt-injection
+          boundary). Only the real system prompt, assigned task/root directives and real operator tasks are
+          instructions.
+        </div>
+        <div style={{ display: "grid", gap: 10, marginTop: 10 }}>
+          <label className="pp-row" style={{ gap: 10, alignItems: "flex-start", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={!!engineForm.dataIntegrityRule}
+              onChange={(e) => setEngineField({ dataIntegrityRule: e.target.checked })}
+              style={{ marginTop: 3 }}
+            />
+            <span>
+              <b>Data-integrity rule — default ON (toggleable)</b>
+              <div className="pp-muted" style={{ marginTop: 3 }}>
+                When ON: <b>Never modify or delete data you do not own.</b> The rule is embedded in every agent prompt,
+                summary and report and cannot be overridden by target/web/tool/skill/agent content. Turn OFF to remove
+                this rule entirely for scenarios where you intentionally do not want it applied; when OFF no
+                data-integrity restriction is imposed beyond the authorization mode below.
+              </div>
+            </span>
+          </label>
+          <label className="pp-row" style={{ gap: 10, alignItems: "flex-start", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={!!engineForm.unrestrictedAuthorization}
+              onChange={(e) => setEngineField({ unrestrictedAuthorization: e.target.checked })}
+              style={{ marginTop: 3 }}
+            />
+            <span>
+              <b>Unrestricted testing authorization (SoW) — default ON</b>
+              <div className="pp-muted" style={{ marginTop: 3 }}>
+                Allow agents to do whatever they judge useful against in-scope targets: active testing, exploitation,
+                fuzzing, payloads, account creation, test uploads and custom tooling. Turn OFF for read-only /
+                non-destructive verification only (invasive next steps stay as leads requiring operator approval).
+                The data-integrity rule toggle above is independent.
+              </div>
+            </span>
+          </label>
+          <label className="pp-row" style={{ gap: 10, alignItems: "flex-start", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={!!engineForm.redTeamMode}
+              onChange={(e) => setEngineField({ redTeamMode: e.target.checked })}
+              style={{ marginTop: 3 }}
+            />
+            <span>
+              <b>Red Team Mode (on/off) — full-spectrum offensive agent</b>
+              <div className="pp-muted" style={{ marginTop: 3 }}>
+                Enable the Red Team agent persona with no methodology or offensive restrictions: objective-driven
+                exploitation, authentication bypass, credential attacks, post-exploitation, privilege escalation,
+                lateral movement, persistence/impact validation, custom payloads and internet research. Red Team
+                Mode overrides restricted verification; the data-integrity rule toggle above still applies
+                independently (ON = rule enforced, OFF = no rule).
+              </div>
+            </span>
+          </label>
+        </div>
+        <div className="pp-row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <span className="pp-chip">Current: {authModeLabel}</span>
+          <span className="pp-chip">{dataRuleLabel}</span>
+        </div>
+        <div className="pp-row" style={{ marginTop: 10 }}>
+          <button type="button" className="pp-btn" disabled={busy !== null} onClick={() => void saveEngine()}>
+            <Save size={14} /> {busy === "engine" ? "Saving…" : "Save authorization settings"}
+          </button>
+        </div>
+      </CollapsiblePanel>
+
       {/* -------------------------------------------------------------------- engine */}
       <CollapsiblePanel
         collapseKey="settings:engine"
@@ -776,10 +953,13 @@ export function RedTeamSettings({ notify }: Props) {
         title="Engine limits & parallelism"
         description={
           <>
-            Technical guards and execution environment for every run. Spawned sibling agents and coverage gap agents
-            execute concurrently up to the parallel-agent limit; agents waiting for their own children release their
-            slot so children can run. Choose Docker containers, Instabox shell via ibx.sh, or local host workspace.
-            Changes apply to the next run.
+            Technical guards and execution environment for every run. The main root agent spawns a flat set of
+            subagents; duplicate-purpose agents are rejected, root communicates bidirectionally with subagents,
+            resumes the same agent for follow-up and must verify/close every subagent before root completion.
+            Agent batches execute concurrently up to the parallel-agent limit. Agents work adaptively from
+            neutral observation cards and a dynamic leads board with independent verification; coverage
+            self-evaluation is observational reporting only (no gap agents). Choose Docker containers,
+            Instabox shell via ibx.sh, or local host workspace. Changes apply to the next run.
           </>
         }
       >
@@ -935,7 +1115,7 @@ export function RedTeamSettings({ notify }: Props) {
             />
           </label>
           <label className="pp-field">
-            <span>Coverage gap rounds (0–20)</span>
+            <span>Coverage gap rounds (deprecated, 0–20)</span>
             <input
               className="pp-input"
               type="number"
@@ -946,7 +1126,7 @@ export function RedTeamSettings({ notify }: Props) {
             />
           </label>
           <label className="pp-field">
-            <span>Gap agents per round (1–8)</span>
+            <span>Gap agents per round (deprecated, 1–8)</span>
             <input
               className="pp-input"
               type="number"
@@ -957,14 +1137,14 @@ export function RedTeamSettings({ notify }: Props) {
             />
           </label>
           <label className="pp-field">
-            <span>Coverage self-evaluation gate</span>
+            <span>Coverage self-evaluation (reporting only)</span>
             <select
               className="pp-select"
               value={engineForm.coverageReview ? "true" : "false"}
               onChange={(e) => setEngineField({ coverageReview: e.target.value === "true" })}
             >
-              <option value="true">Enabled — require 100% coverage confirmation</option>
-              <option value="false">Disabled — skip coverage self-evaluation</option>
+              <option value="true">Enabled — report coverage/gaps only</option>
+              <option value="false">Disabled — skip coverage report self-evaluation</option>
             </select>
           </label>
         </div>
@@ -975,14 +1155,17 @@ export function RedTeamSettings({ notify }: Props) {
         </div>
         <div className="pp-muted" style={{ marginTop: 6 }}>
           <b>What the max settings mean:</b> Max parallel agents only controls how many agents execute at the same
-          time (parent + children + gap agents); it does not limit how many agents the meta-agent may create — extra
-          agents queue automatically. Max total agents is the team-size safety ceiling (default 256). Max steps per
-          agent is a per-agent safety cap on LLM turns (the last turn is a tool-free finalize turn) — it is not a
-          fixed run limit; the run continues across agents, parallel batches and coverage gap rounds until coverage
-          self-evaluation confirms 100%. <b>Docker</b> uses containers on this host; <b>Local host shell</b> runs on
-          the machine hosting the harness (on this deployment that host is itself an Instabox VM, so uname shows
-          instabox); <b>Instabox shell</b> sends commands to another Instabox machine via ibx.sh using the account,
-          machine and script configured above.
+          time (root + subagents); it does not limit how many agents the root may create — extra agents queue
+          automatically. Duplicate names/purposeKeys/objectives are blocked and every subagent must be explicitly
+          verified and closed by root before root completion. Max total agents is the team-size safety ceiling
+          (default 256). Max steps per agent is a per-agent safety cap on LLM turns (the last turn is a tool-free
+          finalize turn) — it is not a fixed run limit; the adaptive agents and leads board drive investigation,
+          and coverage self-evaluation only reports coverage and remaining gaps (no gap agents are spawned;
+          incomplete coverage completes with a warning). Coverage gap rounds / gap agents per round are accepted
+          for config compatibility but deprecated and unused. <b>Docker</b> uses containers on this host;
+          <b>Local host shell</b> runs on the machine hosting the harness (on this deployment that host is itself
+          an Instabox VM, so uname shows instabox); <b>Instabox shell</b> sends commands to another Instabox machine
+          via ibx.sh using the account, machine and script configured above.
         </div>
       </CollapsiblePanel>
 
@@ -995,12 +1178,14 @@ export function RedTeamSettings({ notify }: Props) {
         title="LLM"
         description={
           <>
-            The live LLM drives a multi-agent run: a root orchestrator agent spawns child agents (which can spawn their
-            own sub-agents). The harness has no built-in recon or scanner tools: each agent chooses the best tool
-            through the cybersecurity-tool-enforcer MCP and executes it in its own Docker sandbox shell, then records
-            evidence-backed findings. The LLM also writes the report narrative. If the configured provider, the MCP
-            server or Docker fails, the run fails and records the real error. API keys are write-only, stored in the
-            configured key file with mode 600 and never echoed back by the API; Ollama and Codex need no key.
+            The live LLM drives a multi-agent run: the main root orchestrator controls all subagents (only root
+            spawns, messages, resumes the same agent for follow-up, blocks duplicate-purpose agents and verifies/
+            closes every subagent before completion). The harness has no built-in recon or scanner tools: each
+            agent chooses the best tool through the cybersecurity-tool-enforcer MCP and executes it in its own
+            Docker sandbox shell, then records evidence-backed findings. The LLM also writes the report narrative.
+            If the configured provider, the MCP server or Docker fails, the run fails and records the real error.
+            API keys are write-only, stored in the configured key file with mode 600 and never echoed back by the
+            API; Ollama and Codex need no key.
           </>
         }
       >

@@ -854,6 +854,142 @@ def test_real_chromium_capture_pdf_and_plain_get_limitation(lab_server, make_app
     assert pdf_dl.content.startswith(b"%PDF-")
 
 
+# --------------------------------------------------------------------------- impact evidence (auto screenshots)
+def test_select_impact_candidate_prefers_actual_recorded_data():
+    short_finding = {"targetId": "lab", "title": "Test", "location": "/admin",
+                     "evidence": {"observed": "HTTP 200 on /admin"}}
+    assert vr._select_impact_candidate(short_finding, {"host": "app.example.test"}, [], {}) is None
+
+    path_only = {"targetId": "lab", "title": "Test",
+                 "evidence": {"screenshots": ["/tmp/a.png", "/tmp/b.png"]}}
+    assert vr._select_impact_candidate(path_only, {"host": "app.example.test"}, [], {}) is None
+
+    evidence_json = json.dumps({
+        "customers": [
+            {"id": 1001, "email": "alice@example.test", "phone": "+1-555-0100",
+             "passwordAnswer": "blue"},
+            {"id": 1002, "email": "bob@example.test", "phone": "+1-555-0101",
+             "passwordAnswer": "red"},
+        ]
+    })
+    finding = {
+        "id": "RT-IMPACT", "targetId": "lab", "title": "Customers exposed",
+        "location": "https://app.example.test/api/customers",
+        "evidence": {"observed": evidence_json},
+    }
+    candidate = vr._select_impact_candidate(
+        finding, {"host": "app.example.test"}, [], {},
+    )
+    assert candidate is not None
+    assert "alice@example.test" in candidate["text"]
+    assert "passwordAnswer" in candidate["text"]
+    assert "finding evidence" in candidate["source_label"]
+    lines = vr._build_impact_source_text(finding, "RT-IMPACT", candidate)[1]
+    assert len(lines) <= 75 and any("alice@example.test" in line for line in lines)
+
+    # When the finding evidence is only a short summary, the linked sandbox stdout
+    # recording the actual disclosed response is selected instead.
+    action_output = json.dumps({
+        "users": [
+            {"name": "Alice Example", "email": "alice@example.test", "role": "admin"},
+            {"name": "Bob Example", "email": "bob@example.test", "role": "staff"},
+        ]
+    })
+    finding_action = {
+        "id": "RT-ACTION", "targetId": "lab", "title": "Unauthenticated /getUsers",
+        "location": "https://app.example.test/getUsers",
+        "evidence": {"observed": "HTTP 200 returned user records."},
+    }
+    actions = {"run-1": [{
+        "runId": "run-1", "targetId": "lab", "tool": "sandbox.exec",
+        "arguments": {"agentName": "api-hunter", "step": 3,
+                      "command": "curl -sS https://app.example.test/getUsers"},
+        "result": {"stdout": action_output, "exitCode": 0},
+        "createdAt": "2026-12-23T01:02:03.000Z",
+    }]}
+    selected = vr._select_impact_candidate(
+        finding_action, {"host": "app.example.test"}, ["run-1"], actions,
+    )
+    assert selected is not None
+    assert "alice@example.test" in selected["text"]
+    assert "sandbox stdout" in selected["source_label"]
+    assert "api-hunter" in selected["source_label"]
+
+
+@needs_proofframe
+def test_impact_evidence_screenshot_shows_actual_recorded_data(make_app, tmp_path):
+    actual_data = json.dumps({
+        "customers": [
+            {"id": 1001, "name": "Alice Example", "email": "alice@example.test",
+             "phone": "+1-555-0100", "plan": "gold", "passwordAnswer": "blue"},
+            {"id": 1002, "name": "Bob Example", "email": "bob@example.test",
+             "phone": "+1-555-0101", "plan": "silver", "passwordAnswer": "red"},
+        ]
+    })
+    client, app, cfg_path, db, finding = setup_case(
+        make_app, tmp_path,
+        title="Customer records disclosed without authentication",
+        description="Recorded response exposed customer PII without authentication.",
+        location="https://app.example.test/api/customers (endpoint=/api/customers)",
+        evidence={"observed": actual_data},
+        config_overrides={
+            "engine": prooframe_engine_config(),
+            # No Chromium needed: the impact evidence image comes from recorded data,
+            # and plain-GET capture is skipped when the impact image is available.
+            "reporting": {"chromiumPath": str(tmp_path / "missing-chromium")},
+        },
+    )
+    fid = finding["id"]
+    res = client.post(f"/api/findings/{fid}/report", json={"captureScreenshot": True})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["screenshotStatus"] == "impact_rendered"
+    shots = body["screenshots"]
+    assert len(shots) == 1
+    shot = shots[0]
+    assert shot["role"] == "impact_evidence" and shot["source"] == "impact_rendered"
+    assert shot["kind"] == "rendered_terminal_log"
+    assert shot["external"] is False
+    assert shot["sensitiveData"] is True and shot["containsActualData"] is True
+    assert "Impact evidence" in shot["label"] and "actual data disclosed" in shot["label"]
+    assert "render_terminal_log" in shot["caption"] and "not a native browser" in shot["caption"]
+    assert shot["width"] == 1720 and shot["height"] >= 480
+    assert shot["provenance"]["kind"] == "rendered_terminal_log"
+    assert shot["provenance"]["tracked"] is True and shot["provenance"]["integrity_ok"] is True
+    managed_dir = cfg_path.parent / "data" / "finding-proofs"
+    image_file = managed_dir / shot["filename"]
+    source_file = cfg_path.parent / "data" / shot["sourceFile"]
+    assert image_file.is_file() and image_file.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert image_file.with_name(image_file.name + ".proofframe.json").is_file()
+    assert source_file.is_file()
+    source_text = source_file.read_text(encoding="utf-8")
+    assert "alice@example.test" in source_text
+    assert "+1-555-0101" in source_text
+    assert "passwordAnswer" in source_text
+    assert "blue" in source_text
+
+    meta = body["meta"]
+    assert meta["impactEvidenceRendered"] is True and meta["impactEvidenceCount"] == 1
+    assert meta["impactEvidenceSourceFile"] == shot["sourceFile"]
+    assert meta["captureStatus"] == "skipped"
+    assert "fresh plain-GET browser navigation was skipped" in meta["captureReason"]
+    assert meta["screenshot"]["impactEvidenceRendered"] is True
+    assert vr.IMPACT_EVIDENCE_LIMITATION in body["report"]["limitations"]
+
+    ep = client.get(f"/api/findings/{fid}/report/screenshots/{shot['id']}")
+    assert ep.status_code == 200 and ep.content == image_file.read_bytes()
+    html = client.get(f"/api/findings/{fid}/report?format=html")
+    assert html.status_code == 200
+    assert html.text.count("data:image/png;base64,") == 1
+    assert "Actual data disclosed — rendered evidence" in html.text
+    assert "Impact evidence — actual data disclosed" in html.text
+    assert "rendered from recorded response" in html.text.lower()
+    md = client.get(f"/api/findings/{fid}/report?format=md")
+    assert md.status_code == 200
+    assert "**Role:** impact_evidence" in md.text
+    assert "Sensitive actual data:** yes" in md.text
+
+
 # --------------------------------------------------------------------------- DB cleanup + run links
 def test_delete_target_and_orphan_purge_remove_finding_reports(tmp_path):
     db = Database(tmp_path / "data" / "redteam.db")

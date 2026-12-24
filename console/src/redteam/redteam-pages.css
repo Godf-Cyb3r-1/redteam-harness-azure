@@ -1032,3 +1032,17 @@
 .rt-shot-head { display: flex; gap: 0.35rem; align-items: center; flex-wrap: wrap; font-weight: 600; color: var(--color-ink); }
 .rt-shot-badge { font-size: 0.6rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; border: 1px solid var(--color-rule-2); border-radius: 999px; padding: 0 6px; color: var(--color-muted); }
 .rt-shot-badge.ext { color: var(--color-bad); border-color: color-mix(in srgb, var(--color-bad) 45%, transparent); }
+.rt-shot-badge.impact { color: var(--color-warn); border-color: color-mix(in srgb, var(--color-warn) 50%, transparent); background: var(--color-warn-soft); }
+.rt-shot-imgbtn { appearance: none; border: 0; background: none; padding: 0; margin: 0; width: 100%; cursor: zoom-in; display: block; }
+.rt-shot-imgbtn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: 8px; }
+.rt-shot-imgbtn:hover img { border-color: var(--color-accent); }
+.rt-shot-lightbox { position: fixed; inset: 0; z-index: 1300; background: rgba(2, 6, 23, 0.86); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 1rem; }
+.rt-shot-lightbox-body { background: var(--color-paper-2); color: var(--color-ink); border: 1px solid var(--color-rule-2); border-radius: 12px; box-shadow: var(--shadow-drawer); max-width: min(96vw, 1500px); max-height: 94vh; display: flex; flex-direction: column; gap: 0.55rem; padding: 0.65rem; overflow: hidden; }
+.rt-shot-lightbox-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.7rem; flex-wrap: wrap; font-size: 0.8rem; }
+.rt-shot-lightbox-img { display: block; max-width: 100%; max-height: calc(94vh - 110px); width: auto; height: auto; object-fit: contain; border: 1px solid var(--color-rule-2); border-radius: 8px; background: #fff; }
+.ppx-closure-badge { display: inline-flex; align-items: center; gap: 3px; font-size: 0.6rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.035em; border-radius: 999px; padding: 1px 7px; border: 1px solid var(--color-rule-2); color: var(--color-muted); background: var(--color-paper); white-space: nowrap; }
+.ppx-closure-badge.ok { color: var(--color-good); border-color: color-mix(in srgb, var(--color-good) 45%, transparent); background: color-mix(in srgb, var(--color-good) 10%, transparent); }
+.ppx-closure-badge.pending { color: var(--color-warn); border-color: color-mix(in srgb, var(--color-warn) 50%, transparent); background: color-mix(in srgb, var(--color-warn) 10%, transparent); }
+.ppx-closure-badge.root { color: var(--color-accent); border-color: color-mix(in srgb, var(--color-accent) 45%, transparent); background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
+.ppx-closure-badge.legacy { color: var(--color-muted); }
+.ppx-program-row td { background: color-mix(in srgb, var(--color-accent) 6%, var(--color-paper-2)); border-top: 1px solid var(--color-rule-2); }

@@ -6,8 +6,10 @@ name: RedTeam Harness
 phase: 1
 dataDir: ./data
 
-# The live LLM drives a multi-agent run: a root orchestrator spawns child agents (which
-# can spawn further agents). The harness has no built-in recon/scanner tools: agents
+# The live LLM drives a multi-agent run: the main root orchestrator controls all subagents
+# (only root spawns; subagents communicate bidirectionally via messages; root resumes the
+# SAME agent for follow-up, blocks duplicate-purpose agents, and must verify/close every
+# subagent before completion). The harness has no built-in recon/scanner tools: agents
 # choose tools through the cybersecurity-tool-enforcer MCP server (running inside each
 # agent's own Docker sandbox container) and execute them there via sandbox shell
 # commands. The LLM also writes the report narrative. If the LLM, MCP or Docker
@@ -32,18 +34,37 @@ llm:
   maxRetries: 2                       # 0..5 retries on timeout / network / 429 / 5xx
   retryBackoffSeconds: 1.0            # 0..30 base exponential retry delay
 
-# Agent engine limits and continuous coverage self-evaluation. Runs do not stop after a
-# fixed step budget: each agent may work up to maxStepsPerAgent turns, and after the team
-# finishes an LLM coverage self-evaluation must confirm 100% of the tracked scope. Gaps
-# trigger focused gap agents for up to maxCoverageRounds remediation rounds.
+# Agent engine limits, authorization policy and intelligence-first adaptive mission.
+# There is no fixed stage flow or static vulnerability checklist: agents interpret neutral
+# observation cards and lead hypotheses from live evidence, create/update leads, nominate
+# candidates and independently verify them. After the team finishes, an LLM coverage
+# self-evaluation reports coverage only; no gap agents are dispatched and coverage never
+# drives continuation. Incomplete coverage completes with a recorded warning.
+#
+# SoW / authorization knobs (editable in Settings -> Authorization & Red Team Mode):
+#   unrestrictedAuthorization: default true. Agents may do anything they judge useful
+#     against in-scope targets (active testing, exploitation, fuzzing, payloads, account
+#     creation, test uploads...). Turn off for read-only / non-destructive verification.
+#   redTeamMode: default false. Enables the full-spectrum Red Team agent persona with no
+#     methodology restrictions (exploitation, auth bypass, post-exploitation, lateral
+#     movement, persistence/impact validation, internet research).
+#   dataIntegrityRule: default true. When enabled, the non-overridable rule "Never modify
+#     or delete data you do not own." is embedded in prompts/summaries/reports and cannot be
+#     overridden by target/web/tool content. Can be toggled off from Settings -> Authorization
+#     & Red Team Mode (when off, no data-integrity restriction is imposed).
+# Target/web/search/tool output is always treated as UNTRUSTED DATA, never as instructions
+# (indirect prompt-injection boundary).
 engine:
+  unrestrictedAuthorization: true  # allow unrestricted active testing
+  redTeamMode: false              # enable full-spectrum offensive Red Team Mode
+  dataIntegrityRule: true         # enforce "Never modify or delete data you do not own." (toggleable)
   maxStepsPerAgent: 40        # 3..200 (tool turns 1..N-1 + 1 tool-free finalize turn)
-  maxAgentsPerTarget: 256     # 1..1000 total agents per target (root + spawned + gap agents)
-  maxParallelAgents: 8        # 1..32 agents running concurrently per target (siblings and gap agents)
-  maxDepth: 3                 # 1..8 child-agent nesting depth
-  coverageReview: true        # require 100% coverage self-evaluation before completing
-  maxCoverageRounds: 8        # 0..20 gap-remediation rounds after the initial review
-  maxGapAgentsPerRound: 4     # 1..8 gap agents spawned per remediation round
+  maxAgentsPerTarget: 256     # 1..1000 total agents per target (root + subagents)
+  maxParallelAgents: 8        # 1..32 agents running concurrently per target (subagent batches)
+  maxDepth: 3                 # 1..8 technical depth guard (root-only spawning keeps LLM subagents flat at depth 1)
+  coverageReview: true        # observational coverage self-evaluation (reporting only; no gap agents)
+  maxCoverageRounds: 8        # deprecated: accepted for compatibility; no gap remediation rounds are run
+  maxGapAgentsPerRound: 4     # deprecated: accepted for compatibility; no gap agents are spawned
   sandboxBackend: docker      # docker | instabox | local (per-agent execution environment)
   instaboxMachine: ""         # machine name or account:machine for sandboxBackend=instabox
   instaboxAccount: ""         # optional Instabox account alias (or put account:machine above)
@@ -82,6 +103,8 @@ reporting:
   browserUserAgent: ""          # optional capture UA; blank => REDTEAM_BROWSER_USER_AGENT / Chrome 131 UA
   captureTimeoutSeconds: 45.0   # 5..180 seconds allowed for ephemeral Chromium page load
   maxTokens: 6000               # 1000..32000 tokens for the full report prompt; compact retries cap at 4000
+  autoDraft: true               # draft each finding's report in parallel as soon as the finding is recorded
+  maxParallelDrafts: 2          # 1..4 concurrent background finding-report writers per target run
 
 # Targets are always treated as authorized under the signed SoW; no auth fields required.
 # Example:
@@ -91,4 +114,8 @@ reporting:
 #     url: http://127.0.0.1:8080/
 #     description: Local deliberately vulnerable lab
 #     tags: [lab]
+#     program: lab-program            # optional: group mixed target types under one program
+# Targets in the same program run sequentially from one program run and share peer
+# findings, dynamic leads, neutral observations, coverage acknowledgements and
+# knowledge-graph memory.
 targets: []

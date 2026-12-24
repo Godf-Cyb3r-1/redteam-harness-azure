@@ -67,6 +67,7 @@ def test_cli_validate_config_with_and_without_llm_key(lab_server, tmp_path):
     assert out["llm"]["keyRequired"] is True and out["llm"]["keyPresent"] is False
     assert "apiKey" not in out["llm"]
     assert out["engine"] == {
+        "unrestrictedAuthorization": True, "redTeamMode": False, "dataIntegrityRule": True,
         "maxStepsPerAgent": 40, "maxAgentsPerTarget": 256, "maxParallelAgents": 8, "maxDepth": 3,
         "coverageReview": True, "maxCoverageRounds": 8, "maxGapAgentsPerRound": 4,
         "sandboxBackend": "docker", "instaboxMachine": "", "instaboxAccount": "", "instaboxScript": "",
@@ -92,6 +93,7 @@ def test_cli_validate_config_with_and_without_llm_key(lab_server, tmp_path):
 def test_cli_run_llm_driven_against_lab(lab_server, fake_llm, tmp_path):
     cfg_path = write_config(tmp_path, llm_url=fake_llm.url,
                             engine={"maxParallelAgents": 1},
+                            reporting={"autoDraft": False},
                             targets=[target_payload("lab", lab_server.url + "/")])
     write_key(tmp_path, SECRET)
     proc = subprocess.run(

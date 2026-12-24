@@ -158,7 +158,7 @@ class SettingsManager:
         if len(raw_items) > 200:
             raise SettingsError("A batch can contain at most 200 targets.")
         defaults: dict[str, Any] = {}
-        for key in ("description", "tags"):
+        for key in ("description", "tags", "program"):
             if key in payload:
                 defaults[key] = payload[key]
         with self._lock:

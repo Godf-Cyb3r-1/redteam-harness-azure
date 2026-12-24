@@ -141,6 +141,7 @@ class KnowledgeGraph:
         props: dict[str, Any] = {
             "url": target.url, "host": target.host, "origin": target.origin, "kind": target.kind,
             "description": target.description, "tags": list(target.tags),
+            "program": target.program,
             "authorizationBasis": AUTHORIZATION_BASIS, "graph": graph, "updatedAt": now_iso(),
         }
         if run_id:
@@ -711,6 +712,7 @@ class KnowledgeGraph:
             out.append(entry_for(tid, {
                 "id": tid, "kind": t.get("kind") or "web", "host": t.get("host") or "",
                 "url": t.get("url"), "description": t.get("description") or "",
+                "program": t.get("program") or "",
             }, True))
         # graph-only targets (config edited by hand / target removed from config)
         with self.db.session() as c:
@@ -725,6 +727,7 @@ class KnowledgeGraph:
                 "id": tid, "kind": tprops.get("kind") or "web",
                 "host": tprops.get("host") or tid, "url": tprops.get("url"),
                 "description": tprops.get("description") or "",
+                "program": tprops.get("program") or "",
             }, False))
         out.sort(key=lambda x: (not x["configured"], x["id"]))
         return out
@@ -755,3 +758,42 @@ class KnowledgeGraph:
         out = dict(payload)
         out["views"] = _views_from_boards(boards)
         return out
+
+    def program_graph_payload(self, program_id: str, targets: list[TargetConfig],
+                              board: str = BOARD_KEY) -> dict[str, Any]:
+        """Aggregate stored knowledge across every target in one program.
+
+        Returns a read-only merged view; source node IDs stay target-scoped so facts
+        keep provenance without duplicating storage.
+        """
+        key = normalize_board(board or BOARD_KEY, default=BOARD_KEY)
+        nodes_by_id: dict[str, dict[str, Any]] = {}
+        edges_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+        board_counts: dict[str, dict[str, int]] = {}
+        for target in targets:
+            boards = self._board_payloads(target.id)
+            for board_key, payload in boards.items():
+                stats = board_counts.setdefault(board_key, {"nodes": 0, "edges": 0})
+                stats["nodes"] += len(payload.get("nodes") or [])
+                stats["edges"] += len(payload.get("edges") or [])
+            payload = boards.get(key) or {}
+            for node in payload.get("nodes") or []:
+                enriched = dict(node)
+                enriched["programTargetId"] = target.id
+                nodes_by_id[str(enriched.get("id"))] = enriched
+            for edge in payload.get("edges") or []:
+                ek = (str(edge.get("source")), str(edge.get("target")), str(edge.get("relation")))
+                edges_by_key.setdefault(ek, edge)
+        nodes = list(nodes_by_id.values())
+        edges = list(edges_by_key.values())
+        by_kind: dict[str, int] = {}
+        for node in nodes:
+            kind = str(node.get("kind") or "entity")
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+        views = _views_from_boards({b: {"stats": st} for b, st in board_counts.items()})
+        return {
+            "programId": program_id, "targetIds": [t.id for t in targets], "board": key,
+            "nodes": nodes, "edges": edges, "byKind": by_kind,
+            "stats": {"nodes": len(nodes), "edges": len(edges), "byKind": by_kind},
+            "views": views,
+        }

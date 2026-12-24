@@ -9,7 +9,7 @@ import json
 import time
 from typing import Any
 
-from .config import AppConfig
+from .config import UNTRUSTED_DATA_POLICY, AppConfig
 from .db import Database
 from .llm import LLMClient, LLMError
 from .runcontext import build_run_qa_context
@@ -77,7 +77,7 @@ ASK_SYSTEM = (
     "7. Answer in the operator's language, in concise Markdown. Suggestions in "
     "'suggestedFollowUps' must be 2-4 useful, concrete next questions.\n\n"
     "Return ONLY one JSON object matching the supplied schema with fields answer, citations and "
-    "suggestedFollowUps."
+    "suggestedFollowUps. " + UNTRUSTED_DATA_POLICY
 )
 
 

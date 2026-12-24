@@ -29,7 +29,7 @@ methods and verification for the recon/core and other high-value tools.
 ## Install
 
 ```bash
-uv tool install <path-to-cybersecurity-tool-enforcer>
+uv tool install /home/godfather/godfather_cyb3r/cybersecurity-tool-enforcer
 ```
 
 Register it in `~/.config/opencode/opencode.jsonc`:
@@ -40,7 +40,7 @@ Register it in `~/.config/opencode/opencode.jsonc`:
     "servers": {
       "cybersecurity-tool-enforcer": {
         "type": "local",
-        "command": ["/usr/local/bin/cyber-tool-enforcer-mcp"],
+        "command": ["/home/godfather/.local/bin/cyber-tool-enforcer-mcp"],
         "enabled": true
       }
     }

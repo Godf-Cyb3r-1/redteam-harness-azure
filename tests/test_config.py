@@ -170,6 +170,9 @@ def test_sandbox_proxy_env_override(monkeypatch):
 
 def test_engine_config_defaults_and_public_exposure(tmp_path: Path):
     engine = EngineConfig()
+    assert engine.unrestrictedAuthorization is True
+    assert engine.redTeamMode is False
+    assert engine.dataIntegrityRule is True
     assert engine.maxStepsPerAgent == 40
     assert engine.maxAgentsPerTarget == 256
     assert engine.maxParallelAgents == 8
@@ -192,6 +195,32 @@ def test_engine_config_defaults_and_public_exposure(tmp_path: Path):
     # No request-budget / rate-limit knobs are exposed.
     assert not any("requestbudget" in k.lower() or "ratelimit" in k.lower() for k in public["engine"])
     assert "requestBudget" not in public and "rateLimit" not in public
+    assert public["authorization"]["mode"] == "unrestricted"
+    assert public["authorization"]["unrestrictedAuthorization"] is True
+    assert public["authorization"]["redTeamMode"] is False
+    assert public["authorization"]["dataIntegrityRule"] is True
+    assert public["authorization"]["hardcodedRule"] == "Never modify or delete data you do not own."
+    assert public["hardcodedRule"] == "Never modify or delete data you do not own."
+    assert public["dataIntegrityRule"] is True
+    assert "Never modify or delete data you do not own." in public["authorization"]["policy"]
+    red = EngineConfig(unrestrictedAuthorization=False, redTeamMode=True, dataIntegrityRule=False)
+    red_cfg = load_config(write_config(tmp_path, engine={
+        "unrestrictedAuthorization": False, "redTeamMode": True, "dataIntegrityRule": False,
+    }))
+    assert red.unrestrictedAuthorization is False and red.redTeamMode is True
+    assert red.dataIntegrityRule is False
+    red_pub = red_cfg.public_config()
+    assert red_pub["authorization"]["mode"] == "red-team"
+    assert red_pub["authorization"]["dataIntegrityRule"] is False
+    assert red_pub["authorization"]["hardcodedRule"] == ""
+    assert red_pub["hardcodedRule"] == ""
+    assert red_pub["dataIntegrityRule"] is False
+    assert "disabled by the operator" in red_pub["authorization"]["policy"]
+    assert "Never modify or delete data you do not own." not in red_pub["authorization"]["policy"]
+    restricted = load_config(write_config(tmp_path, engine={
+        "unrestrictedAuthorization": False, "redTeamMode": False,
+    }))
+    assert restricted.public_config()["authorization"]["mode"] == "restricted"
 
 
 def test_engine_config_is_loaded_and_validated(tmp_path: Path):
@@ -280,6 +309,9 @@ def test_engine_config_is_loaded_and_validated(tmp_path: Path):
             load_config(write_config(tmp_path, engine=bad_extra))
 
     for bad in (
+        {"unrestrictedAuthorization": "yes"}, {"unrestrictedAuthorization": 1},
+        {"redTeamMode": "true"}, {"redTeamMode": 0},
+        {"dataIntegrityRule": "false"}, {"dataIntegrityRule": 0},
         {"maxStepsPerAgent": 2}, {"maxStepsPerAgent": 201}, {"maxStepsPerAgent": "40"},
         {"maxStepsPerAgent": True}, {"maxStepsPerAgent": 40.0},
         {"maxAgentsPerTarget": 0}, {"maxAgentsPerTarget": 1001},
@@ -385,8 +417,10 @@ def test_reporting_config_defaults_validation_and_settings_save(tmp_path: Path):
         "browserUserAgent": "",
         "captureTimeoutSeconds": 45.0,
         "maxTokens": 6000,
+        "autoDraft": True,
+        "maxParallelDrafts": 2,
     }
-    cfg = load_config(write_config(tmp_path))
+    cfg = load_config(write_config(tmp_path, reporting=reporting.model_dump()))
     assert cfg.public_config()["reporting"] == reporting.model_dump()
     assert "reporting" in cfg.redacted()
 
@@ -397,6 +431,8 @@ def test_reporting_config_defaults_validation_and_settings_save(tmp_path: Path):
         "browserUserAgent": " Mozilla/5.0 Test ",
         "captureTimeoutSeconds": 30,
         "maxTokens": 4000,
+        "autoDraft": False,
+        "maxParallelDrafts": 3,
     }))
     assert custom.reporting.proofframeServer == "proof-frame"
     assert custom.reporting.chromiumPath == "/usr/bin/chromium"
@@ -404,6 +440,8 @@ def test_reporting_config_defaults_validation_and_settings_save(tmp_path: Path):
     assert custom.reporting.browserUserAgent == "Mozilla/5.0 Test"
     assert custom.reporting.captureTimeoutSeconds == 30.0
     assert custom.reporting.maxTokens == 4000
+    assert custom.reporting.autoDraft is False
+    assert custom.reporting.maxParallelDrafts == 3
     assert custom.public_config()["reporting"]["maxTokens"] == 4000
     # Blank proofframeServer disables ProofFrame integration without breaking config loading.
     assert load_config(write_config(tmp_path, reporting={"proofframeServer": ""})).reporting.proofframeServer == ""
@@ -425,6 +463,13 @@ def test_reporting_config_defaults_validation_and_settings_save(tmp_path: Path):
         {"maxTokens": True},
         {"maxTokens": 4000.0},
         {"maxTokens": "6000"},
+        {"autoDraft": "true"},
+        {"autoDraft": 1},
+        {"autoDraft": None},
+        {"maxParallelDrafts": 0},
+        {"maxParallelDrafts": 5},
+        {"maxParallelDrafts": True},
+        {"maxParallelDrafts": "2"},
         {"unknown": 1},
     ):
         with pytest.raises(ConfigError):
@@ -441,3 +486,47 @@ def test_reporting_config_defaults_validation_and_settings_save(tmp_path: Path):
     assert saved["reporting"]["captureTimeoutSeconds"] == 45.0
     assert live.reporting.maxTokens == 3000 and live.reporting.proofframeServer == "pf"
     assert live.target("lab") is not None
+
+
+def test_program_grouping_normalization_and_public_config(tmp_path: Path):
+    from app.config import AppConfig, normalize_program_id, TargetConfig
+
+    assert normalize_program_id("") == ""
+    assert normalize_program_id("  Acme Bounty! ") == "acme-bounty"
+    assert normalize_program_id("acme_prod.v1") == "acme_prod.v1"
+    assert normalize_program_id("   ") == ""
+    with pytest.raises((ValueError, TypeError)):
+        normalize_program_id("!!!")
+
+    cfg = load_config(write_config(tmp_path, targets=[
+        target_payload("acme-web", "https://app.acme.test/", program="Acme Bounty"),
+        target_payload("acme-api", "https://api.acme.test/v1", kind="api", program="acme-bounty"),
+        target_payload("acme-wild", "*.acme.test", kind="wildcard", program="acme-bounty"),
+        target_payload("standalone", "https://other.test/"),
+    ]))
+    assert cfg.target("acme-web").program == "acme-bounty"
+    assert cfg.target("acme-api").program == "acme-bounty"
+    assert cfg.target("standalone").program == ""
+    programs = cfg.programs_public()
+    assert len(programs) == 1
+    prog = programs[0]
+    assert prog["id"] == "acme-bounty" and prog["targetCount"] == 3
+    assert prog["targetIds"] == ["acme-web", "acme-api", "acme-wild"]
+    assert prog["kinds"] == ["api", "web", "wildcard"]
+    assert [t.id for t in cfg.program_targets("Acme Bounty")] == [
+        "acme-web", "acme-api", "acme-wild",
+    ]
+    public = cfg.public_config()
+    assert public["programs"] == programs
+    assert {t["id"]: t["program"] for t in public["targets"]} == {
+        "acme-web": "acme-bounty", "acme-api": "acme-bounty",
+        "acme-wild": "acme-bounty", "standalone": "",
+    }
+
+    # TargetConfig validates explicitly and preserves program normalization.
+    t = TargetConfig.model_validate({
+        "id": "x", "kind": "web", "url": "https://x.test/", "program": " My Program ",
+    })
+    assert t.program == "my-program"
+    assert t.public_dict()["program"] == "my-program"
+    assert AppConfig().programs_public() == []

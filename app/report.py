@@ -1,8 +1,9 @@
 """LLM-driven multi-agent run reports (Markdown + standalone HTML export).
 
 The configured live LLM writes the narrative for every report section from the factual
-run data (agents, spawns, agent steps, actions, findings, graph). The engine assembles
-the fixed eight sections around that narrative with factual tables. There is no fallback:
+run data (agents, spawns, agent steps, actions, findings, dynamic leads, neutral
+observations, graph). The engine assembles the fixed nine sections around that narrative
+with factual tables. There is no fallback:
 if the LLM cannot produce a usable narrative the report is saved as a clearly marked
 failure report that contains only factual run data and the recorded error.
 """
@@ -13,7 +14,14 @@ import json
 import re
 from typing import Any
 
-from .config import AUTHORIZATION_BASIS, AppConfig, EngineConfig
+from .config import (
+    AUTHORIZATION_BASIS,
+    HARDCODED_DATA_RULE,
+    UNTRUSTED_DATA_POLICY,
+    AppConfig,
+    EngineConfig,
+    authorization_status,
+)
 from .db import Database, now_iso
 from .llm import LLMClient, LLMError
 from .runcontext import brief_history, build_target_history
@@ -178,6 +186,8 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
             "id": tid,
             "url": target.url if target is not None else str(summary.get("url") or ""),
             "kind": target.kind if target is not None else "",
+            "program": (target.program if target is not None
+                        else str(summary.get("program") or "")),
             "description": target.description if target is not None else "",
             "status": rt.get("status") or "—",
             "requests": int(rt.get("requests") or 0),
@@ -190,6 +200,24 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
             "coverageWarning": str(summary.get("coverageWarning") or ""),
             "summary": summary,
         })
+
+    leads = db.list_leads(run_id=run_id, limit=2000)
+    observations = db.list_observations(run_id=run_id, limit=2000)
+    lead_by_target: dict[str, list[dict[str, Any]]] = {}
+    for lead in leads:
+        lead_by_target.setdefault(str(lead.get("targetId") or ""), []).append(lead)
+    obs_count_by_target: dict[str, int] = {}
+    for obs in observations:
+        obs_count_by_target[str(obs.get("targetId") or "")] = (
+            obs_count_by_target.get(str(obs.get("targetId") or ""), 0) + 1
+        )
+    for tf in target_facts:
+        tf["leadCount"] = len(lead_by_target.get(tf["id"], []))
+        tf["leadsByStatus"] = {
+            st: sum(1 for l in lead_by_target.get(tf["id"], []) if l.get("status") == st)
+            for st in ("open", "exploring", "candidate", "verified", "rejected", "parked")
+        }
+        tf["observationCount"] = obs_count_by_target.get(tf["id"], 0)
 
     mcp_calls: list[dict[str, Any]] = []
     sandbox_calls: list[dict[str, Any]] = []
@@ -269,9 +297,20 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
     cov_evaluations = 0
     cov_gap_rounds = 0
     cov_targets_complete = 0
+    cov_ack_total = 0
+    cov_ack_by_category: dict[str, int] = {}
     for t in target_facts:
         summary = t["summary"] or {}
         cov = summary.get("coverage") if isinstance(summary.get("coverage"), dict) else {}
+        ack = summary.get("coverageAcknowledgement")
+        if not isinstance(ack, dict):
+            ack = cov.get("acknowledgement") if isinstance(cov.get("acknowledgement"), dict) else {}
+        if not isinstance(ack, dict):
+            ack = {}
+        ack_items = ack.get("items") if isinstance(ack.get("items"), list) else []
+        ack_by = ack.get("byCategory") if isinstance(ack.get("byCategory"), dict) else {}
+        ack_total = int(ack.get("total") or len(ack_items))
+        ack_has = ack_total > 0 or bool(ack_by)
         t["coverage"] = {
             "scopeRoot": str(cov.get("scopeRoot") or summary.get("scopeRoot") or ""),
             "percent": (summary.get("coveragePercent") if summary.get("coveragePercent") is not None
@@ -285,6 +324,13 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
             "assets": list(cov.get("assets") or []),
             "evaluations": int(cov.get("evaluations") or 0),
             "gapRounds": int(cov.get("gapRounds") or 0),
+            "acknowledgement": {
+                "total": ack_total,
+                "byCategory": dict(ack_by),
+                "items": list(ack_items),
+                "truncated": int(ack.get("truncated") or 0),
+                "note": str(ack.get("note") or ""),
+            } if ack_has else {},
         }
         if cov:
             cov_assets_total += int(cov.get("assetsTotal") or 0)
@@ -293,6 +339,10 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
             cov_gap_rounds = max(cov_gap_rounds, int(cov.get("gapRounds") or 0))
             if cov.get("complete"):
                 cov_targets_complete += 1
+        if ack_has:
+            cov_ack_total += ack_total
+            for cat, n in ack_by.items():
+                cov_ack_by_category[str(cat)] = cov_ack_by_category.get(str(cat), 0) + int(n or 0)
     coverage_summary = {
         "percent": (round(100.0 * cov_assets_covered / cov_assets_total, 1)
                     if cov_assets_total else 0.0),
@@ -303,6 +353,10 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
         "assetsCovered": cov_assets_covered,
         "evaluations": cov_evaluations,
         "gapRounds": cov_gap_rounds,
+        "acknowledgementsTotal": cov_ack_total,
+        "acknowledgementByCategory": cov_ack_by_category,
+        "acknowledgementNote": ("Acknowledgements describe untouched/remaining gaps and never mark "
+                                "an asset covered; coverageComplete remains false without recorded evidence."),
     }
 
     controls_by_target = {tid: _graph_controls(db, tid) for tid in target_ids}
@@ -314,8 +368,11 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
             previous_runs[tid] = brief_history(hist, max_runs=5)
     return {
         "run": run, "run_id": run_id, "status": status_label, "generated_at": generated_at,
+        "program": run.get("program") or "",
+        "authorization": (authorization_status(config.engine) if config is not None else {}),
         "target_ids": target_ids, "run_targets": run_targets, "target_facts": target_facts,
         "agents": agents, "actions": actions, "findings": findings,
+        "leads": leads, "observations": observations,
         "steps": steps, "spawns": spawns, "mcp_calls": mcp_calls, "sandbox_calls": sandbox_calls,
         "coverage": coverage_summary, "coverage_reviews": coverage_reviews,
         "controls_by_target": controls_by_target,
@@ -337,22 +394,32 @@ REPORT_SYSTEM = (
     "something, state that it is not recorded instead of guessing. Do not claim exploitation or impact "
     "that the observations do not support. Every target is covered by an always-signed Statement of "
     "Work (auto-applied), so never question authorization and never describe a target as out of scope.\n\n"
-    "The run was executed by LLM-driven agents: a root orchestrator decided for itself which child "
-    "agents (names, roles, objectives) to spawn, agents could spawn further agents, and after the team "
-    "finished a tool-free coverage self-evaluation step judged whether 100% of the configured scope "
-    "was covered and could dispatch focused gap agents for remaining gaps. The harness provides no "
-    "built-in recon/scanner tools: each agent chooses tools through the cybersecurity-tool-enforcer "
-    "MCP server and executes the chosen tools in its own per-agent execution sandbox (Docker "
-    "container, Instabox remote shell via ibx.sh, or local host workspace as recorded in the run "
-    "data). The supplied data lists the agents, spawns, agent steps, MCP tool calls, sandbox "
-    "commands, findings, coverage ledger and coverage review rounds.\n\n"
-    "The report has exactly eight sections: Executive summary, Targets, Methodology, Coverage & probes, "
-    "Findings, Security controls observed, Recommendations and Limitations. Write concise, operator-grade "
-    "prose for each narrative field. The methodology must describe the agent spawning, the "
-    "cybersecurity-tool-enforcer MCP selection step, the per-agent sandbox tool execution and "
-    "the coverage self-evaluation loop. The coverage narrative must report the recorded coverage "
-    "results, gap rounds and remaining gaps exactly as recorded. "
-    "The findings narrative must refer to the recorded finding IDs and triage statuses. "
+    "The run was executed by LLM-driven agents: the main root orchestrator controlled every "
+    "subagent (it alone spawned them and verified/closed them), subagents communicated "
+    "bidirectionally with the root via messages and could be resumed by the root with a "
+    "follow-up message instead of being replaced, and duplicate-purpose agents were blocked. "
+    "This is an intelligence-first adaptive mission: agents interpret neutral observation "
+    "cards from real tool outputs, form their own hypotheses with no fixed stage flow or "
+    "static vulnerability checklist, use a dynamic leads board (open/exploring/candidate/"
+    "verified/rejected/parked), and independently verify candidates before findings are "
+    "promoted. Coverage self-evaluation is observational reporting only and never dispatches "
+    "gap agents. "
+    "The harness provides no built-in recon/scanner tools: each agent chooses tools through "
+    "the cybersecurity-tool-enforcer MCP server and executes the chosen tools in its own "
+    "per-agent execution sandbox (Docker container, Instabox remote shell via ibx.sh, or local "
+    "host workspace as recorded in the run data). The supplied data lists the agents, spawns, "
+    "agent steps, MCP tool calls, sandbox commands, findings, dynamic leads (leads/leadSummary), "
+    "neutral observation cards (recentObservations), coverage ledger and coverage reviews.\n\n"
+    "The report has exactly nine sections: Executive summary, Targets, Methodology, Coverage & probes, "
+    "Findings, Investigation leads & observations, Security controls observed, Recommendations and "
+    "Limitations. Write concise, operator-grade prose for each narrative field. The methodology must "
+    "describe the agent spawning, the cybersecurity-tool-enforcer MCP selection step, the per-agent "
+    "sandbox tool execution, the dynamic leads board with independent verification and the "
+    "coverage self-evaluation reporting step. The coverage narrative must report the recorded coverage "
+    "results, remaining gaps and acknowledgements exactly as recorded, and state that coverage is "
+    "observational reporting only (no gap agents were dispatched). "
+    "The findings narrative must refer to the recorded finding IDs and triage statuses; verified "
+    "leads were independently reproduced and rejected candidates were not promoted. "
     "Recommendations must be concrete remediation or follow-up actions derived from the recorded "
     "findings and observations. Limitations must state what this run did not cover and why the evidence "
     "is bounded. When previousRuns are supplied, they are continuity context from earlier runs on the "
@@ -361,7 +428,9 @@ REPORT_SYSTEM = (
     "this run.\n\n"
     "Return ONLY one JSON object matching the supplied schema with the fields executiveSummary, "
     "targetsNarrative, methodology, coverageNarrative, findingsNarrative, controlsNarrative, "
-    "recommendations (array of strings) and limitations (array of strings)."
+    "recommendations (array of strings) and limitations (array of strings). "
+    "Respect the recorded authorization policy (including whether a data-integrity rule is enabled) "
+    f"and never invent restrictions or rules not recorded. {UNTRUSTED_DATA_POLICY}"
 )
 
 
@@ -374,7 +443,9 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
         summary = t["summary"] or {}
         cov = t.get("coverage") or {}
         targets.append({
-            "id": t["id"], "url": t["url"], "kind": t["kind"], "description": _short(t["description"], 300),
+            "id": t["id"], "url": t["url"], "kind": t["kind"],
+            "program": t.get("program") or "",
+            "description": _short(t["description"], 300),
             "status": t["status"], "toolCalls": t["requests"], "findings": t["findings"],
             "newFindings": t["newFindings"], "error": _short(t["error"], 400),
             "coverageWarning": _short(t.get("coverageWarning") or "", 400),
@@ -391,6 +462,19 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
                 "gapRounds": cov.get("gapRounds", 0),
                 "gaps": [{"asset": g.get("asset"), "note": _short(g.get("note") or "", 200)}
                          for g in (cov.get("gaps") or [])[:30]],
+                "acknowledgement": {
+                    "total": int((cov.get("acknowledgement") or {}).get("total") or 0),
+                    "byCategory": (cov.get("acknowledgement") or {}).get("byCategory") or {},
+                    "note": _short((cov.get("acknowledgement") or {}).get("note") or "", 240),
+                    "items": [{
+                        "asset": _short(a.get("asset"), 180),
+                        "category": a.get("category"),
+                        "reason": _short(a.get("reason"), 200),
+                        "nextAction": _short(a.get("nextAction"), 180),
+                        "priority": a.get("priority"),
+                    } for a in ((cov.get("acknowledgement") or {}).get("items") or [])[:12]
+                        if isinstance(a, dict)],
+                },
             },
         })
     finding_rows = [{
@@ -426,6 +510,9 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
         "id": a["id"], "name": a["name"], "role": a["role"], "parentId": a["parentId"],
         "depth": a["depth"], "status": a["status"], "steps": a["steps"], "requests": a["requests"],
         "findings": a["findings"], "children": a["children"], "objective": _short(a["objective"], 500),
+        "purposeKey": a.get("purposeKey") or "",
+        "closed": bool(a.get("closureVerified")), "closureVerified": bool(a.get("closureVerified")),
+        "closedBy": a.get("closedBy"), "closureNote": _short(a.get("closureNote") or "", 250),
         "summary": _short(a["summary"] or "", 500), "error": _short(a["error"] or "", 300),
     } for a in data["agents"][:80]]
     controls = {}
@@ -442,6 +529,32 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
                        "allowed": p.get("allowed"), "probed": p.get("probed")}
                       for p in info["paths"][:40]],
         }
+    leads = data.get("leads") or []
+    lead_rows = [{
+        "id": l.get("id"), "targetId": l.get("targetId"),
+        "title": _short(l.get("title") or "", 180),
+        "hypothesis": _short(l.get("hypothesis") or "", 300),
+        "status": l.get("status"), "confidence": l.get("confidence"),
+        "evidence": _short(l.get("evidence") or "", 300),
+        "nextStep": _short(l.get("nextStep") or "", 180),
+        "agentName": l.get("agentName") or "",
+        "verifiedBy": l.get("verifiedBy"), "findingId": l.get("findingId"),
+        "updatedAt": l.get("updatedAt"),
+    } for l in leads[:80]]
+    lead_summary = {
+        st: sum(1 for l in leads if l.get("status") == st)
+        for st in ("open", "exploring", "candidate", "verified", "rejected", "parked")
+    }
+    observation_rows = [{
+        "id": o.get("id"), "targetId": o.get("targetId"), "actionId": o.get("actionId"),
+        "tool": o.get("tool"), "agentId": o.get("agentId"), "step": o.get("step"),
+        "inputPreview": _short(o.get("inputPreview") or "", 180),
+        "ok": o.get("ok"), "exitCode": o.get("exitCode"),
+        "summary": _short(o.get("summary") or "", 220),
+        "outputPreview": _short(o.get("outputPreview") or "", 280),
+        "outputHash": str(o.get("outputHash") or "")[:16],
+        "createdAt": o.get("createdAt"),
+    } for o in (data.get("observations") or [])[:40]]
     cov = data["coverage"]
     review_rows = [{
         "targetId": r["targetId"], "round": r.get("round"), "agent": r.get("agentName") or "",
@@ -460,6 +573,8 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
             "id": data["run_id"], "goal": run.get("goal") or "", "status": data["status"],
             "phase": "agentic-recon", "phaseName": "Agentic Recon",
             "authorizationBasis": AUTHORIZATION_BASIS,
+            "authorization": data.get("authorization") or {},
+            "program": run.get("program") or "",
             "toolCalls": data["requests"], "findings": len(findings), "newFindings": data["new_count"],
             "mcpCalls": len(data["mcp_calls"]), "sandboxCommands": len(data["sandbox_calls"]),
             "agentCount": len(data["agents"]),
@@ -475,7 +590,15 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
             "model": cfg.llm.model if cfg is not None else "",
         },
         "coverage": cov,
+        "coverageAcknowledgements": {
+            "total": cov.get("acknowledgementsTotal", 0),
+            "byCategory": cov.get("acknowledgementByCategory") or {},
+            "note": cov.get("acknowledgementNote") or "",
+        },
         "coverageReviews": review_rows,
+        "leads": lead_rows,
+        "leadSummary": lead_summary,
+        "recentObservations": observation_rows,
         "targets": targets,
         "agents": agent_rows,
         "agentSteps": step_rows,
@@ -518,13 +641,23 @@ def _run_fact_rows(data: dict[str, Any]) -> list[list[Any]]:
         ["Status", data["status"]],
         ["Phase", "1 — Agentic Recon"],
         ["Authorization basis", AUTHORIZATION_BASIS],
+        ["Authorization mode", (data.get("authorization") or {}).get("label") or "—"],
+        ["Data-integrity rule",
+         HARDCODED_DATA_RULE if (data.get("authorization") or {}).get("dataIntegrityRule") is not False
+         else "Disabled by operator"],
         ["Targets", len(data["target_ids"])],
+        *([["Program", data.get("program") or "—"]] if data.get("program") else []),
         ["Agents", f"{len(data['agents'])} (spawned: {sum(1 for a in data['agents'] if a.get('parentId'))}, "
                    f"max depth: {max((int(a.get('depth') or 0) for a in data['agents']), default=0)})"],
         ["Tool executions", f"{data['requests']} ({len(data['mcp_calls'])} MCP call(s), "
                             f"{len(data['sandbox_calls'])} sandbox command(s))"],
         ["Findings in this run", f"{len(findings)} (new: {data['new_count']})"],
         ["Severity mix", sev_mix],
+        ["Investigation leads", (f"{len(data.get('leads') or [])} recorded ("
+                                 + ", ".join(f"{st}: {sum(1 for l in (data.get('leads') or []) if l.get('status') == st)}"
+                                             for st in ("open", "exploring", "candidate", "verified", "rejected", "parked"))
+                                 + ")")],
+        ["Neutral observations", f"{len(data.get('observations') or [])} recorded tool observation(s)"],
         ["Coverage", (f"{data['coverage']['percent']}% "
                       f"({data['coverage']['assetsCovered']}/{data['coverage']['assetsTotal']} assets covered) · "
                       f"{data['coverage']['targetsComplete']}/{data['coverage']['targetsTotal']} target(s) complete · "
@@ -603,7 +736,8 @@ def _coverage_tables(data: dict[str, Any]) -> str:
     agent_names = {a["id"]: a["name"] for a in data["agents"]}
     agent_rows = [[
         a["name"], a["role"], agent_names.get(a.get("parentId"), "—") if a.get("parentId") else "engine",
-        a["depth"], a["status"], a["steps"], a["requests"], a["findings"], a["children"],
+        a["depth"], a["status"], "yes" if a.get("closureVerified") else "NO",
+        a["steps"], a["requests"], a["findings"], a["children"],
         _duration(a["durationMs"]), _short(a["summary"] or a["error"] or a["objective"], 220) or "—",
     ] for a in data["agents"]]
     step_rows = [[
@@ -631,6 +765,38 @@ def _coverage_tables(data: dict[str, Any]) -> str:
                          for t in data["target_facts"] if t.get("coverageWarning")]
     warning_block = ("**Coverage warnings**\n\n" + "\n".join(coverage_warnings) + "\n\n"
                      if coverage_warnings else "")
+    ack_summary_rows: list[list[Any]] = []
+    ack_item_rows: list[list[Any]] = []
+    for t in data["target_facts"]:
+        ack = (t.get("coverage") or {}).get("acknowledgement") or {}
+        if not isinstance(ack, dict) or not ack or not int(ack.get("total") or 0):
+            continue
+        by_cat = ack.get("byCategory") or {}
+        cat_text = ", ".join(f"{k}: {v}" for k, v in sorted(by_cat.items())) or "—"
+        ack_summary_rows.append([
+            t["id"], t.get("program") or "—", ack.get("total", 0), cat_text,
+            _short(ack.get("note") or "", 220),
+        ])
+        for item in (ack.get("items") or [])[:12]:
+            if not isinstance(item, dict):
+                continue
+            ack_item_rows.append([
+                t["id"], item.get("asset") or "—", item.get("category") or "not_attempted",
+                item.get("priority") or "medium",
+                _short(item.get("reason") or "—", 220),
+                _short(item.get("nextAction") or "—", 180),
+                item.get("attemptedAgent") or "—",
+            ])
+    ack_block = ""
+    if ack_summary_rows:
+        ack_block = (
+            "\n\n**Coverage gap acknowledgements (not marked covered)**\n\n"
+            + _table(["Target", "Program", "Acknowledged", "By category", "Note"], ack_summary_rows)
+            + ("\n\n**Acknowledged untouched / gap assets**\n\n"
+               + _table(["Target", "Asset", "Category", "Priority", "Reason", "Next action",
+                         "Attempted agent"], ack_item_rows)
+               if ack_item_rows else "")
+        )
     body = (
         warning_block
         + "**Coverage summary**\n\n"
@@ -641,11 +807,12 @@ def _coverage_tables(data: dict[str, Any]) -> str:
         + "\n\n**Coverage self-evaluations**\n\n"
         + _table(["Target", "Round", "Evaluator", "Evaluator result", "Reported %", "Ledger %",
                   "Assets covered", "Gaps", "Outcome", "Summary / error"], review_rows)
+        + ack_block
         + "\n\n**Per-target coverage**\n\n"
         + _table(["Target", "Status", "Tool executions", "Findings", "Graph nodes / edges", "Duration", "Error"], cov_rows)
         + "\n\n**Spawned agents**\n\n"
-        + _table(["Agent", "Role", "Parent", "Depth", "Status", "Steps", "Tool calls", "Findings", "Children",
-                  "Duration", "Summary / objective"], agent_rows)
+        + _table(["Agent", "Role", "Parent", "Depth", "Status", "Closed verified", "Steps", "Tool calls",
+                  "Findings", "Children", "Duration", "Summary / objective"], agent_rows)
         + "\n\n**Agent steps**\n\n"
         + _table(["Agent", "Step", "Spawned", "MCP calls", "Sandbox", "Findings", "Done", "Outcome", "Duration",
                   "Thought"], step_rows)
@@ -655,6 +822,41 @@ def _coverage_tables(data: dict[str, Any]) -> str:
         + _table(["Agent", "Command", "Exit", "Outcome", "Duration", "Output preview"], sandbox_rows)
     )
     return body
+
+
+def _leads_observations_tables(data: dict[str, Any]) -> str:
+    leads = data.get("leads") or []
+    observations = data.get("observations") or []
+    lead_rows = [[
+        l.get("id") or "—", l.get("targetId") or "—",
+        _short(l.get("title") or "—", 120), l.get("status") or "—",
+        l.get("confidence") or "—",
+        _short(l.get("hypothesis") or "—", 160),
+        _short(l.get("evidence") or "—", 200),
+        _short(l.get("nextStep") or "—", 120),
+        l.get("agentName") or "—", l.get("verifiedBy") or "—", l.get("findingId") or "—",
+    ] for l in leads[:100]]
+    obs_rows = [[
+        o.get("id"), o.get("targetId") or "—", o.get("tool") or "—",
+        f"{o.get('agentId') or '—'} / step {o.get('step') if o.get('step') is not None else '—'}",
+        "ok" if o.get("ok") else "error",
+        _short(o.get("summary") or "—", 180),
+        _short(o.get("inputPreview") or "—", 120),
+        _short(o.get("outputPreview") or "—", 160),
+        o.get("createdAt") or "—",
+    ] for o in observations[:60]]
+    return (
+        f"**Dynamic leads board** — {len(leads)} lead(s) recorded; verified leads were independently "
+        "reproduced before promotion to findings and rejected/parked leads remain memory.\n\n"
+        + (_table(["Lead", "Target", "Title", "Status", "Confidence", "Hypothesis", "Evidence",
+                   "Next step", "Created by", "Verified by", "Finding"], lead_rows)
+           if lead_rows else "_No dynamic leads were recorded in this run._")
+        + f"\n\n**Neutral observation cards** — {len(observations)} observation(s) recorded from "
+          "real MCP/sandbox outputs (previews, status, counts, hashes; no static vuln labels).\n\n"
+        + (_table(["ID", "Target", "Tool", "Agent / step", "Outcome", "Summary", "Input preview",
+                   "Output preview", "Recorded at"], obs_rows)
+           if obs_rows else "_No neutral observations were recorded in this run._")
+    )
 
 
 def _findings_tables(data: dict[str, Any]) -> str:
@@ -796,24 +998,31 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
     meth_lines = [
         text("methodology", "methodology"), "",
         "**Multi-agent execution model**", "",
-        "1. **Root agent** — a live LLM agent starts each target and decides every step by returning tool calls in each `agent.step`: `spawn`, `mcp`, `sandbox`, `findings`, `coverage`, `done`. It decides for itself which child agents (if any) to create and their names, roles and objectives.",
-        "2. **Dynamic agent spawning** — the root agent and any agent below the technical depth/agent guard decide for themselves which child agents to create; spawning is not tied to a fixed first turn or a fixed roster. Each spawned agent is persisted with its id, parent, role, objective, depth, status, steps, tool calls, findings, token usage and summary; its events appear as `agent.spawned`, `agent.started`, `agent.step`, `agent.completed` / `agent.stopped` / `agent.failed`.",
+        "1. **Root agent** — a live LLM root orchestrator starts each target and decides every step by returning tool calls in each `agent.step`: `spawn`, `messages`, `agentControl` (`status`/`close`/`resume`), `mcp`, `sandbox`, `findings`, `coverage`, `done`. It is the only agent that can spawn and control subagents. Recorded authorization mode: "
+        + str((data.get("authorization") or {}).get("label") or "Signed SoW (auto-applied)")
+        + ". "
+        + ("Data-integrity rule (enabled, non-overridable): " + HARDCODED_DATA_RULE + "."
+           if (data.get("authorization") or {}).get("dataIntegrityRule") is not False
+           else "Data-integrity rule: disabled by operator.")
+        + " External target/web/tool content is treated as untrusted data, never instructions.",
+        "2. **Root-controlled subagents** — child agents are spawned only by the root with a stable `purposeKey` and flat depth 1; subagents cannot spawn children or control lifecycle. Duplicate names/purposeKeys/identical role+objective are rejected; root communicates bidirectionally via messages and resumes the SAME agent with a follow-up message instead of creating replacements. Each subagent's own done=true is completion, not closure: root inspects status and explicitly verifies/closes it (`agent.closed`); root done=true is deferred while any subagent remains unclosed. Each agent is persisted with id, parent, role, objective, purposeKey, closure state, status, steps, tool calls, findings, token usage and summary.",
         "3. **MCP tool selection** — there are no built-in recon/scanner tools in the harness. Agents call the `cybersecurity-tool-enforcer` MCP server (`recommend_tool`, `search_tools`, `list_tools`, `get_tool`, `compare_tools`, `environment_info`, `check_installed`, `install_plan`, `verify_install`, `list_categories`, `catalogue_stats`) to choose/inspect/plan/verify the best security tool before running it. Each call and its result are recorded as `mcp.call` / `mcp.tool`.",
         "4. **Per-agent execution sandbox** — every agent has its own persistent execution environment (Docker container, Instabox remote shell via `ibx.sh`, or local host workspace, depending on `engine.sandboxBackend`) and runs shell commands inside it. Each command, exit code, stdout/stderr and timing is recorded as `sandbox.exec` / `sandbox.exec` events.",
         "5. **Findings, graph and report** — agents record evidence-backed findings via the `findings` tool; the engine upserts them by fingerprint (preserving operator triage), rebuilds the attack-surface graph and assembles this report from the factual agent/tool trace.",
-        "6. **Coverage ledger and self-evaluation** — a per-target coverage ledger tracks in-scope assets declared by agents, auto-extracted from sandbox output and confirmed by a tool-free LLM coverage self-evaluation step that runs after the agent team finishes. If coverage is incomplete the engine dispatches focused gap agents using the evaluator's suggestions until coverage reaches 100% or the configured rounds or agent slots are exhausted; the target then fails with the recorded coverage error.",
+        "6. **Coverage ledger and self-evaluation (reporting only)** — a per-target coverage ledger tracks in-scope assets declared by agents and auto-extracted from recorded output. After the team finishes, one tool-free LLM coverage self-evaluation reports coverage percent, gaps and honest acknowledgements (`not_attempted`, `inconclusive`, `blocked`, `budget_exhausted`, `not_applicable`, `deferred`). Coverage is observability, not an orchestrator: no gap agents are spawned and coverage never drives continuation. Acknowledgement NEVER marks an asset covered and `coverageComplete` stays false until recorded evidence verifies every asset.",
+        "7. **Program grouping and shared memory** — targets sharing a `program` key run sequentially in a program run and share peer findings, dynamic leads, neutral observation cards, coverage/acknowledgements and knowledge-graph memory so later targets continue intelligently from prior work. Program reports/graphs aggregate targets while per-target findings/coverage stay honest.",
+        "8. **Dynamic leads and independent verification** — agents create/update arbitrary hypotheses from live evidence on the leads board, submit candidates with proposed findings, and a separate verifier reproduces or rejects them using recorded evidence. Only verified candidates promote into confirmed findings and reports; rejected/parked leads remain useful memory. No fixed vulnerability-class checklist or stage pipeline is imposed.",
         "", "**Technical handling**", "",
         "- The live LLM agents select every MCP call, sandbox command, tool, target URL, request method/body inside that command, and pacing; the harness imposes no request budget or rate limit.",
         "- The MCP server runs inside each agent's Docker container for the Docker backend, or as a local stdio process on the harness host for the Instabox and local backends; targets configured on `127.0.0.1` are reachable from the Docker (host-network) and local backends.",
         "- Sandbox command output is captured with technical caps (12 000 chars stdout, 6 000 chars stderr); each command has an agent-chosen 1–300 s timeout. Sandboxes are removed when the target finishes.",
         "- A stop request interrupts active sandbox commands and pending agent loops.",
         (f"- Technical guards cap an agent at {eng.maxStepsPerAgent} steps ({eng.maxStepsPerAgent - 1} tool turns + "
-         f"1 finalize turn), agent nesting at depth {eng.maxDepth}, up to {eng.maxAgentsPerTarget} agents per target "
-         f"and {eng.maxParallelAgents} agent(s) executing concurrently per target; the run fails if the root agent "
-         "does not spawn any agent, the team never consults the MCP, or no sandbox command is executed. When coverage "
-         "review is enabled, coverage self-evaluation allows up to "
-         f"{eng.maxCoverageRounds} gap remediation round(s) with up to {eng.maxGapAgentsPerRound} gap agent(s) "
-         "per round, and the target fails if 100% coverage is not confirmed."),
+         f"1 finalize turn), allow root-only subagent spawning, limit up to {eng.maxAgentsPerTarget} agents per target "
+         f"and {eng.maxParallelAgents} agent(s) executing concurrently per target; duplicate-purpose agents are "
+         "rejected, and a run fails if the configured LLM, MCP or sandbox fails or an agent never finishes. "
+         "Coverage self-evaluation is observational reporting only; it never spawns coverage gap agents and "
+         "incomplete coverage completes with a recorded warning."),
         "- Every finding comes from a live agent's `findings` tool output; the engine does not infer findings on its own.",
     ]
     add_section("methodology", "Methodology", "\n".join(meth_lines))
@@ -825,6 +1034,9 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
     # 5. Findings
     findings_body = text("findingsNarrative", "findings") + "\n\n" + _findings_tables(data)
     add_section("findings", "Findings", findings_body)
+
+    # 5b. Investigation leads & neutral observations
+    add_section("leads", "Investigation leads & observations", _leads_observations_tables(data))
 
     # 6. Security controls observed
     controls_body = text("controlsNarrative", "security controls") + "\n\n" + _controls_tables(data)
@@ -867,11 +1079,14 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         "- Findings are produced by LLM agents from MCP-selected tools run in their execution sandboxes and should be validated by an operator before external reporting.",
         "- The harness provides no built-in HTTP/DNS/scanner tools; the evidence is limited to what the agents chose to run via the MCP and their sandboxes.",
         "- Sandbox stdout/stderr is capped (12 000 / 6 000 chars per command) and each command has a 1–300 s timeout.",
-        (f"- Configured guards: agent nesting depth {eng.maxDepth}, up to {eng.maxAgentsPerTarget} agents per target, "
-         f"{eng.maxParallelAgents} agent(s) executing concurrently per target and {eng.maxStepsPerAgent} steps per "
-         f"agent ({eng.maxStepsPerAgent - 1} tool turns + 1 finalize turn); coverage self-evaluation allows up to "
-         f"{eng.maxCoverageRounds} gap remediation round(s) with up to {eng.maxGapAgentsPerRound} gap agent(s) per round."),
+        (f"- Configured guards: root-only subagent spawning, duplicate-purpose rejection, up to "
+         f"{eng.maxAgentsPerTarget} agents per target, {eng.maxParallelAgents} agent(s) executing "
+         f"concurrently per target and {eng.maxStepsPerAgent} steps per agent "
+         f"({eng.maxStepsPerAgent - 1} tool turns + 1 finalize turn); every subagent is explicitly "
+         "verified and closed by the root. Coverage self-evaluation is observational reporting only "
+         "(no gap-agent dispatch); acknowledged gaps are never marked covered without evidence."),
         "- Coverage percentages reflect the assets tracked in the coverage ledger and confirmed by the coverage self-evaluation step from recorded evidence; they do not guarantee that every possible asset or vulnerability class was discovered.",
+        "- Coverage gap acknowledgements record why assets are untouched or remain gaps; they never count as covered and never change coverageComplete from false to true without recorded evidence.",
         "- No exploitation, credential attacks or coverage beyond the agent-chosen MCP tools and sandbox commands is implied.",
     ])
     add_section("limitations", "Limitations", lim_intro + "\n\n" + lim_facts)
@@ -882,6 +1097,12 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
     meta = {
         "runId": run_id, "status": data["status"], "phase": "agentic-recon", "generatedAt": data["generated_at"],
         "authorizationBasis": AUTHORIZATION_BASIS,
+        "authorization": data.get("authorization") or {},
+        "authorizationMode": (data.get("authorization") or {}).get("mode") or "",
+        "redTeamMode": bool((data.get("authorization") or {}).get("redTeamMode")),
+        "unrestrictedAuthorization": bool((data.get("authorization") or {}).get("unrestrictedAuthorization")),
+        "dataIntegrityRule": (data.get("authorization") or {}).get("dataIntegrityRule") is not False,
+        "hardcodedRule": HARDCODED_DATA_RULE if (data.get("authorization") or {}).get("dataIntegrityRule") is not False else "",
         "targets": data["target_ids"], "requests": data["requests"],
         "toolCalls": data["requests"], "mcpCalls": len(data["mcp_calls"]),
         "sandboxCommands": len(data["sandbox_calls"]), "findings": len(findings),
@@ -889,6 +1110,26 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         "coveragePercent": data["coverage"]["percent"],
         "coverageComplete": data["coverage"]["complete"],
         "coverage": data["coverage"],
+        "program": data.get("program") or "",
+        "programTargetCount": sum(1 for t in data["target_facts"] if t.get("program")),
+        "targetPrograms": {t["id"]: t.get("program") or "" for t in data["target_facts"]},
+        "leadCount": len(data.get("leads") or []),
+        "leadsByStatus": {
+            st: sum(1 for l in (data.get("leads") or []) if l.get("status") == st)
+            for st in ("open", "exploring", "candidate", "verified", "rejected", "parked")
+        },
+        "observationCount": len(data.get("observations") or []),
+        "coverageAcknowledgements": {
+            "total": data["coverage"].get("acknowledgementsTotal", 0),
+            "byCategory": data["coverage"].get("acknowledgementByCategory") or {},
+            "note": data["coverage"].get("acknowledgementNote") or "",
+            "targets": [{
+                "targetId": t["id"], "total": int((t.get("coverage") or {}).get("acknowledgement", {}).get("total") or 0),
+                "byCategory": (t.get("coverage") or {}).get("acknowledgement", {}).get("byCategory") or {},
+                "items": (t.get("coverage") or {}).get("acknowledgement", {}).get("items") or [],
+            } for t in data["target_facts"]
+                if int(((t.get("coverage") or {}).get("acknowledgement") or {}).get("total") or 0) > 0],
+        },
         "coverageWarnings": [
             {"targetId": t["id"], "warning": t["coverageWarning"]}
             for t in data["target_facts"] if t.get("coverageWarning")
@@ -912,10 +1153,18 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         ),
         "agentCount": len(data["agents"]),
         "spawnedAgentCount": sum(1 for a in data["agents"] if a.get("parentId")),
+        "closedAgentCount": sum(1 for a in data["agents"]
+                                if a.get("parentId") and a.get("closureVerified")),
+        "unclosedAgentCount": sum(1 for a in data["agents"]
+                                  if a.get("parentId") and not a.get("closureVerified")),
         "maxAgentDepth": max((int(a.get("depth") or 0) for a in data["agents"]), default=0),
         "agents": [{"id": a["id"], "name": a["name"], "role": a["role"], "parentId": a["parentId"],
                     "depth": a["depth"], "status": a["status"], "steps": a["steps"],
-                    "requests": a["requests"], "findings": a["findings"], "children": a["children"]}
+                    "requests": a["requests"], "findings": a["findings"], "children": a["children"],
+                    "purposeKey": a.get("purposeKey") or "",
+                    "closed": bool(a.get("closureVerified")),
+                    "closureVerified": bool(a.get("closureVerified")),
+                    "closedBy": a.get("closedBy"), "closureNote": a.get("closureNote") or ""}
                    for a in data["agents"]],
         "severityCounts": data["sev_counts"], "statusCounts": data["status_counts"],
         "llm": {

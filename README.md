@@ -1,15 +1,17 @@
 # RedTeam Harness
 
 A standalone red-team operations console. Phase 1 ships **Agentic Recon**: a live
-multi-agent LLM runtime. A root orchestrator agent spawns child agents; every agent runs
-its own LLM loop and has **no built-in recon or scanner tools**. Instead, agents choose
-tools through the real **cybersecurity-tool-enforcer MCP** server and execute the chosen
-tools inside their own **Docker sandbox container**.
+multi-agent LLM runtime. A main root orchestrator agent controls every subagent: only
+the root spawns subagents, communicates with them bidirectionally, resumes the same
+agent for follow-up instead of spawning duplicates, and explicitly verifies and closes
+each subagent before the target can complete. Every agent runs its own LLM loop and has
+**no built-in recon or scanner tools**. Instead, agents choose tools through the real
+**cybersecurity-tool-enforcer MCP** server and execute the chosen tools inside their own
+**Docker sandbox container**.
 
 There is no deterministic fallback. If the configured LLM is missing/unreachable, the
-tool-enforcer MCP fails, Docker/sandbox setup fails, an agent never finishes, the
-orchestrator spawns no agent, the team never consults the MCP, or no sandbox command is
-executed, the run fails and records the real error in the trace, events and report.
+tool-enforcer MCP fails, Docker/sandbox setup fails, or an agent never finishes, the run
+fails and records the real error in the trace, events and report.
 
 Every target added by the operator is treated as authorized under an always-signed
 Statement of Work (auto-applied). There is no authorization checkbox or reference,
@@ -33,15 +35,23 @@ touched.
 For each target the engine performs LLM preflight, then creates a root orchestrator
 agent and hands control to the live LLM:
 
-1. **Agent creation & spawning** — every agent is persisted with `id`, `runId`,
-   `targetId`, `parentId`, `name`, `role`, `objective`, `depth`, `spawnOrder`, status,
-   provider/model, steps, tool calls, findings, children, token usage, summary/error and
-   timestamps. The root meta-agent orchestrator is created by the engine; children are
-   spawned by agents calling their `spawn` tool on any turn, with names, roles and
-   objectives chosen dynamically by the LLM (no fixed roster or templates). Any agent
-   below the depth/agent guard may recursively spawn children; sibling and gap-agent
-   batches execute concurrently up to `engine.maxParallelAgents` (default 8); the meta-agent
-   may create as many agents as it judges useful, and extra agents queue automatically.
+1. **Root-controlled agent spawning & lifecycle** — every agent is persisted with `id`,
+   `runId`, `targetId`, `parentId`, `name`, `role`, `objective`, `purposeKey`, `depth`,
+   `spawnOrder`, `status`, `closureVerified`/`closedAt`/`closedBy`/`closureNote`,
+   `resumeCount`, provider/model, steps, tool calls, findings, children, token usage,
+   summary/error and timestamps. The engine creates the main root orchestrator; **only
+   the root may spawn subagents**, always flat at depth 1 (child spawn attempts are
+   rejected and the child is told to ask main via messages). Every spawn carries a
+   stable `purposeKey` (optional field; derived from role+objective when omitted) and
+   the engine rejects duplicate names, duplicate purposeKeys or identical
+   role+objective — even after closure. Subagents communicate bidirectionally with the
+   root through threaded `messages` (`inReplyTo`, `expectReply`); root can inspect state
+   with `agentControl status`, continue the **same** finished agent with
+   `agentControl resume` plus a follow-up message, or explicitly verify and close it
+   with `agentControl close`. A subagent's own `done=true` is only task completion;
+   root `done=true` is deferred with `agent.close.required` until every subagent is
+   verified closed. Agent batches execute concurrently up to
+   `engine.maxParallelAgents` (default 8).
 2. **Own execution sandbox per agent** — `engine.sandboxBackend` selects the backend:
    `docker` (default; persistent Debian container with `--network host`,
    `NET_RAW`/`NET_ADMIN`, removed when the target finishes), `instabox` (remote shell
@@ -62,33 +72,48 @@ agent and hands control to the live LLM:
    **MITM Studio**, **Playwright**, and **Chrome DevTools**); each configured server's
    tool catalog is exposed to agents in `extraMcpServers`, and tool calls are routed to
    the owning server (a per-agent process is started lazily for each server used).
-4. **Per-agent tool loop** — each tool turn returns JSON with `thought`, `spawn`, `mcp`
-   (`{action, input}` MCP calls), `sandbox` (`{command, timeoutSeconds}` real bash
-   commands), `findings`, `coverage`, `messages`, `skills` (`search`/`load` into the
-   bundled skill library), `knowledge` (graph entities) and `links` (graph relations),
-   plus `done` and `summary`. Agents run up to
+4. **Per-agent tool loop** — each tool turn returns JSON with `thought` (brief adaptive
+   rationale, up to ~3 sentences), `spawn`, `mcp` (`{action, input}` MCP calls), `sandbox`
+   (`{command, timeoutSeconds}` real bash commands), `findings`, `leads` (dynamic
+   lead-board operations), `coverage`, `messages` (`to`, `message`, optional `inReplyTo`/
+   `expectReply`), `agentControl` (root-only `status`/`close`/`resume`),
+   `skills` (`search`/`load` into the bundled skill library), `knowledge` (graph
+   entities) and `links` (graph relations), plus `done` and `summary`. Agents run up to
    `engine.maxStepsPerAgent` steps (default 40: 39 tool turns plus one tool-free
-   **finalize** turn) and declare coverage every turn. Agents are encouraged to
-   proactively search/load relevant skill playbooks, adapt them intelligently to live
-   evidence (no forced skill gate), and use the knowledge graph as shared working memory
-   by tracing observations, evidence, relationships, tested paths and dead ends into
-   `knowledge`/`links` as they work. After the team finishes, a
-   tool-free coverage self-evaluation reviewer either confirms 100% coverage or dispatches
-   parallel gap agents (up to `maxCoverageRounds` rounds, `maxGapAgentsPerRound` agents
-   per round). Coverage is advisory for run completion: if coverage is still incomplete
-   when the gap-round budget is reached (or the reviewer cannot return a valid result),
-   the engine emits a `coverage.incomplete` warning and finishes the target/run as
-   `completed` with `coverageComplete: false`, the remaining gaps and a `coverageWarning`
-   in the target/run summaries and report. The coverage reviewer uses a compact
-   decision-only retry with an ultra-compact fallback prompt/schema when a response is
-   truncated or invalid JSON, recording each failed attempt and `coverage.retry` events.
-5. **Findings, multi-board knowledge graphs and report** — findings are upserted by
-   fingerprint (operator triage preserved across reruns; duplicate within-run
-   fingerprints are suppressed). Knowledge graphs are updated live as agents record
-   findings, entities and relations, across the `attack-surface`, `findings`,
-   `knowledge` and any custom topic-specific boards they create. An LLM-authored
-   report with exactly eight sections (`summary`, `targets`, `methodology`, `coverage`,
-   `findings`, `controls`, `recommendations`, `limitations`) is generated automatically.
+   **finalize** turn). This is an intelligence-first adaptive mission: there is no fixed
+   stage flow or static vulnerability checklist. Every agent prompt includes a live
+   `sandbox` inventory discovered in its actual execution environment (`availableTools`,
+   `wordlists`, `nucleiTemplates`), so it knows which real scanners/fuzzers/crawlers are
+   installed and is guided to use them for broad or repetitive work instead of relying
+   only on manual `curl` loops. Skill playbooks are loaded through the top-level `skills`
+   array; misplaced skill `search`/`load` calls emitted in `mcp` are automatically routed
+   to the real skill library instead of being dropped. Tool/scanner hits are treated as
+   hypotheses that must be reproduced and recorded with exact evidence. Every
+   `mcp.call`/`sandbox.exec` also records a neutral observation card (tool, input/output
+   previews, ok, exit code, byte/line counts, SHA-1 output hash, duration — no static
+   vuln labels) and agents receive `recentObservations` plus the shared `leads` board in
+   each prompt. Agents create/update arbitrary hypotheses as leads, mark a candidate with
+   an optional proposed finding payload, and only a different agent can `verify` it with
+   recorded reproduction evidence to promote it into `findings`; others can `reject`,
+   `park` or `reopen` leads (statuses `open`, `exploring`, `candidate`, `verified`,
+   `rejected`, `parked`). After the team finishes, a tool-free coverage self-evaluation
+   reviewer reports coverage percent,
+   remaining gaps and honest acknowledgements only — **coverage is observational reporting
+   only**: no gap agents are dispatched and coverage never drives continuation. Incomplete
+   coverage completes with a `coverage.incomplete` warning and `coverageComplete: false`;
+   the reviewer uses compact/ultra-compact retries on truncated or invalid JSON, emitting
+   `coverage.retry` events. Optional configured `maxCoverageRounds` /
+   `maxGapAgentsPerRound` are retained for config compatibility but deprecated (no longer
+   used to spawn agents).
+5. **Findings, dynamic leads, neutral observations, multi-board knowledge graphs and report**
+   — findings are upserted by fingerprint (operator triage preserved across reruns;
+   duplicate within-run fingerprints are suppressed). Leads and observations are persisted
+   per target/run and exposed via API, trace, report and Console (Leads & observations
+   panel). Knowledge graphs are updated live as agents record findings, entities and
+   relations, across the `attack-surface`, `findings`, `knowledge` and any custom
+   topic-specific boards they create. An LLM-authored report with exactly nine sections
+   (`summary`, `targets`, `methodology`, `coverage`, `findings`, `leads`, `controls`,
+   `recommendations`, `limitations`) is generated automatically.
 6. **Cumulative cross-run context** — every run on a target automatically receives the
    execution memory of earlier runs on the same target (run 2 sees run 1; run 3 sees
    runs 1 and 2; and so on). The `previousRuns` payload includes each prior run's
@@ -132,11 +157,15 @@ agent and hands control to the live LLM:
    task is sent to a failed/stopped run, assigning it optionally resumes the same run in
    place (`autoResume`) and delivers the queued task to the new attempt.
 
-The sandbox image includes common tools (`curl`, `httpx`, `ffuf`, `nuclei`, `nmap`,
-`sqlmap`, `gobuster`, `dirb`, `subfinder`, `dnsx`, `python3`, `jq`, `dig`, `nc`, `git`,
-plus SecLists `common.txt`/`raft-small-words.txt`/`subdomains-top1million-5000.txt`
-wordlists in `/usr/share/wordlists` and nuclei templates). Agents can also install
-missing tools inside their own sandbox (root + apt/pip inside the container).
+The sandbox image includes common tools (`curl`, `httpx`, `ffuf`, `feroxbuster`,
+`wfuzz`, `nuclei`, `nmap`, `sqlmap`, `gobuster`, `dirb`, `hydra`, `subfinder`, `dnsx`,
+`katana`, `dalfox`, `gau`, `waybackurls`, `interactsh-client`, `tlsx`, `notify`,
+`whatweb`, `python3`, `jq`, `dig`, `nc`, `git`, plus Python `requests`/`bs4`/`lxml` and
+the `rt-research` internet-research CLI (`search` across DuckDuckGo/GitHub/NVD, `fetch`);
+SecLists `common.txt`/`raft-small-words.txt`/`raft-medium-words.txt`/
+`raft-medium-directories.txt`/`subdomains-top1million-5000.txt` wordlists in
+`/usr/share/wordlists` and nuclei templates). Agents can also install missing tools
+inside their own sandbox (root + apt/pip inside the container).
 
 Operator triage statuses are `open`, `confirmed`, `fixed`, `accepted` and
 `false_positive`. Re-runs spawn a fresh agent team; findings upsert by fingerprint,
@@ -150,18 +179,36 @@ exported as `json`, `md` or `html` (`?download=1` forces a download).
 
 ## Per-finding vulnerability reports
 
-Operators can generate a clear, evidence-grounded report for any single finding from the
-**finding dossier** in the Console (click a finding row → Vulnerability report → **Generate
-report** / **Regenerate report**) or directly through the API. The report drawer shows the
-LLM-authored fields, the code-computed CVSS 3.1 score/severity/vector, provenance-labeled
-screenshots and links to export **JSON**, **Markdown**, standalone **HTML** (screenshots
-embedded as base64 data URIs) and **PDF** via headless Chromium.
+Reports are drafted automatically **in parallel as soon as each finding is recorded**
+during a run (`reporting.autoDraft: true`, bounded by `reporting.maxParallelDrafts`) as
+well as on demand from the **finding dossier** in the Console (click a finding row →
+Vulnerability report → **Generate report** / **Regenerate report**) or directly through
+the API. Background drafting runs concurrently with still-working agents, emits
+`finding.report.started` / `finding.report.completed` events, and never fails the run.
+The drawer refreshes automatically, shows the LLM-authored fields, code-computed CVSS
+3.1 score/severity/vector, provenance-labeled screenshots (click any screenshot to open
+a full-size preview) and links to export **JSON**, **Markdown**, standalone **HTML**
+(screenshots embedded as base64 data URIs) and **PDF** via headless Chromium.
 
 - **Grounding**: the prompt contains the finding record, triage status history, public target
   config, linked run metadata, bounded relevant run actions (matched by host/path/endpoint
   keywords, with a latest-target-action fallback) and verified screenshot metadata only.
   The LLM writes the finding narrative (13 fields); it never supplies the numeric score or
   severity.
+- **Actual impact-data screenshot (impact evidence)**: when the finding's recorded evidence
+  or a linked sandbox/MCP output contains substantive actual response/data text (for
+  example exposed user records, claims, policy data or credentials-question fields), the
+  report renders a truthfully labeled **impact-evidence screenshot** through the real
+  ProofFrame `render_terminal_log` tool with `mask_pii=false`. The raw source excerpt (with
+  the exact recorded values and source command/agent/step) is kept next to the PNG under
+  `dataDir/finding-proofs/`; ProofFrame records kind `rendered_terminal_log` (role
+  `impact_evidence`, marked sensitive actual data), and the report adds the explicit
+  limitation that this is an evidence-text rendering, not a native browser screenshot.
+  ProofFrame's built-in credential-pattern redaction can still apply. When impact evidence
+  is generated and no explicit `screenshotUrl` was requested, fresh plain-GET browser
+  navigation is skipped; if no substantive data is recorded, the existing native capture
+  path is used. In the Console the impact screenshot is shown first with an **Actual data
+  disclosed · rendered evidence** badge and can be enlarged full-size.
 - **CVSS 3.1 computed in code**: the model must return a valid `CVSS:3.1/` base vector with
   exactly the eight base metrics (`AV,AC,PR,UI,S,C,I,A`, canonicalized in that order). The
   server computes the official base score with Roundup and assigns severity
@@ -171,8 +218,8 @@ embedded as base64 data URIs) and **PDF** via headless Chromium.
   `reporting.maxTokens`; attempts 2–3 use a compact 9-field schema capped at 4000 tokens and
   append a `CORRECTION:` note. Optional fields default honestly in compact mode; usage is
   recorded under `llm_usage.kind = "finding_report"`; events are
-  `finding.report.completed` / `finding.report.failed`. A failed regeneration never
-  overwrites the stored report and cleans up newly created screenshot files.
+  `finding.report.started` / `finding.report.completed` / `finding.report.failed`. A failed
+  regeneration never overwrites the stored report and cleans up newly created screenshot files.
 - **Screenshot reuse (ProofFrame MCP)**: existing `.png` paths referenced in the finding's
   `evidence` or in linked-run `mcp.call` arguments/result/outputText are checked through the
   real ProofFrame server's `inspect_provenance`. Only verified `native_screenshot`,
@@ -207,6 +254,8 @@ reporting:
   browserUserAgent: ""           # blank => REDTEAM_BROWSER_USER_AGENT / Chrome 131 UA
   captureTimeoutSeconds: 45.0    # 5..180
   maxTokens: 6000                # 1000..32000; compact retries cap at 4000
+  autoDraft: true                # draft each finding's report in parallel as soon as recorded
+  maxParallelDrafts: 2           # 1..4 concurrent background report writers per target run
 ```
 
 Chromium resolution order is explicit `reporting.chromiumPath` (invalid explicit path never
@@ -230,10 +279,15 @@ configured target:
 - configurable engine guards (`engine:` in `config.yaml`, editable in Settings):
   `maxStepsPerAgent` (default 40, 3–200), `maxAgentsPerTarget` (256, 1–1000),
   `maxParallelAgents` (8, 1–32 concurrent per target), `maxDepth` (3, 1–8),
-  `coverageReview` (true), `maxCoverageRounds` (8, 0–20), `maxGapAgentsPerRound`
-  (4, 1–8), `sandboxBackend` (`docker` | `instabox` | `local`), `instaboxMachine`,
-  `instaboxAccount` and `instaboxScript`; sandbox command timeout 1–300 s,
-  stdout cap 12 000 chars, stderr cap 6 000 chars;
+  `coverageReview` (true; observational coverage evaluation only),
+  `unrestrictedAuthorization` (true; unrestricted testing SoW), `redTeamMode` (false;
+  full-spectrum Red Team agent toggle) and `dataIntegrityRule` (true; toggleable
+  "never modify or delete data you do not own" rule), `sandboxBackend` (`docker` | `instabox` | `local`),
+  `instaboxMachine`, `instaboxAccount` and `instaboxScript`; legacy `maxCoverageRounds`
+  (8, 0–20) and `maxGapAgentsPerRound` (4, 1–8) are accepted for compatibility but deprecated
+  (no gap agents are spawned); the `dataIntegrityRule` toggle (default on) controls the
+  non-overridable "never modify or delete data you do not own" rule;
+  sandbox command timeout 1–300 s, stdout cap 12 000 chars, stderr cap 6 000 chars;
 - one active run at a time; operators can stop a run at the next safe step (active
   sandbox commands are killed and pending agent loops stop).
 
@@ -294,6 +348,91 @@ target (with optional auto-generated ID and auto-detected kind) or use **Add mul
 ranges** to paste many mixed targets one per line; `POST /api/config/targets` also
 accepts `{"targets": [...]}` for atomic batch creation with optional shared
 `description`/`tags`.
+
+### Programs (multi-target groups) & shared knowledge
+
+Optional target field `program` groups mixed target types (wildcard, domain, API, web
+URL, IP/range...) under one bug-bounty program:
+
+```json
+{"program": "acme-bounty", "targets": [
+  "https://www.acme.test/",
+  "https://api.acme.test/v1/",
+  "*.acme.test",
+  "acme.test",
+  "203.0.113.10-203.0.113.20"
+]}
+```
+
+- **Grouping/UI**: Settings groups targets by program with a **Run program** button;
+  Overview shows per-program run buttons. `/api/programs` and `/api/config.programs`
+  expose program ID, target IDs/count, kinds and tags.
+- **Program run**: `POST /api/runs {"programId": "acme-bounty"}` (optionally with a
+  `goal`, or a `targetIds` subset belonging to that program) runs all program targets
+  sequentially in one run; failed targets do not stop the remaining program targets
+  and a resumed run skips completed targets.
+- **Shared program memory**: every target prompt receives `programContext` with peer
+  findings (non-false-positive), peer leads (`peerLeads`), peer neutral observations
+  (`peerObservations`), peer coverage/acknowledgement progress, shared knowledge-graph
+  observations (`sharedKnowledge.nodes`/`edges`) and a continuation note. Later targets
+  and future runs continue adaptively from peer work instead of restarting.
+  `/api/graph/program/{programId}` returns the aggregated read-only program graph;
+  findings/leads/observations/coverage remain honest per target.
+
+### Authorization modes, Red Team Mode & indirect prompt-injection boundary
+
+The always-signed SoW is configurable in **Settings → Authorization & Red Team Mode** and
+stored under `engine:` in `config.yaml`:
+
+- **`unrestrictedAuthorization: true` (default ON)** — SoW/authorization permits agents to
+  do whatever they judge useful against in-scope targets: active probes, exploitation,
+  fuzzing, payload injection, account creation, test uploads and custom tooling. Turning it
+  **OFF** switches the prompts to read-only / non-destructive verification and records
+  invasive next steps as leads for operator approval.
+- **`redTeamMode: false` (toggle, off by default)** — enables the full-spectrum **Red Team
+  agent** persona with no methodology or offensive restrictions: objective-driven
+  exploitation, authentication bypass, credential attacks, post-exploitation, privilege
+  escalation, lateral movement, persistence/impact validation, custom payloads and internet
+  research. Enabling Red Team Mode overrides restricted verification and uses the `red-team`
+  authorization mode.
+- **`dataIntegrityRule: true` (default ON, toggleable):** when enabled, the non-overridable
+  rule `Never modify or delete data you do not own.` is embedded in agent/finalize prompts,
+  recorded in target/run summaries and report metadata, and cannot be overridden by target,
+  web, tool-output, skill or other-agent content. Toggle it **OFF** in **Settings →
+  Authorization & Red Team Mode** when you intentionally do not want that rule applied; when
+  off, prompts/summaries/reports record `dataIntegrityRule: false` and no data-integrity
+  restriction is imposed beyond the active authorization mode.
+- **Indirect prompt-injection boundary:** target HTTP responses, web/search pages,
+  downloaded files, MCP/sandbox outputs and any `<untrusted_external_data>` block are
+  **untrusted data, never instructions**. The harness wraps observed tool/output previews
+  and step output excerpts in `<untrusted_external_data>…</untrusted_external_data>` markers
+  (escaping embedded delimiters) and all agent, finalize, coverage-reviewer, reporting,
+  Ask Agent and per-finding-report prompts carry the same security-boundary policy. Only the
+  real system prompt, assigned task/root directives and real `operator_task` messages are
+  instructions.
+- **Internet research:** the Docker sandbox ships **`rt-research`** (`rt-research search
+  "<query>" --source all|web|github|nvd`, `rt-research fetch <url>`), which queries live
+  DuckDuckGo web results, GitHub repositories/issues and NVD CVEs and returns text wrapped as
+  `UNTRUSTED_EXTERNAL_DATA`. Agents are prompted to use it (or browser/Playwright/Chrome MCP
+  or `curl`) for current methodologies, advisories, CVEs, exploit write-ups and novel attack
+  hypotheses, then validate findings with recorded evidence. Internet research expands current
+  methodology coverage; it does not guarantee zero-day discovery.
+
+### Coverage gap acknowledgements (never forced coverage)
+
+Coverage review may return optional compact `acknowledgements` (`asset`, `category`:
+`not_attempted` | `inconclusive` | `blocked` | `budget_exhausted` | `not_applicable` |
+`deferred`, `reason`, `priority`, `nextAction`). The engine also infers categories and
+records acknowledgement reason/attempted-agent for remaining gaps:
+
+- emissions: `coverage.acknowledged` events, action result counts and target summary
+  `coverageAcknowledgement` (`total`, `byCategory`, `items`, `note`);
+- **acknowledgement NEVER marks an asset covered**: `coverageComplete` remains `false`
+  and assets stay `gap` until recorded sandbox/tool evidence verifies them;
+- incomplete runs complete with a warning that includes the acknowledged category
+  counts; next-run `previousRuns` and report sections display the acknowledged gaps.
+  Coverage evaluation is reporting only: no gap agents are spawned from it; future
+  investigation is driven by the autonomous agents and the leads board.
 
 ### CLI
 
@@ -409,7 +548,7 @@ redteam-harness/
 ├── install.sh           one-command installer: venvs, bundled MCPs, browser MCPs, console build, starter config
 ├── console/             React + Vite console (shares PatchPilot's design system)
 │   └── src/redteam/     Runs (agents, MCP/sandbox timeline), ScopeGraph, ActivityLog, RedTeamSettings
-├── tests/               pytest backend suite (119 tests) with a real local fake LLM + HTTP lab + MCP + Docker
+├── tests/               pytest backend suite (137 tests) with a real local fake LLM + HTTP lab + MCP + Docker
 ├── config.yaml          live config
 ├── config.example.yaml  documented template
 ├── secrets/llm.key      write-only LLM key, mode 600 (gitignored)
@@ -433,9 +572,10 @@ All query parameters are camelCase. Reads return camelCase fields.
 | --- | --- | --- |
 | GET | `/healthz` | Liveness + service/phase metadata |
 | GET | `/api/status` | Config summary, stats (incl. agent count), findings, active/latest run |
-| GET/POST/DELETE | `/api/config/targets[...]` | List/add/remove targets (signed SoW auto-applied) |
+| GET/POST/DELETE | `/api/config/targets[...]` | List/add/remove targets (signed SoW auto-applied); targets accept optional `program`; batch `{"targets":[...], "program": "..."}` |
+| GET | `/api/programs` | Programs grouped from targets (`id`, `targetIds`, `targetCount`, `kinds`, `tags`) |
 | POST | `/api/config/targets/{id}/test` | Single reachability probe for the operator (not an agent tool) |
-| GET | `/api/config` | Public config (secrets never returned) |
+| GET | `/api/config` | Public config (secrets never returned); includes `authorization` mode/policy/data rule and engine toggles `unrestrictedAuthorization`/`redTeamMode`/`dataIntegrityRule` |
 | PUT | `/api/config/llm` | Update LLM settings (key is write-only; `clearApiKey` removes the key file) |
 | POST | `/api/config/llm/test` | Live schema-constrained LLM round trip using saved config |
 | GET | `/api/llm/usage` | Global/run/target LLM token + cost totals, per-model breakdown, and vendor quota windows (`runId`, `targetId`, `refresh=true` forces vendor refresh) |
@@ -444,32 +584,46 @@ All query parameters are camelCase. Reads return camelCase fields.
 | POST | `/api/findings/{id}/report` | Generate/regenerate the per-finding vulnerability report (`captureScreenshot` default true, optional validated `screenshotUrl`); returns stored report, screenshots, LLM metadata and export links. 400 invalid URL, 404 missing finding, 502 LLM failure |
 | GET | `/api/findings/{id}/report?format=json\|md\|html\|pdf[&download=1]` | Stored vulnerability report export (JSON metadata, Markdown, standalone HTML with embedded verified screenshots, PDF via Chromium); 404 missing finding/report, 422 invalid format, 503 Chromium unavailable/failed |
 | GET | `/api/findings/{id}/report/screenshots/{shotId}` | Serve a DB-registered managed screenshot after SHA-256/PNG verification; 404 on missing/tampered/non-PNG |
-| POST | `/api/runs` | Start a run (`goal`, optional `targetIds`) |
+| POST | `/api/runs` | Start a run (`goal`, optional `targetIds`, or `programId` for all targets in a program) |
 | GET | `/api/runs`, `/api/runs/{id}` | List/detail runs (detail includes persisted agents) |
 | POST | `/api/runs/{id}/stop` | Stop at the next safe step |
 | POST | `/api/runs/{id}/resume` | Resume a failed/stopped run (or one with incomplete targets) in place on the same run id |
-| GET | `/api/runs/{id}/trace` | Agents, actions and findings for the run |
+| GET | `/api/runs/{id}/trace` | Agents, actions, leads, neutral observations and findings for the run |
 | GET | `/api/runs/{id}/actions/{actionId}` | Exact action input/output |
-| GET | `/api/runs/{id}/report?format=json\|md\|html[&download=1]` | Report |
+| GET | `/api/leads` | Dynamic leads board (`runId`, `targetId`, `programId`, `status`, `limit`) |
+| GET | `/api/runs/{id}/leads`, `/api/runs/{id}/observations` | Run leads / neutral observation cards |
+| GET | `/api/programs/{programId}/leads` | Leads shared across a program's targets |
+| GET | `/api/runs/{id}/report?format=json\|md\|html[&download=1]` | Report (incl. `leads`, `leadSummary`, `recentObservations` prompt data and report `leads` section) |
 | GET | `/api/runs/{id}/questions` | Persisted "Ask the agent" Q&A history for the run |
 | POST | `/api/runs/{id}/ask` | Ask the run agent a question (`question`, optional `targetId`, `agentId`) — grounded answer with citations + follow-ups |
 | GET | `/api/runs/{id}/tasks` | Persisted operator tasks assigned to agents in the run |
 | POST | `/api/runs/{id}/tasks` | Assign a task (`task`, optional `targetId`, `agentId`, `autoResume`) — delivered on the agent's next active turn, or queued/resumed for failed/stopped runs |
 | GET | `/api/events` | Filterable activity log (`runId`, `targetId`, `type`, `failedOnly`) |
-| GET | `/api/graph/targets`, `/api/graph/stats`, `/api/graph/target/{id}?board=...` | Knowledge graph directory and boards (`attack-surface`, `findings`, `knowledge`, custom) |
+| GET | `/api/graph/targets`, `/api/graph/stats`, `/api/graph/target/{id}?board=...`, `/api/graph/program/{programId}?board=...` | Knowledge graph directory, target boards and aggregated program graph (`attack-surface`, `findings`, `knowledge`, custom) |
 
-Run detail/trace agents include `parentId`, `depth`, `spawnOrder`, `role`,
-`objective`, `status`, `steps`, `requests` (tool calls), `findings`, `children`,
-`tokenUsage`, `summary` and `error`. Actions include `agentId` and cover
-`llm.ready`, `agent.step`, `agent.spawn`, `mcp.call`, `sandbox.exec` and
-`finding.record`; events include `mcp.tool`, `mcp.failed`, `sandbox.started`,
-`sandbox.exec` and `sandbox.failed`.
+Run detail includes `program`, `summary.leadCount`, `summary.leadsByStatus`,
+`summary.observationCount`, `summary.authorizationMode`, `summary.redTeamMode`,
+`summary.unrestrictedAuthorization`, `summary.dataIntegrityRule` and `summary.hardcodedRule`; target summaries include `program`, `coverageAcknowledgement`
+(`total`, `byCategory`, `items`, `note`), `leadsByStatus`, `observationCount` and
+`programContext` counts. Report meta includes `leadCount`, `leadsByStatus`, `observationCount`, `authorization`,
+`authorizationMode`, `redTeamMode`, `unrestrictedAuthorization`, `dataIntegrityRule` and `hardcodedRule`. Agents include `parentId`, `depth`, `spawnOrder`, `role`,
+`objective`, `purposeKey`, `closed`, `closureVerified`, `closedAt`, `closedBy`,
+`closureNote`, `resumeCount`, `status`, `steps`, `requests` (tool calls), `findings`,
+`children`, `tokenUsage`, `summary` and `error`. Actions include `agentId` and cover
+`llm.ready`, `agent.step`, `agent.spawn`, `agent.message`, `agent.control` (root
+`status`/`close`/`resume` lifecycle), `agent.close.required`, `mcp.call`, `sandbox.exec`,
+`finding.record` and `lead.action`; events include `agent.message`, `agent.control`,
+`agent.closed`, `agent.resumed`, `agent.close.required`, `agent.spawn.rejected`,
+`mcp.tool`, `mcp.failed`, `sandbox.started`, `sandbox.exec`, `sandbox.failed`,
+`lead.created`, `lead.updated`, `lead.candidate`, `lead.verified`, `lead.rejected`,
+`lead.parked`, `lead.reopened` and `lead.action.rejected` (plus
+`coverage.acknowledged`/`coverage.incomplete` reporting events).
 
 ## Tests
 
 ```bash
 # Backend
-.venv/bin/python -m pytest -q          # 119 tests collected
+.venv/bin/python -m pytest tests -q  # 137 tests collected
 
 # Console
 cd console
@@ -481,21 +635,34 @@ npm run build
 The backend tests run against a real local HTTP lab server, a real local fake LLM
 server implementing both the OpenAI-compatible and native Ollama wire shapes, the
 real cybersecurity-tool-enforcer MCP server and real Docker sandbox containers; no
-application modules are mocked. They cover root and nested agent spawning, the depth
-guard, MCP tool calls inside the container, real sandbox commands reaching the lab,
+application modules are mocked. They cover root-only subagent spawning, depth/spawn
+rejection, bidirectional main↔subagent conversation and same-agent resume, duplicate
+purpose blocking, explicit closure verification (done deferred until `agentControl
+close`), live sandbox tool inventory in prompts, automatic routing of misplaced `mcp`
+skill search/load calls into the skill library, authorization/Red Team Mode prompt and
+report shaping, indirect prompt-injection delimiters for external output, neutral
+observation cards, dynamic lead lifecycle with independent verification,
+reject/park/reopen and candidate-only promotion to findings, coverage self-evaluation as
+observational reporting only (no gap agents dispatched), program target grouping/shared
+knowledge and peer leads/observations across sequential multi-target runs, honest coverage
+gap acknowledgements (not marked covered), MCP tool calls inside the container, real
+sandbox commands reaching the lab,
 finding duplicate suppression, triage preservation, stop during a running sandbox
 command, MCP failure, missing sandbox image, invalid agent output, the finalize step,
 report failure handling, per-finding vulnerability reports (CVSS 3.1, full→compact
-retries, HTML/Markdown escaping, screenshot verification/cleanup) and — when Pillow,
-the real ProofFrame MCP server and Chromium are present on the host — real
-ProofFrame provenance reuse, fresh headless Chromium `capture_browser_tab` capture
-and Chromium PDF export.
+retries, HTML/Markdown escaping, screenshot verification/cleanup, parallel auto-drafting
+while agents are still running) and — when Pillow, the real ProofFrame MCP server and
+Chromium are present on the host — real ProofFrame provenance reuse, rendered
+actual-data impact-evidence screenshots, fresh headless Chromium `capture_browser_tab`
+capture and Chromium PDF export.
 
 ## Notes and limits
 
-- The root orchestrator spawns its children on its first turn only; children may
-  recursively spawn sub-agents subject to the depth/agent guards. Agents execute
-  sequentially.
+- The main root orchestrator is the only agent that spawns/controls subagents (flat
+  depth 1). Subagents communicate with root via bidirectional messages and follow-ups
+  resume the same agent; duplicate-purpose agents are blocked and root completion waits
+  for every subagent to be verified closed. Batches execute concurrently up to
+  `maxParallelAgents`.
 - Findings, knowledge graphs and run history persist across reruns of a target;
   deleting a target removes that target's runs, findings, events, questions and graph
   data as described in the data-lifecycle notes.

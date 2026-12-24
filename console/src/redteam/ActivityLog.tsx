@@ -14,11 +14,19 @@ const EVENT_TYPES = [
   "context.loaded",
   "target.completed",
   "agent.spawned",
+  "agent.spawn.rejected",
   "agent.started",
   "agent.step",
   "agent.completed",
   "agent.stopped",
   "agent.failed",
+  "agent.message",
+  "agent.control",
+  "agent.control.blocked",
+  "agent.closed",
+  "agent.close.blocked",
+  "agent.close.required",
+  "agent.resumed",
   "llm.ready",
   "llm.failed",
   "mcp.tool",
@@ -30,16 +38,28 @@ const EVENT_TYPES = [
   "probe.failed",
   "finding.recorded",
   "finding.status",
+  "lead.created",
+  "lead.updated",
+  "lead.candidate",
+  "lead.verified",
+  "lead.rejected",
+  "lead.parked",
+  "lead.reopened",
+  "lead.action.rejected",
   "graph.updated",
   "graph.knowledge",
   "graph.link",
   "skill.call",
   "report.generated",
   "coverage.updated",
+  "coverage.acknowledged",
   "coverage.completed",
   "coverage.incomplete",
   "coverage.review",
   "coverage.retry",
+  "finding.report.started",
+  "finding.report.completed",
+  "finding.report.failed",
 ];
 
 function eventColor(type: string): string {
@@ -51,6 +71,11 @@ function eventColor(type: string): string {
   if (type === "coverage.incomplete") return "var(--evt-warn)";
   if (type.startsWith("coverage.")) return "var(--evt-agent)";
   if (type.startsWith("finding.")) return "var(--evt-finding)";
+  if (type.startsWith("lead.")) {
+    if (type === "lead.verified") return "var(--evt-finding)";
+    if (type === "lead.action.rejected") return "var(--evt-warn)";
+    return "var(--evt-graph)";
+  }
   if (type.startsWith("graph.") || type.startsWith("context.")) return "var(--evt-graph)";
   if (type.startsWith("report")) return "var(--evt-report)";
   return "var(--evt-default)";
