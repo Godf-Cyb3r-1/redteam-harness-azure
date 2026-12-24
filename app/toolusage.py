@@ -278,6 +278,19 @@ def summarize_run_tools(run: dict[str, Any], actions: list[dict[str, Any]],
                 bucket["okCount"] += 1
             if agent_name not in bucket["agents"]:
                 bucket["agents"].append(agent_name)
+        elif tool_name == "skill.preload":
+            skill_count += 1
+            skill_id = str(args.get("input") or res.get("id") or "")
+            key = ("preload", skill_id)
+            bucket = skill_map.setdefault(key, {
+                "action": "preload", "input": skill_id, "id": skill_id,
+                "count": 0, "okCount": 0, "agents": [],
+            })
+            bucket["count"] += 1
+            if action.get("ok"):
+                bucket["okCount"] += 1
+            if agent_name not in bucket["agents"]:
+                bucket["agents"].append(agent_name)
 
     def _sorted_buckets(mapping: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         return sorted(mapping.values(), key=lambda x: (-int(x.get("count") or 0), x.get("tool") or ""))

@@ -3221,6 +3221,7 @@ class RunEngine:
         messages_log: list[dict[str, Any]] = []
         inboxes: dict[str, list[dict[str, Any]]] = {}
         agent_tool_hints: dict[str, str] = {}
+        auto_preloaded_recorded: set[str] = set()
         skill_library = SkillLibrary()
         skills_info = {"count": skill_library.count(), "actions": ["search", "load"]}
         loaded_skills: dict[str, list[dict[str, str]]] = {}
@@ -5074,6 +5075,36 @@ class RunEngine:
                             )
                             raise _AgentFailed(msg, agent=agent, phase="agent") from None
                     assert step_result is not None and parsed is not None
+                    if agent["id"] not in auto_preloaded_recorded and isinstance(skills_now, dict):
+                        preloaded_items = skills_now.get("preloaded") or []
+                        if preloaded_items:
+                            auto_preloaded_recorded.add(agent["id"])
+                            for sk_item in preloaded_items[:2]:
+                                sid = str(sk_item.get("id") or "")
+                                if not sid:
+                                    continue
+                                self.db.add_action(
+                                    run_id=run_id, target_id=tid, agent_id=agent["id"],
+                                    tool="skill.preload", category="skill",
+                                    label=f"{agent['name']} · auto-loaded skill {sid}",
+                                    arguments={"agentId": agent["id"], "agentName": agent["name"],
+                                               "agentRole": agent["role"], "step": step_no,
+                                               "action": "preload", "input": sid, "auto": True},
+                                    result={"id": sid, "name": str(sk_item.get("name") or sid),
+                                            "excerpt": str(sk_item.get("excerpt") or "")[:800]},
+                                    output_text=(f"Auto-preloaded relevant skill {sid} into the agent's "
+                                                 "system context for the current objective/evidence.")[:600],
+                                    ok=True,
+                                )
+                            self._event(
+                                run_id, tid, None, "skill.preload",
+                                (f"[{agent['name']}] auto-preloaded relevant skill(s): "
+                                 + ", ".join(str(x.get("id")) for x in preloaded_items[:2]))[:900],
+                                {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                                 "step": step_no,
+                                 "skills": [{"id": str(x.get("id") or ""), "name": str(x.get("name") or "")}
+                                            for x in preloaded_items[:2]]},
+                            )
                     self.db.bump_agent(agent["id"], steps=1)
                     self.db.add_agent_usage(agent["id"], step_result.usage())
                     with lock:
