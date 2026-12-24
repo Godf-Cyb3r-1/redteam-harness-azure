@@ -2169,6 +2169,19 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
     tool_turns = max_steps - 1
     system = _render_system(ROOT_AGENT_SYSTEM if is_root else CHILD_AGENT_SYSTEM,
                             engine_cfg, scope_root, sandbox_kind)
+    if isinstance(skills_info, dict):
+        preloaded_excerpts = skills_info.get("preloaded") or []
+        if preloaded_excerpts:
+            lines = []
+            for item in preloaded_excerpts[:2]:
+                if isinstance(item, dict) and item.get("excerpt"):
+                    lines.append(f"[{item.get('id')}] {item.get('name')}: {str(item.get('excerpt'))[:1100]}")
+            if lines:
+                system += (
+                    "\n\nPRELOADED RELEVANT SKILL EXCERPTS (matched to the current objective and "
+                    "evidence — apply their concrete techniques/tool choices; search/load more exact "
+                    "skills whenever the evidence shifts):\n" + "\n".join(lines)
+                )
     resume_round = int(agent.get("resumeCount") or 0)
     if program_context:
         pc = program_context
@@ -3207,6 +3220,7 @@ class RunEngine:
 
         messages_log: list[dict[str, Any]] = []
         inboxes: dict[str, list[dict[str, Any]]] = {}
+        agent_tool_hints: dict[str, str] = {}
         skill_library = SkillLibrary()
         skills_info = {"count": skill_library.count(), "actions": ["search", "load"]}
         loaded_skills: dict[str, list[dict[str, str]]] = {}
@@ -3307,6 +3321,18 @@ class RunEngine:
                 except Exception:
                     pass
             with lock:
+                bucket = loaded_skills.setdefault(agent["id"], [])
+                if not bucket and preloaded:
+                    for item in preloaded:
+                        if not item.get("id"):
+                            continue
+                        if not any(str(x.get("id")) == str(item["id"]) for x in bucket):
+                            bucket.append({
+                                "id": str(item["id"]),
+                                "name": str(item.get("name") or item["id"]),
+                                "excerpt": str(item.get("excerpt") or "")[:1600],
+                                "auto": True,
+                            })
                 loaded = [dict(item) for item in loaded_skills.get(agent["id"], [])][-3:]
             return {
                 **skills_info,
@@ -4640,6 +4666,7 @@ class RunEngine:
 
         def run_agent(agent: dict[str, Any], parent: dict[str, Any] | None = None) -> dict[str, Any]:
             nonlocal mcp_briefs, extra_mcp_catalog, extra_mcp_schemas
+            agent_tool_hints.pop(str(agent.get("id") or ""), None)
             if should_halt():
                 finish_stopped(agent, 0)
                 raise _AgentStopped()
@@ -4960,16 +4987,44 @@ class RunEngine:
                             max(0, engine_cfg.maxAgentsPerTarget - state["agent_count"])
                             if engine_cfg.maxAgentsPerTarget > 0 else 0)
                         briefs_now = list(mcp_briefs or [])
+                    skills_now = skills_prompt_info(agent, history[-2:])
+                    tool_hint = agent_tool_hints.get(agent["id"])
+                    if not tool_hint:
+                        try:
+                            hint_parts = [str(agent.get("role") or ""), str(agent.get("objective") or "")]
+                            for step_item in history[-1:]:
+                                if isinstance(step_item, dict) and step_item.get("thought"):
+                                    hint_parts.append(str(step_item["thought"])[:300])
+                            for obs_item in observations_digest(4):
+                                hint_parts.append(str(obs_item.get("summary") or "")[:160])
+                            for gap_item in (ledger.prompt_payload(limit=6).get("gaps") or [])[:4]:
+                                hint_parts.append(str(gap_item.get("asset") or ""))
+                            for sk in (skills_now.get("loaded") or [])[:2]:
+                                hint_parts.append(str(sk.get("id") or ""))
+                            hint_query = " ".join(p for p in hint_parts if p).strip()[:700] or "web application security testing"
+                            hint_res = get_agent_mcp().call_tool("recommend_tool", {"input": hint_query})
+                            tool_hint = _mcp_preview("recommend_tool", hint_res, json.dumps(hint_res, ensure_ascii=False, default=str))
+                            if tool_hint:
+                                agent_tool_hints[agent["id"]] = tool_hint
+                        except Exception:
+                            tool_hint = ""
                     system, user = _agent_prompt(
                         agent, target, run_goal, existing, roster, step_no, child_results,
                         history, can_spawn, spawn_slots, parent["name"] if parent else None,
                         briefs_now, engine_cfg, coverage_digest(), ledger.scope_root,
                         agent_sandbox_info, sandbox_kind, inbox_now, recent_now, extra_catalog,
-                        skills_prompt_info(agent, history[-2:]), graph_prompt_info(),
+                        skills_now, graph_prompt_info(),
                         prior_context=prior_context, resume_info=resume_info,
                         program_context=program_context,
                         leads_info=leads_digest(), observations_info=observations_digest(),
                     )
+                    if tool_hint:
+                        system += (
+                            "\n\nDYNAMIC TOOL-ENFORCER SUGGESTION for your current objective/evidence: "
+                            + str(tool_hint)[:500]
+                            + ". Use mcp calls (check_installed/get_tool/install_plan/verify_install) to "
+                              "confirm and apply the right tool dynamically; this is a hint, not a rigid rule."
+                        )
                     step_result = None
                     parsed: dict[str, Any] | None = None
                     last_validation_error: str | None = None
