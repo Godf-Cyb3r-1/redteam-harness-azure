@@ -623,6 +623,17 @@ class KnowledgeGraph:
                    ORDER BY e.id DESC LIMIT 20""",
                 (tid, tid),
             ).fetchall()
+            graph_edges = c.execute(
+                """SELECT e.graph, e.relation, sn.id AS src_id, sn.name AS src_name,
+                          sn.kind AS src_kind, dn.id AS dst_id, dn.name AS dst_name,
+                          dn.kind AS dst_kind
+                   FROM kg_edges e
+                   JOIN kg_nodes sn ON sn.id=e.src_id
+                   JOIN kg_nodes dn ON dn.id=e.dst_id
+                   WHERE sn.target_id=? AND dn.target_id=?
+                   ORDER BY e.id DESC LIMIT 400""",
+                (tid, tid),
+            ).fetchall()
         recent_nodes = []
         for r in rows:
             props = _unjson(r["properties_json"], {})
@@ -645,22 +656,108 @@ class KnowledgeGraph:
                 "relation": r["relation"], "to": r["dst_name"],
                 "note": str(note)[:180] if note else "",
             })
+        node_kind: dict[str, str] = {}
+        node_name: dict[str, str] = {}
+        degree: dict[str, int] = {}
+        out_edges: dict[str, list[dict[str, Any]]] = {}
+        clean_edges: list[dict[str, str]] = []
+        for row in graph_edges:
+            src_id, dst_id = str(row["src_id"]), str(row["dst_id"])
+            src_name, dst_name = str(row["src_name"] or ""), str(row["dst_name"] or "")
+            node_kind[src_id] = str(row["src_kind"] or "entity")
+            node_kind[dst_id] = str(row["dst_kind"] or "entity")
+            node_name[src_id], node_name[dst_id] = src_name, dst_name
+            degree[src_id] = degree.get(src_id, 0) + 1
+            degree[dst_id] = degree.get(dst_id, 0) + 1
+            edge = {"from": src_name, "relation": str(row["relation"] or "related_to"),
+                    "to": dst_name, "graph": str(row["graph"] or "knowledge")}
+            clean_edges.append(edge)
+            out_edges.setdefault(src_id, []).append({"dst": dst_id, "relation": edge["relation"]})
+        hubs = [
+            {"name": node_name.get(nid, nid), "kind": node_kind.get(nid, "entity"), "degree": deg}
+            for nid, deg in sorted(degree.items(), key=lambda kv: (-kv[1], node_name.get(kv[0], kv[0])))[:12]
+        ]
+        # Compact multi-hop chains from the recorded graph (bounded to keep prompt size small).
+        chains: list[dict[str, Any]] = []
+        seen_chains: set[tuple[str, ...]] = set()
+
+        def walk_chain(start_id: str, path_nodes: list[str], path_edges: list[dict[str, str]], depth: int) -> None:
+            if len(chains) >= 18:
+                return
+            if len(path_edges) >= 2:
+                key = tuple(path_edges[i]["from"] + "|" + path_edges[i]["relation"] + "|" + path_edges[i]["to"]
+                            for i in range(len(path_edges)))
+                if key not in seen_chains:
+                    seen_chains.add(key)
+                    chains.append({
+                        "length": len(path_edges),
+                        "nodes": [{"name": node_name.get(nid, nid), "kind": node_kind.get(nid, "entity")}
+                                  for nid in path_nodes],
+                        "edges": [dict(e) for e in path_edges],
+                        "text": " --" + "--> ".join(
+                            f"[{e['relation']}] {e['to']}" for e in path_edges
+                        ),
+                    })
+            if depth <= 0:
+                return
+            for edge in out_edges.get(start_id, [])[:8]:
+                nxt = edge["dst"]
+                if nxt in path_nodes:
+                    continue
+                walk_chain(nxt, path_nodes + [nxt],
+                           path_edges + [{"from": node_name.get(start_id, start_id),
+                                          "relation": edge["relation"],
+                                          "to": node_name.get(nxt, nxt)}],
+                           depth - 1)
+
+        start_candidates = sorted(
+            out_edges.keys(),
+            key=lambda nid: (0 if node_kind.get(nid) in ("target", "host", "asset", "endpoint", "finding", "vulnerability", "insight") else 1,
+                             -degree.get(nid, 0), node_name.get(nid, nid)),
+        )
+        for start_id in start_candidates[:24]:
+            if len(chains) >= 18:
+                break
+            walk_chain(start_id, [start_id], [], 3)
+        mermaid_nodes: dict[str, str] = {}
+        mermaid_lines = ["graph LR"]
+        for edge in clean_edges[:40]:
+            for name, kind in ((edge["from"], "node"), (edge["to"], "node")):
+                if name and name not in mermaid_nodes:
+                    nid = f"n{len(mermaid_nodes)}"
+                    mermaid_nodes[name] = nid
+                    label = re.sub(r'[^A-Za-z0-9 _./:-]', '', f"{kind}:{name}")[:48].replace('"', "'")
+                    mermaid_lines.append(f'  {nid}["{label}"]')
+            if edge["from"] in mermaid_nodes and edge["to"] in mermaid_nodes:
+                rel = re.sub(r'[^A-Za-z0-9 _./:-]', '', edge["relation"])[:28].replace('"', "'")
+                mermaid_lines.append(f'  {mermaid_nodes[edge["from"]]} -->|"{rel}"| {mermaid_nodes[edge["to"]]}')
+        snapshot = {
+            "nodeCount": int(stored["nodes"]),
+            "edgeCount": int(stored["edges"]),
+            "boards": [{"key": b["key"], "nodes": b.get("nodeCount", 0), "edges": b.get("edgeCount", 0)}
+                       for b in boards],
+            "hubs": hubs,
+            "chains": chains,
+            "mermaid": "\n".join(mermaid_lines[:90]),
+        }
         return {
             "boards": boards,
             "totalStoredNodes": stored["nodes"],
             "totalStoredEdges": stored["edges"],
             "recentNodes": recent_nodes,
             "recentEdges": recent_edges,
+            "snapshot": snapshot,
             "actions": ["knowledge", "links"],
             "hint": (
-                "Make this graph your persistent shared working memory. Trace meaningful observations "
-                "(assets, endpoints, services, ports, technologies, artifacts, credentials-sources, "
-                "techniques, test outcomes, dead ends, insights) into 'knowledge' entities and their "
-                "relations into 'links' as you learn them, with concise note/evidence and source "
-                "provenance. Reuse and extend existing nodes/edges instead of duplicating them. Use "
-                "graph='attack-surface' for target/surface facts, graph='knowledge' for general "
-                "learnings, or any topic-specific graph name (for example 'api', 'cloud', "
-                "'active-directory') to create additional boards."
+                "Make this graph your persistent shared working memory. Inspect snapshot.hubs and "
+                "snapshot.chains to spot multi-hop attack paths and pivot points, then trace meaningful "
+                "observations (assets, endpoints, services, ports, technologies, artifacts, "
+                "credentials-sources, techniques, test outcomes, dead ends, insights) into 'knowledge' "
+                "entities and their relations into 'links' as you learn them, with concise note/evidence "
+                "and source provenance. Reuse and extend existing nodes/edges instead of duplicating "
+                "them and record new links that extend promising chains. Use graph='attack-surface' for "
+                "target/surface facts, graph='knowledge' for general learnings, or any topic-specific "
+                "graph name (for example 'api', 'cloud', 'active-directory') to create additional boards."
             ),
         }
 

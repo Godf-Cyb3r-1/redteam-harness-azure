@@ -1169,7 +1169,7 @@ def test_agent_continues_beyond_old_four_step_budget(lab_server, make_app, fake_
     assert report["meta"]["coverageComplete"] is True
 
 
-def test_coverage_gap_round_dispatches_gap_agent_and_completes(lab_server, make_app, fake_llm):
+def test_coverage_attack_wave_resumes_root_team_and_completes(lab_server, make_app, fake_llm):
     fake_llm.coverage_mode = "gap_once"
     client, app, _ = make_app(config_overrides={"engine": {"sandboxBackend": "local"}})
     add_target(client, lab_server)
@@ -1177,71 +1177,61 @@ def test_coverage_gap_round_dispatches_gap_agent_and_completes(lab_server, make_
     run_id = run["id"]
     assert run["status"] == "completed", (run.get("error"), run.get("summary"))
 
-    agents = {a["name"]: a for a in run["agents"]}
-    gap_names = [n for n in agents if n.startswith("gap-")]
-    assert gap_names == ["gap-r1-1-127-0-0-1"]
-    gap_agent = agents[gap_names[0]]
-    root = agents["orchestrator"]
-    assert gap_agent["parentId"] == root["id"] and gap_agent["depth"] == 1
-    assert gap_agent["role"] == "evaluator-directed gap closer"
-    assert gap_agent["objective"].startswith("Verify 127.0.0.1 using a recorded sandbox probe")
-    assert "[coverage remediation round 1" in gap_agent["objective"]
-    assert gap_agent["status"] == "completed"
-    assert gap_agent["closureVerified"] is True and gap_agent["closedBy"] == "engine:coverage-gap"
-    assert gap_agent["purposeKey"].startswith("coverage-gap-127-0-0-1-")
-    assert gap_agent["purposeKey"].endswith("-r1")
-    assert len(run["agents"]) == 5
-    assert run["summary"]["agentCount"] == 5 and run["summary"]["spawnedAgentCount"] == 4
-    assert run["summary"]["closedAgentCount"] == 4 and run["summary"]["unclosedAgentCount"] == 0
+    # No dedicated gap agents: the same root orchestrator is reopened for the next attack wave.
+    assert [a["name"] for a in run["agents"]] == AGENT_NAMES
+    root = next(a for a in run["agents"] if a["name"] == "orchestrator")
+    assert root["status"] == "completed" and root["closureVerified"] is True
+    assert root["resumeCount"] == 1
     assert fake_llm.coverage_call_count == 2
 
     summary = run["summary"]
     assert summary["coverageComplete"] is True and summary["coveragePercent"] == 100.0
     assert summary["coverage"]["evaluations"] == 2 and summary["coverage"]["gapRounds"] == 1
     assert summary["coverage"]["assetsTotal"] == 1 and summary["coverage"]["assetsCovered"] == 1
+    assert summary["agentCount"] == 4 and summary["spawnedAgentCount"] == 3
 
-    kinds = [c["kind"] for c in fake_llm.calls]
-    assert kinds == ["agent"] * 8 + ["coverage"] + ["agent"] * 2 + ["coverage", "report"]
-    coverage_users = [call_user(c) for c in fake_llm.calls if c["kind"] == "coverage"]
-    assert coverage_users[0]["round"] == 1 and coverage_users[1]["round"] == 2
-    assert coverage_users[0]["coverage"]["complete"] is False
+    calls = fake_llm.calls
+    assert [c["kind"] for c in calls] == ["agent"] * 8 + ["coverage"] + ["agent"] + ["coverage", "report"]
+    wave_call = next(c for c in calls[9:]
+                     if c["kind"] == "agent" and (call_user(c).get("coverageWave") or {}).get("wave") == 1)
+    wave_user = call_user(wave_call)
+    assert wave_user["agent"]["isRoot"] is True
+    assert any(m.get("kind") == "coverage_wave" for m in wave_user["inboxMessages"])
+    assert "COVERAGE ATTACK WAVE 1" in wave_user["coverageWave"]["message"]
+    coverage_users = [call_user(c) for c in calls if c["kind"] == "coverage"]
+    assert [u["round"] for u in coverage_users] == [1, 2]
+    assert coverage_users[0]["coverage"]["gapRounds"] == 0
     assert coverage_users[1]["coverage"]["gapRounds"] == 1
 
     trace = client.get(f"/api/runs/{run_id}/trace").json()
+    spawns = [a for a in trace["actions"] if a["tool"] == "agent.spawn"]
+    assert len(spawns) == 3
+    assert not any(a["arguments"].get("reason") == "coverage-gap" for a in spawns)
+    waves = [a for a in trace["actions"] if a["tool"] == "coverage.wave"]
+    assert len(waves) == 1 and waves[0]["arguments"]["wave"] == 1
+    assert "COVERAGE ATTACK WAVE 1" in waves[0]["arguments"]["directive"]
     reviews = [a for a in trace["actions"] if a["tool"] == "coverage.review"]
-    assert len(reviews) == 2
-    assert reviews[0]["arguments"]["round"] == 1 and reviews[0]["result"]["engineComplete"] is False
-    assert reviews[0]["arguments"]["gaps"][0]["suggestedRole"] == "evaluator-directed gap closer"
-    assert reviews[1]["arguments"]["round"] == 2 and reviews[1]["result"]["engineComplete"] is True
-    assert all(r["agentId"] == root["id"] and r["ok"] for r in reviews)
-    spawns = [a for a in trace["actions"] if a["tool"] == "agent.spawn"
-              and a["arguments"].get("reason") == "coverage-gap"]
-    assert len(spawns) == 1
-    assert spawns[0]["arguments"]["parentName"] == "orchestrator"
-    assert spawns[0]["arguments"]["gapAsset"] == "127.0.0.1"
-    assert spawns[0]["arguments"]["round"] == 1
-    assert spawns[0]["arguments"]["role"] == "evaluator-directed gap closer"
+    assert [r["arguments"]["round"] for r in reviews] == [1, 2]
+    assert [r["result"]["engineComplete"] for r in reviews] == [False, True]
 
     events = run_events(client, run_id)
     types = {e["type"] for e in events}
     assert "coverage.completed" in types and "coverage.updated" in types
-    assert "coverage.round.started" in types
+    assert "coverage.wave.started" in types
     assert "coverage.failed" not in types and "run.completed" in types
     completed = next(e for e in events if e["type"] == "coverage.completed")
     assert completed["payload"]["rounds"] == 2 and completed["payload"]["gapRounds"] == 1
+    wave_event = next(e for e in events if e["type"] == "coverage.wave.started")
+    assert wave_event["payload"]["wave"] == 1 and wave_event["payload"]["gapCount"] == 1
 
     report = client.get(f"/api/runs/{run_id}/report", params={"format": "json"}).json()["report"]
     assert report["meta"]["status"] == "completed"
     assert report["meta"]["coverageComplete"] is True
     assert [r["round"] for r in report["meta"]["coverageReviews"]] == [1, 2]
     assert [r["engineComplete"] for r in report["meta"]["coverageReviews"]] == [False, True]
-    md_text = report["markdown"]
-    assert "**Coverage summary**" in md_text and "**Coverage self-evaluations**" in md_text
-    assert gap_names[0] in md_text
-    assert "evaluator-directed gap closer" in md_text
 
 
-def test_coverage_gap_remediation_runs_multiple_rounds_until_complete(lab_server, make_app, fake_llm):
+def test_coverage_attack_waves_repeat_until_complete(lab_server, make_app, fake_llm):
     fake_llm.coverage_mode = "gap_sequential"
     client, app, _ = make_app(config_overrides={"engine": {"sandboxBackend": "local"}})
     add_target(client, lab_server)
@@ -1249,13 +1239,10 @@ def test_coverage_gap_remediation_runs_multiple_rounds_until_complete(lab_server
     run_id = run["id"]
     assert run["status"] == "completed", (run.get("error"), run.get("summary"))
 
-    agents = {a["name"]: a for a in run["agents"]}
-    gap_names = sorted(n for n in agents if n.startswith("gap-"))
-    assert gap_names == ["gap-r1-1-127-0-0-1", "gap-r2-1-127-0-0-1-8080"]
-    assert agents["gap-r1-1-127-0-0-1"]["role"] == "round-one gap closer"
-    assert agents["gap-r2-1-127-0-0-1-8080"]["role"] == "round-two gap closer"
-    assert all(a["closureVerified"] and a["closedBy"] == "engine:coverage-gap"
-               for a in (agents[n] for n in gap_names))
+    assert [a["name"] for a in run["agents"]] == AGENT_NAMES
+    root = next(a for a in run["agents"] if a["name"] == "orchestrator")
+    assert root["resumeCount"] == 2
+    assert root["status"] == "completed" and root["closureVerified"] is True
     assert fake_llm.coverage_call_count == 3
 
     summary = run["summary"]
@@ -1263,21 +1250,31 @@ def test_coverage_gap_remediation_runs_multiple_rounds_until_complete(lab_server
     assert summary["coverage"]["evaluations"] == 3 and summary["coverage"]["gapRounds"] == 2
     assert summary["coverage"]["assetsTotal"] == 2 and summary["coverage"]["assetsCovered"] == 2
     kinds = [c["kind"] for c in fake_llm.calls]
-    assert kinds == ["agent"] * 8 + ["coverage"] + ["agent"] * 2 + ["coverage"] + ["agent"] * 2 + ["coverage", "report"]
+    assert kinds == ["agent"] * 8 + ["coverage"] + ["agent"] + ["coverage"] + ["agent"] + ["coverage", "report"]
     coverage_users = [call_user(c) for c in fake_llm.calls if c["kind"] == "coverage"]
     assert [u["round"] for u in coverage_users] == [1, 2, 3]
     assert [u["coverage"].get("gapRounds") for u in coverage_users] == [0, 1, 2]
+    wave_rows = [call_user(c) for c in fake_llm.calls
+                 if c["kind"] == "agent" and isinstance(call_user(c).get("coverageWave"), dict)]
+    assert [u["coverageWave"]["wave"] for u in wave_rows] == [1, 2]
 
+    trace = client.get(f"/api/runs/{run_id}/trace").json()
+    assert not any(a["tool"] == "agent.spawn" and a["arguments"].get("reason") == "coverage-gap"
+                   for a in trace["actions"])
+    waves = [a for a in trace["actions"] if a["tool"] == "coverage.wave"]
+    assert [w["arguments"]["wave"] for w in waves] == [1, 2]
     events = run_events(client, run_id)
-    started = [e for e in events if e["type"] == "coverage.round.started"]
-    assert [e["payload"]["gapRound"] for e in started] == [1, 2]
+    started = [e for e in events if e["type"] == "coverage.wave.started"]
+    assert [e["payload"]["wave"] for e in started] == [1, 2]
     completed = next(e for e in events if e["type"] == "coverage.completed")
     assert completed["payload"]["rounds"] == 3 and completed["payload"]["gapRounds"] == 2
 
 
-def test_coverage_incomplete_fails_target_after_gap_round_makes_no_progress(lab_server, make_app, fake_llm):
+def test_coverage_incomplete_fails_target_at_configured_wave_limit(lab_server, make_app, fake_llm):
     fake_llm.coverage_mode = "always_incomplete"
-    client, app, _ = make_app(config_overrides={"engine": {"sandboxBackend": "local"}})
+    client, app, _ = make_app(config_overrides={"engine": {
+        "sandboxBackend": "local", "maxCoverageRounds": 1,
+    }})
     add_target(client, lab_server)
     run = run_and_wait(client, timeout=120.0)
     run_id = run["id"]
@@ -1293,23 +1290,21 @@ def test_coverage_incomplete_fails_target_after_gap_round_makes_no_progress(lab_
     assert target_summary["coverage"]["assetsTotal"] == 1
     assert target_summary["coverage"]["assetsCovered"] == 0
     warning = target_summary["coverageWarning"]
-    assert "made no coverage progress" in warning
-    assert "target is NOT complete" in warning
+    assert "after 1 coverage attack wave(s) and 2 evaluation(s)" in warning
     assert "Acknowledged untouched/gap assets (NOT marked covered): 1 — inconclusive 1." in warning
     assert target_summary["error"] == warning
     ack = target_summary["coverageAcknowledgement"]
     assert ack["total"] == 1 and ack["byCategory"] == {"inconclusive": 1}
-    assert ack["items"][0]["attemptedAgent"].startswith("gap-r1-")
-    gap_names = [a["name"] for a in run["agents"] if a["name"].startswith("gap-r1-")]
-    assert gap_names == ["gap-r1-1-127-0-0-1"]
+    assert "attemptedAgent" not in ack["items"][0]
     assert fake_llm.coverage_call_count == 2
 
+    root = next(a for a in run["agents"] if a["name"] == "orchestrator")
+    assert root["resumeCount"] == 1
+    assert [a["name"] for a in run["agents"]] == AGENT_NAMES
     trace = client.get(f"/api/runs/{run_id}/trace").json()
-    reviews = [a for a in trace["actions"] if a["tool"] == "coverage.review"]
-    assert len(reviews) == 2
-    assert reviews[0]["arguments"]["round"] == 1 and reviews[1]["arguments"]["round"] == 2
-    assert any(a["tool"] == "agent.spawn" and a["arguments"].get("reason") == "coverage-gap"
-               for a in trace["actions"])
+    assert len([a for a in trace["actions"] if a["tool"] == "coverage.wave"]) == 1
+    assert not any(a["tool"] == "agent.spawn" and a["arguments"].get("reason") == "coverage-gap"
+                   for a in trace["actions"])
     events = run_events(client, run_id)
     types = {e["type"] for e in events}
     assert "coverage.incomplete" in types and "run.failed" in types
@@ -1319,14 +1314,13 @@ def test_coverage_incomplete_fails_target_after_gap_round_makes_no_progress(lab_
     assert incomplete_event["payload"]["targetStatus"] == "failed"
     assert incomplete_event["payload"]["rounds"] == 2
     assert incomplete_event["payload"]["gapRounds"] == 1
-    assert "made no coverage progress" in incomplete_event["payload"]["warning"]
+    assert "after 1 coverage attack wave(s)" in incomplete_event["payload"]["warning"]
 
     report = client.get(f"/api/runs/{run_id}/report", params={"format": "json"}).json()["report"]
     assert report["meta"]["status"] == "failed"
     assert report["meta"]["coverageComplete"] is False
     assert report["meta"]["coverageWarnings"] == [{"targetId": "lab", "warning": warning}]
     assert [r["round"] for r in report["meta"]["coverageReviews"]] == [1, 2]
-    assert "made no coverage progress" in report["markdown"]
 
 
 def test_dynamic_leads_observations_and_independent_verification(lab_server, make_app, fake_llm):
@@ -2461,7 +2455,9 @@ def test_sandbox_inventory_parser_and_prompt_injection(lab_server, make_app, fak
     assert isinstance(sandbox["nucleiTemplates"], bool)
     system = next(m["content"] for m in fake_llm.calls[0]["payload"]["messages"]
                   if m["role"] == "system")
-    assert "availableTools" in system and "never put skill search/load calls in 'mcp'" in system
+    assert "availableTools" in system and "never put skill search/load in 'mcp' or 'sandbox'" in system
+    assert "SKILLS:" in system and "Do NOT default to commodity template scanners" in system
+    assert "skills.preloaded" in system and "knowledgeGraph.snapshot" in system
     assert "Every step must write a fresh thought" in system
     assert "Every step must write a fresh thought" in ROOT_AGENT_SYSTEM
     assert "Every step must write a fresh thought" in CHILD_AGENT_SYSTEM

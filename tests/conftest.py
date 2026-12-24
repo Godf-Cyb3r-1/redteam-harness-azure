@@ -294,36 +294,25 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
     base = str(target.get("url") or "http://127.0.0.1/")
     parts = urlsplit(base)
     origin = f"{parts.scheme}://{parts.netloc}"
+    wave_msgs = [m for m in (user.get("inboxMessages") or [])
+                 if isinstance(m, dict) and m.get("kind") == "coverage_wave"]
+    if wave_msgs and is_root and mode == "default":
+        wave_no = int((user.get("coverageWave") or {}).get("wave") or 0)
+        out = _empty_agent_step(
+            f"Coverage attack wave {wave_no}: use observed items and run a deeper scoped probe."
+        )
+        out["mcp"] = [_mcp_call("check_installed", input="curl")]
+        out["sandbox"] = [_sandbox_cmd(
+            f"curl -sS -o /dev/null -w '%{{http_code}}' {origin}/robots.txt", 30)]
+        out.update({"done": True,
+                    "summary": f"Coverage attack wave {wave_no} ran a deeper probe and finished."})
+        return out
     if user.get("finalStep"):
         if mode == "never_done":
             return {"findings": [], "done": False, "summary": ""}
         if mode == "missing_done_finalize":
             return {"summary": "Finalized without an explicit done field.", "findings": []}
         return {"findings": [], "done": True, "summary": "Finalized within the step limit."}
-
-    # Coverage gap-remediation agents dispatched by the engine after incomplete evaluations.
-    if name.startswith("gap-"):
-        coverage = user.get("coverage") or {}
-        tracked = [a for a in (coverage.get("assets") or [])
-                   if isinstance(a, dict) and a.get("asset")]
-        if step == 1:
-            out = _empty_agent_step("Pick a tool with the MCP and verify the assigned gap asset in the sandbox.")
-            out["mcp"] = [_mcp_call("check_installed", input="curl")]
-            out["sandbox"] = [_sandbox_cmd(
-                f"curl -sS -o /dev/null -w '%{{http_code}}' {origin}/robots.txt", 30)]
-            return out
-        out = _empty_agent_step("Gap verification finished with recorded sandbox evidence.")
-        out.update({
-            "done": True,
-            "summary": "Closed the assigned coverage gap using recorded sandbox output.",
-            "coverage": [{
-                "asset": a["asset"],
-                "type": a.get("type") or "host",
-                "status": "covered",
-                "checks": "Sandbox probe output recorded for this asset.",
-            } for a in tracked],
-        })
-        return out
 
     if mode == "message_probe" and is_root:
         if step == 1:
@@ -1155,8 +1144,8 @@ def _fake_coverage(server: Any, user: dict[str, Any]) -> dict[str, Any]:
                 }],
                 "acknowledgements": [{
                     "asset": first, "category": "not_attempted",
-                    "reason": "No gap agent has attempted this asset yet.",
-                    "nextAction": "Dispatch a gap agent in round 1 for this asset.",
+                    "reason": "No autonomous attack wave has attempted this asset yet.",
+                    "nextAction": "Dispatch an attack wave for this asset in round 1.",
                     "priority": "high",
                 }],
                 "summary": "Primary asset gap remains for round 1 remediation.",
@@ -1167,7 +1156,7 @@ def _fake_coverage(server: Any, user: dict[str, Any]) -> dict[str, Any]:
                 "coveragePercent": 50.0,
                 "assets": [
                     {"asset": first, "type": "host", "status": "covered",
-                     "checks": "Round-one gap agent recorded a sandbox probe."},
+                     "checks": "Round-one attack wave recorded a sandbox probe."},
                     {"asset": second, "type": "host", "status": "gap",
                      "checks": "Newly tracked asset needs verification."},
                 ],
@@ -1181,7 +1170,7 @@ def _fake_coverage(server: Any, user: dict[str, Any]) -> dict[str, Any]:
                 "acknowledgements": [{
                     "asset": second, "category": "not_attempted",
                     "reason": "Newly discovered asset not yet attempted.",
-                    "nextAction": "Dispatch a gap agent in round 2 for this asset.",
+                    "nextAction": "Dispatch an attack wave for this asset in round 2.",
                     "priority": "high",
                 }],
                 "summary": "One asset covered in round 1; one new gap remains for round 2.",

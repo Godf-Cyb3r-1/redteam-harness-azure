@@ -91,11 +91,19 @@ agent and hands control to the live LLM:
    consecutive steps. This is an intelligence-first adaptive mission: there is no fixed
    stage flow or static vulnerability checklist. Every agent prompt includes a live
    `sandbox` inventory discovered in its actual execution environment (`availableTools`,
-   `wordlists`, `nucleiTemplates`), so it knows which real scanners/fuzzers/crawlers are
-   installed and is guided to use them for broad or repetitive work instead of relying
-   only on manual `curl` loops. Skill playbooks are loaded through the top-level `skills`
-   array; misplaced skill `search`/`load` calls emitted in `mcp` are automatically routed
-   to the real skill library instead of being dropped. Tool/scanner hits are treated as
+   `wordlists`, `nucleiTemplates`) and the registered MCP/browser/proxy tools. Prompts and
+   payloads push agents to consult **skills first**: `skills.suggested` lists matches for
+   the current objective/observations/leads/gaps and `skills.preloaded` carries excerpts of
+   the top matching playbooks; loaded skill excerpts persist in the prompt so agents can
+   apply concrete techniques rather than improvising. Agents are told to choose tools
+   dynamically per observed hypothesis and **not default to commodity template scanners
+   such as nuclei sweeps/generic wordlist scans** — those are only used when a specific
+   observation justifies them; bespoke probes, source/JS/API/browser review, auth/business-
+   logic testing, custom payloads and chained exploits are preferred. The prompt also
+   includes `knowledgeGraph.snapshot` (boards, hubs, multi-hop chains and Mermaid view) so
+   agents can see and extend graph relationships for in-depth attack chaining. Misplaced
+   skill `search`/`load` calls emitted in `mcp` are automatically routed to the real skill
+   library instead of being dropped. Tool/scanner hits are treated as
    hypotheses that must be reproduced and recorded with exact evidence. Every
    `mcp.call`/`sandbox.exec` also records a neutral observation card (tool, input/output
    previews, ok, exit code, byte/line counts, SHA-1 output hash, duration — no static
@@ -104,17 +112,18 @@ agent and hands control to the live LLM:
    an optional proposed finding payload, and only a different agent can `verify` it with
    recorded reproduction evidence to promote it into `findings`; others can `reject`,
    `park` or `reopen` leads (statuses `open`, `exploring`, `candidate`, `verified`,
-   `rejected`, `parked`). After the team finishes, a tool-free coverage self-evaluation
-   reviewer reports coverage percent, remaining gaps and honest acknowledgements. If gaps
-   remain, the engine **dispatches focused gap-remediation agents** for the remaining assets
-   (full MCP/browser/sandbox tools, depth-1 children controlled and closed by the engine),
-   runs them, and re-evaluates coverage in another round. Rounds continue until 100% coverage
-   is proven, a round makes no coverage progress, `maxCoverageRounds` is reached
-   (`0` = unlimited), or the operator stops. If coverage is still incomplete when gap
-   remediation ends, the target and run are marked **failed** with a `coverage.incomplete`
-   event/error instead of completed. The reviewer uses compact/ultra-compact retries on
-   truncated or invalid JSON, emitting `coverage.retry` events. `maxGapAgentsPerRound`
-   (`0` = one agent for every remaining gap) can cap how many gap agents are dispatched per round.
+   `rejected`, `parked`). After the team finishes, a tool-free coverage self-evaluation reviewer
+   reports coverage percent, remaining gaps and honest acknowledgements. If gaps remain, the
+   engine **resumes the autonomous root team for another deeper attack wave** with a coverage
+   directive containing the observed items, findings, leads, graph snapshot and remaining gaps;
+   the root plans the next set of attacks, consults skills, selects tools for each observed
+   hypothesis and spawns/resumes agents with whatever roles it judges effective. No dedicated
+   gap-agent roles or hardcoded scanner workflow are used. The engine re-evaluates coverage
+   after every wave and repeats until 100% coverage is proven, the configured
+   `maxCoverageRounds` wave cap is reached (`0` = unlimited), or the operator stops. If
+   coverage is still incomplete at a configured cap, the target and run are **failed** with a
+   `coverage.incomplete` error instead of completed. The reviewer uses compact/ultra-compact
+   retries on truncated or invalid JSON, emitting `coverage.retry` events.
 5. **Findings, dynamic leads, neutral observations, multi-board knowledge graphs and report**
    — findings are upserted by fingerprint (operator triage preserved across reruns;
    duplicate within-run fingerprints are suppressed). Leads and observations are persisted
@@ -299,14 +308,14 @@ configured target:
   `maxStepsPerAgent` (default 0 = unlimited, 0–100000), `maxAgentsPerTarget` (0 = unlimited,
   0–100000), `maxParallelAgents` (8, 1–256 concurrent per target), `maxDepth` (0 = unlimited,
   0–1000), `maxSandboxSeconds` (3600, 1–86400 max timeout per sandbox command),
-  `coverageReview` (true; coverage evaluation + gap-remediation rounds),
+  `coverageReview` (true; coverage evaluation + root-team attack waves),
   `unrestrictedAuthorization` (true; unrestricted testing SoW), `redTeamMode` (false;
   full-spectrum Red Team agent toggle) and `dataIntegrityRule` (true; toggleable
   "never modify or delete data you do not own" rule), `sandboxBackend` (`docker` | `instabox` | `local`),
   `instaboxMachine`, `instaboxAccount` and `instaboxScript`; `maxCoverageRounds` (default 0 =
-  unlimited, 0–1000 gap-remediation rounds) and `maxGapAgentsPerRound` (default 0 = one agent
-  per remaining gap, 0–1000); incomplete coverage after gap rounds fails the target/run; the
-  `dataIntegrityRule` toggle (default on) controls the
+  unlimited, 0–1000 coverage attack waves; incomplete coverage at a configured cap fails the
+  target/run); `maxGapAgentsPerRound` remains accepted only for backward config compatibility
+  and is ignored (no dedicated gap agents); the `dataIntegrityRule` toggle (default on) controls the
   non-overridable "never modify or delete data you do not own" rule;
   sandbox stdout cap 12 000 chars, stderr cap 6 000 chars;
 - one active run at a time; operators can stop a run at the next safe step (active
@@ -450,12 +459,13 @@ records acknowledgement reason/attempted-agent for remaining gaps:
   `coverageAcknowledgement` (`total`, `byCategory`, `items`, `note`);
 - **acknowledgement NEVER marks an asset covered**: `coverageComplete` remains `false`
   and assets stay `gap` until recorded sandbox/tool evidence verifies them;
-- incomplete coverage after gap remediation marks the target/run failed with a warning
+- incomplete coverage at a configured wave cap marks the target/run failed with a warning
   that includes the acknowledged category counts; next-run `previousRuns` and report
   sections display the acknowledged gaps;
-- gap-remediation agents are spawned for remaining gaps each round with round-scoped
-  purpose keys and objectives carrying the gap, next action and prior acknowledgement;
-  acknowledgements only record history and never count as covered.
+- each coverage attack wave reopens the same autonomous root team with a
+  `coverage_wave` directive (observed items, leads, graph snapshot and gaps); the root
+  dynamically plans, spawns/resumes agents and updates the graph — acknowledgements only
+  record history and never count as covered.
 
 ### Using Google Gemini free API (OpenAI-compatible endpoint)
 
@@ -700,7 +710,7 @@ skill search/load calls into the skill library, authorization/Red Team Mode prom
 report shaping, indirect prompt-injection delimiters for external output, neutral
 observation cards, dynamic lead lifecycle with independent verification,
 reject/park/reopen and candidate-only promotion to findings, coverage self-evaluation
-with iterative gap-remediation agents and failure on incomplete coverage, program target grouping/shared
+with autonomous root-team attack waves and failure on incomplete coverage, program target grouping/shared
 knowledge and peer leads/observations across sequential multi-target runs, honest coverage
 gap acknowledgements (not marked covered), MCP tool calls inside the container, real
 sandbox commands reaching the lab,
