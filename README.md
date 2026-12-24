@@ -80,7 +80,10 @@ agent and hands control to the live LLM:
    `skills` (`search`/`load` into the bundled skill library), `knowledge` (graph
    entities) and `links` (graph relations), plus `done` and `summary`. Agents run up to
    `engine.maxStepsPerAgent` steps (default 40: 39 tool turns plus one tool-free
-   **finalize** turn). This is an intelligence-first adaptive mission: there is no fixed
+   **finalize** turn). Each step must write a fresh `thought` grounded in the newest
+   observation/result; earlier thoughts are omitted from prompt history (while step summaries
+   and tool outputs remain) so the model does not copy the same reasoning verbatim across
+   consecutive steps. This is an intelligence-first adaptive mission: there is no fixed
    stage flow or static vulnerability checklist. Every agent prompt includes a live
    `sandbox` inventory discovered in its actual execution environment (`availableTools`,
    `wordlists`, `nucleiTemplates`), so it knows which real scanners/fuzzers/crawlers are

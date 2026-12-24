@@ -397,9 +397,10 @@ AGENT_STEP_SCHEMA: dict[str, Any] = {
         "thought": {
             "type": "string",
             "description": (
-                "Brief adaptive reasoning for this step (up to about 3 sentences and 900 "
-                "characters): cite the live observation/signal, your current hypothesis, and "
-                "what you will test next. Do not dump long chain-of-thought; keep the JSON compact."
+                "Fresh adaptive reasoning for THIS step only (up to about 3 sentences and 900 "
+                "characters): cite the newest observation/result, what changed or what remains "
+                "unknown, and the next concrete test. Never copy or repeat a previous step's "
+                "thought wording verbatim; do not dump long chain-of-thought."
             ),
         },
         "spawn": {"type": "array", "items": _SPAWN_ITEM_SCHEMA},
@@ -877,10 +878,16 @@ def _untrusted_block(value: Any) -> str:
 
 
 def _sanitize_step_for_prompt(step: Any) -> Any:
-    """Return a prompt copy of a step with external output fields delimited as data."""
+    """Return a prompt copy of a step with external output fields delimited as data.
+
+    Earlier thoughts are intentionally omitted from prompt history: re-feeding them makes
+    models copy the same reasoning verbatim across steps. The fresh step summary and tool
+    outputs provide the continuity the next step needs.
+    """
     if not isinstance(step, dict):
         return step
     out = copy.deepcopy(step)
+    out.pop("thought", None)
     for group, fields in (("sandbox", ("stdoutExcerpt", "stderrExcerpt", "error")),
                           ("mcp", ("outputExcerpt",))):
         items = out.get(group)
@@ -1988,8 +1995,9 @@ ROOT_AGENT_SYSTEM = (
     "contains your goal, target, current state, roster, openSubagents, inbox messages, available "
     "skills, knowledge graph state, findings and recent steps. Return only one JSON object matching "
     "the required schema. Keep the JSON compact and put only a brief adaptive rationale (up to "
-    "about 3 sentences) in 'thought'. "
-    "The payload may include previousRuns with execution memory from earlier runs on this target; "
+    "about 3 sentences) in 'thought'. Every step must write a fresh thought: never copy or repeat "
+    "the previous step's thought verbatim — state what the latest observation changed and the "
+    "next concrete action. The payload may include previousRuns with execution memory from earlier runs on this target; "
     "use it to build on prior work, gaps and findings instead of starting from scratch. This is an "
     "adaptive, evidence-driven vulnerability-research mission: there is NO fixed stage flow and NO "
     "static checklist. recentObservations are neutral machine measurements from real tool outputs "
@@ -2049,8 +2057,9 @@ CHILD_AGENT_SYSTEM = (
     "name. The JSON payload contains your task, current state, inbox messages, available skills, "
     "knowledge graph state, findings and recent steps. Return only one JSON object matching the "
     "required schema. Keep the JSON compact and put only a brief adaptive rationale (up to "
-    "about 3 sentences) in 'thought'. "
-    "Use previousRuns in the payload as execution memory from earlier runs on this target. Work "
+    "about 3 sentences) in 'thought'. Every step must write a fresh thought: never copy or repeat "
+    "the previous step's thought verbatim — state what the latest observation changed and the "
+    "next concrete action. Use previousRuns in the payload as execution memory from earlier runs on this target. Work "
     "adaptively from live observations and evidence with no fixed stage flow or static checklist: "
     "recentObservations are neutral measurements of real action outputs; interpret anomalies or "
     "changes, form your own hypothesis, test it, and report leads/candidates with evidence or "
@@ -4978,7 +4987,8 @@ class RunEngine:
                              "step": step_no, "warnings": parsed["warnings"]},
                         )
                     step_record: dict[str, Any] = {
-                        "step": step_no, "thought": parsed["thought"][:500], "done": parsed["done"],
+                        "step": step_no, "thought": parsed["thought"][:500],
+                        "summary": str(parsed.get("summary") or "")[:500], "done": parsed["done"],
                         "spawned": [], "mcp": [], "sandbox": [], "findings": [], "leads": [],
                         "messages": parsed["messages"], "skills": [],
                         "knowledge": [], "links": [],

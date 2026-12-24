@@ -2401,7 +2401,12 @@ def test_misplaced_mcp_skill_calls_are_routed_to_skill_library(lab_server, make_
 
 
 def test_sandbox_inventory_parser_and_prompt_injection(lab_server, make_app, fake_llm):
-    from app.engine import _parse_sandbox_inventory
+    from app.engine import (
+        CHILD_AGENT_SYSTEM,
+        ROOT_AGENT_SYSTEM,
+        _parse_sandbox_inventory,
+        _sanitize_step_for_prompt,
+    )
     inv = _parse_sandbox_inventory(
         "nuclei\nffuf\ncurl\n---wordlists---\ncommon.txt\nraft-medium-directories.txt\n"
         "---nuclei-templates---\nyes\n"
@@ -2431,6 +2436,20 @@ def test_sandbox_inventory_parser_and_prompt_injection(lab_server, make_app, fak
     system = next(m["content"] for m in fake_llm.calls[0]["payload"]["messages"]
                   if m["role"] == "system")
     assert "availableTools" in system and "never put skill search/load calls in 'mcp'" in system
+    assert "Every step must write a fresh thought" in system
+    assert "Every step must write a fresh thought" in ROOT_AGENT_SYSTEM
+    assert "Every step must write a fresh thought" in CHILD_AGENT_SYSTEM
+    sanitized = _sanitize_step_for_prompt({
+        "step": 1, "thought": "same old thought", "summary": "Did a concrete step",
+        "done": False,
+        "sandbox": [{"command": "id", "stdoutExcerpt": "uid=0"}],
+        "mcp": [{"outputExcerpt": "mcp result"}],
+    })
+    assert "thought" not in sanitized
+    assert sanitized["summary"] == "Did a concrete step"
+    assert sanitized["sandbox"][0]["stdoutExcerpt"].startswith("<untrusted_external_data>")
+    assert sanitized["sandbox"][0]["stdoutExcerpt"].endswith("</untrusted_external_data>")
+    assert sanitized["mcp"][0]["outputExcerpt"].startswith("<untrusted_external_data>")
 
 
 def test_operator_task_can_be_injected_live_and_agent_executes_it(lab_server, make_app, fake_llm):
