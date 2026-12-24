@@ -86,7 +86,7 @@ def test_full_agentic_multi_agent_run(lab_server, make_app, fake_llm):
     assert run["newFindings"] == len(EXPECTED_FPS)
 
     summary = run["summary"]
-    assert summary["phaseName"] == "Agentic Recon"
+    assert summary["phaseName"] == "Agentic Red Team"
     assert summary["reportAvailable"] is True
     assert summary["completedTargets"] == 1 and summary["failedTargets"] == 0 and summary["stoppedTargets"] == 0
     assert summary["agentCount"] == 4 and summary["spawnedAgentCount"] == 3
@@ -170,7 +170,7 @@ def test_full_agentic_multi_agent_run(lab_server, make_app, fake_llm):
     assert "install_tool" not in mcp_names
     assert users[1]["agent"]["name"] == "surface-mapper"
     assert users[1]["agent"]["parentName"] == "orchestrator" and users[1]["agent"]["depth"] == 1
-    assert users[1]["canSpawn"] is False
+    assert users[1]["canSpawn"] is True
     # Sequential maxParallelAgents=1 batch order: surface-mapper x2, exposure-prober x2, admin-prober x2.
     assert users[3]["agent"]["name"] == "exposure-prober"
     assert users[5]["agent"]["name"] == "admin-prober"
@@ -392,7 +392,7 @@ def test_full_agentic_multi_agent_run(lab_server, make_app, fake_llm):
     assert "deterministic-engine" not in json.dumps(payload)
     assert "passive" not in md_text.lower()
     meta = report["meta"]
-    assert meta["runId"] == run_id and meta["status"] == "completed" and meta["phase"] == "agentic-recon"
+    assert meta["runId"] == run_id and meta["status"] == "completed" and meta["phase"] == "agentic-redteam"
     assert meta["authorizationBasis"] == "Signed SoW (auto-applied)"
     assert meta["requests"] == 5 and meta["toolCalls"] == 5
     assert meta["mcpCalls"] == 3 and meta["sandboxCommands"] == 2
@@ -983,38 +983,43 @@ def test_agent_never_done_fails_after_max_steps(lab_server, make_app, fake_llm):
     assert report["meta"]["status"] == "failed" and report["meta"]["narrativeGenerated"] is True
 
 
-def test_subagent_spawn_is_rejected_and_only_root_controls_subagents(lab_server, make_app, fake_llm):
+def test_subagents_can_delegate_recursively_and_close_their_own_children(lab_server, make_app, fake_llm):
     fake_llm.httpd.agent_mode = "spawn_chain"
     client, app, _ = make_app()
     add_target(client, lab_server)
     run = run_and_wait(client)
     run_id = run["id"]
     assert run["status"] == "completed", run
-    assert run["requests"] == 2 and run["summary"]["mcpCalls"] == 1 and run["summary"]["sandboxCommands"] == 1
+    assert run["requests"] == 4 and run["summary"]["mcpCalls"] == 2 and run["summary"]["sandboxCommands"] == 2
     assert run["findings"] == 5
-    assert [a["name"] for a in run["agents"]] == ["orchestrator", "chain-worker-1"]
-    assert [a["depth"] for a in run["agents"]] == [0, 1]
-    worker = run["agents"][1]
-    assert worker["parentId"] == run["agents"][0]["id"]
-    assert worker["purposeKey"] == "shadow-delegation-check"
-    assert worker["closureVerified"] is True and worker["closedBy"] == run["agents"][0]["id"]
-    assert run["summary"]["maxAgentDepth"] == 1
-    assert run["summary"]["spawnedAgentCount"] == 1
-    assert run["summary"]["closedAgentCount"] == 1 and run["summary"]["unclosedAgentCount"] == 0
+    agents = run["agents"]
+    assert [a["name"] for a in agents] == ["orchestrator", "chain-worker-1", "chain-worker-2"]
+    assert [a["depth"] for a in agents] == [0, 1, 2]
+    root, worker1, worker2 = agents
+    assert worker1["parentId"] == root["id"]
+    assert worker1["purposeKey"] == "recursive-root-child"
+    assert worker1["closureVerified"] is True and worker1["closedBy"] == root["id"]
+    assert worker2["parentId"] == worker1["id"]
+    assert worker2["purposeKey"] == "chain-nested-probe"
+    assert worker2["closureVerified"] is True and worker2["closedBy"] == worker1["id"]
+    assert run["summary"]["maxAgentDepth"] == 2
+    assert run["summary"]["spawnedAgentCount"] == 2
+    assert run["summary"]["closedAgentCount"] == 2 and run["summary"]["unclosedAgentCount"] == 0
     trace = client.get(f"/api/runs/{run_id}/trace").json()
     spawns = [a for a in trace["actions"] if a["tool"] == "agent.spawn"]
-    assert len(spawns) == 2
-    assert sum(1 for s in spawns if s["ok"]) == 1
-    rejected = [s for s in spawns if not s["ok"]]
-    assert len(rejected) == 1
-    assert "Only the main root agent controls subagents" in rejected[0]["error"]
-    assert rejected[0]["arguments"]["parentName"] == "chain-worker-1"
-    assert rejected[0]["arguments"]["name"] == "chain-worker-2"
-    assert [c["kind"] for c in fake_llm.calls] == ["agent"] * 4 + ["coverage", "report"]
+    assert len(spawns) == 2 and all(s["ok"] for s in spawns)
+    parents = {s["arguments"]["name"]: s["arguments"]["parentName"] for s in spawns}
+    assert parents == {"chain-worker-1": "orchestrator", "chain-worker-2": "chain-worker-1"}
+    controls = [a for a in trace["actions"] if a["tool"] == "agent.control"]
+    assert any(c["arguments"]["agentName"] == "chain-worker-1"
+               and c["arguments"]["action"] == "close"
+               and c["arguments"]["target"] == "chain-worker-2"
+               and c["ok"] for c in controls)
+    assert [c["kind"] for c in fake_llm.calls] == ["agent"] * 5 + ["coverage", "report"]
     report = client.get(f"/api/runs/{run_id}/report").json()["report"]
     assert report["meta"]["status"] == "completed"
-    assert report["meta"]["agentCount"] == 2 and report["meta"]["maxAgentDepth"] == 1
-    assert report["meta"]["closedAgentCount"] == 1 and report["meta"]["unclosedAgentCount"] == 0
+    assert report["meta"]["agentCount"] == 3 and report["meta"]["maxAgentDepth"] == 2
+    assert report["meta"]["closedAgentCount"] == 2 and report["meta"]["unclosedAgentCount"] == 0
 
 
 @pytest.mark.parametrize(
@@ -1097,7 +1102,7 @@ def test_opencode_go_provider_uses_openai_compatible_endpoint(lab_server, make_a
     last = fake_llm.calls[-1]
     assert last["kind"] == "test" and last["path"] == "/v1/chat/completions"
     assert last["headers"]["authorization"] == f"Bearer {SECRET}"
-    assert last["headers"]["user-agent"] == "RedTeamHarness/0.1 (agentic-recon)"
+    assert last["headers"]["user-agent"] == "RedTeamHarness/0.1 (agentic-redteam)"
     assert last["headers"]["x-opencode-session"].startswith("rt-")
 
 
@@ -1661,14 +1666,19 @@ def test_spawned_children_start_immediately_while_parent_runs_tools(lab_server, 
         assert worker_step_idx < parent_exec_idx
 
 
-def test_sandbox_timeout_values_are_clamped():
+def test_sandbox_timeout_values_are_clamped_by_configured_ceiling():
     from app.engine import MAX_SANDBOX_SECONDS, _validate_sandbox_commands
+    assert MAX_SANDBOX_SECONDS == 86400
     out = _validate_sandbox_commands([
         {"command": "echo ok", "timeoutSeconds": 999},
         {"command": "echo ok", "timeoutSeconds": 0},
         {"command": "echo ok", "timeoutSeconds": "not-a-number"},
-    ])
-    assert [c["timeoutSeconds"] for c in out] == [MAX_SANDBOX_SECONDS, 1, 60]
+    ], max_seconds=300)
+    assert [c["timeoutSeconds"] for c in out] == [300, 1, 60]
+    out_cfg = _validate_sandbox_commands([
+        {"command": "echo ok", "timeoutSeconds": 9999},
+    ], max_seconds=7200)
+    assert [c["timeoutSeconds"] for c in out_cfg] == [7200]
 
 
 def test_local_sandbox_backend_runs_on_host(lab_server, make_app, fake_llm):
@@ -1831,19 +1841,15 @@ def test_root_controls_subagents_bidirectionally_and_resumes_same_agent(lab_serv
     assert [a["arguments"]["name"] for a in spawns if a["ok"]] == ["dialog-worker"]
     rejected_spawns = {a["arguments"]["name"]: a for a in spawns if not a["ok"]}
     assert set(rejected_spawns) == {
-        "dialog-worker-2", "dialog-worker-replacement", "rogue-child",
+        "dialog-worker-2", "dialog-worker-replacement",
     }
     assert "Duplicate-purpose spawn rejected" in rejected_spawns["dialog-worker-2"]["error"]
     assert "Duplicate-purpose spawn rejected" in rejected_spawns["dialog-worker-replacement"]["error"]
     assert "closure not verified" in rejected_spawns["dialog-worker-replacement"]["error"]
     assert "resume the same agent" in rejected_spawns["dialog-worker-replacement"]["error"].lower()
-    assert "Only the main root agent controls subagents" in rejected_spawns["rogue-child"]["error"]
 
     controls = [a for a in actions if a["tool"] == "agent.control"]
-    assert len(controls) == 5
-    child_control_attempts = [a for a in controls if a["arguments"]["agentName"] == "dialog-worker"]
-    assert len(child_control_attempts) == 1 and child_control_attempts[0]["ok"] is False
-    assert "Only the main root agent can inspect, close or resume subagents" in child_control_attempts[0]["error"]
+    assert len(controls) == 4
     resumes = [a for a in controls if a["arguments"]["action"] == "resume"]
     assert len(resumes) == 1 and resumes[0]["ok"] is True
     assert resumes[0]["arguments"]["target"] == "dialog-worker"
@@ -1880,7 +1886,7 @@ def test_root_controls_subagents_bidirectionally_and_resumes_same_agent(lab_serv
     events = run_events(client, run_id)
     types = {e["type"] for e in events}
     assert {"agent.message", "agent.control", "agent.resumed", "agent.closed",
-            "agent.spawn.rejected", "agent.control.blocked", "agent.completed",
+            "agent.spawn.rejected", "agent.completed",
             "run.completed"} <= types
     assert [e["type"] for e in events].count("agent.resumed") == 1
     resumed_event = next(e for e in events if e["type"] == "agent.resumed")
@@ -3025,7 +3031,7 @@ def test_opencode_go_client_sends_stable_session_header(fake_llm, tmp_path):
     client.chat_json(system="You are a live agent.", user="{}", schema=schema)
     sessions = [c["headers"].get("x-opencode-session") for c in fake_llm.calls]
     assert len(sessions) == 2 and sessions[0] and sessions[0] == sessions[1]
-    assert all(c["headers"].get("user-agent") == "RedTeamHarness/0.1 (agentic-recon)" for c in fake_llm.calls)
+    assert all(c["headers"].get("user-agent") == "RedTeamHarness/0.1 (agentic-redteam)" for c in fake_llm.calls)
     assert all(c["headers"].get("authorization") == "Bearer oc_test_key_123456" for c in fake_llm.calls)
 
 

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ValidationError
 
-from . import PHASE, PHASE_NAME, __version__
+from . import __version__
 from .ask import AskError, answer_run_question
 from .config import AppConfig, ConfigError, normalize_program_id
 from .db import FINDING_STATUSES, Database
@@ -220,13 +220,15 @@ def create_app(config: AppConfig) -> FastAPI:
     # ------------------------------------------------------------------ service
     @app.get("/api")
     def api_root() -> dict[str, Any]:
-        return {"service": settings.config.name, "version": __version__, "phase": PHASE,
-                "phaseName": PHASE_NAME, "api": "/api/status", "docs": "/docs"}
+        cfg = settings.config
+        return {"service": cfg.name, "version": __version__, "phase": cfg.phase,
+                "phaseName": cfg.phaseName, "api": "/api/status", "docs": "/docs"}
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
-        return {"status": "ok", "service": settings.config.name, "version": __version__,
-                "phase": PHASE, "phaseName": PHASE_NAME}
+        cfg = settings.config
+        return {"status": "ok", "service": cfg.name, "version": __version__,
+                "phase": cfg.phase, "phaseName": cfg.phaseName}
 
     @app.get("/api/status")
     def api_status() -> dict[str, Any]:
@@ -237,8 +239,8 @@ def create_app(config: AppConfig) -> FastAPI:
         active = db.get_active_run()
         latest = db.list_runs(limit=1)
         return {
-            "service": {"name": cfg.name, "version": __version__, "phase": PHASE,
-                        "phaseName": PHASE_NAME},
+            "service": {"name": cfg.name, "version": __version__, "phase": cfg.phase,
+                        "phaseName": cfg.phaseName},
             "config": cfg.public_config(),
             "stats": {
                 "targets": len(cfg.targets), "runs": stats["runs"], "agents": stats["agents"],
@@ -757,8 +759,9 @@ def create_app(config: AppConfig) -> FastAPI:
     def service_root() -> Any:
         if index_file.is_file():
             return FileResponse(index_file)
-        return {"service": settings.config.name, "version": __version__, "phase": PHASE,
-                "phaseName": PHASE_NAME, "api": "/api/status", "docs": "/docs"}
+        cfg = settings.config
+        return {"service": cfg.name, "version": __version__, "phase": cfg.phase,
+                "phaseName": cfg.phaseName, "api": "/api/status", "docs": "/docs"}
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa_fallback(full_path: str) -> Any:

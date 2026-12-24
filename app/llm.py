@@ -478,7 +478,7 @@ def _strict_codex_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return walked
 
 
-CLIENT_USER_AGENT = "RedTeamHarness/0.1 (agentic-recon)"
+CLIENT_USER_AGENT = "RedTeamHarness/0.1 (agentic-redteam)"
 
 
 class LLMClient:

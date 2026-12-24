@@ -195,10 +195,12 @@ def test_engine_config_defaults_and_public_exposure(tmp_path: Path):
     assert engine.unrestrictedAuthorization is True
     assert engine.redTeamMode is False
     assert engine.dataIntegrityRule is True
-    assert engine.maxStepsPerAgent == 40
-    assert engine.maxAgentsPerTarget == 256
+    assert engine.maxStepsPerAgent == 0
+    assert engine.maxAgentsPerTarget == 0
     assert engine.maxParallelAgents == 8
-    assert engine.maxDepth == 3
+    assert engine.maxDepth == 0
+    assert engine.maxSandboxSeconds == 3600
+    assert cfg_phase_defaults() == (2, "Agentic Red Team")
     assert engine.coverageReview is True
     assert engine.maxCoverageRounds == 8
     assert engine.maxGapAgentsPerRound == 4
@@ -248,12 +250,14 @@ def test_engine_config_defaults_and_public_exposure(tmp_path: Path):
 def test_engine_config_is_loaded_and_validated(tmp_path: Path):
     cfg = load_config(write_config(tmp_path, engine={
         "maxStepsPerAgent": 60, "maxAgentsPerTarget": 24, "maxParallelAgents": 6, "maxDepth": 4,
+        "maxSandboxSeconds": 7200,
         "coverageReview": False, "maxCoverageRounds": 3, "maxGapAgentsPerRound": 2,
         "sandboxBackend": "local",
     }))
     assert cfg.engine.maxStepsPerAgent == 60 and cfg.engine.maxAgentsPerTarget == 24
     assert cfg.engine.maxParallelAgents == 6
-    assert cfg.engine.maxDepth == 4 and cfg.engine.coverageReview is False
+    assert cfg.engine.maxDepth == 4 and cfg.engine.maxSandboxSeconds == 7200
+    assert cfg.engine.coverageReview is False
     assert cfg.engine.maxCoverageRounds == 3 and cfg.engine.maxGapAgentsPerRound == 2
     assert cfg.engine.sandboxBackend == "local"
     ibx_cfg = load_config(write_config(tmp_path, engine={
@@ -334,12 +338,14 @@ def test_engine_config_is_loaded_and_validated(tmp_path: Path):
         {"unrestrictedAuthorization": "yes"}, {"unrestrictedAuthorization": 1},
         {"redTeamMode": "true"}, {"redTeamMode": 0},
         {"dataIntegrityRule": "false"}, {"dataIntegrityRule": 0},
-        {"maxStepsPerAgent": 2}, {"maxStepsPerAgent": 201}, {"maxStepsPerAgent": "40"},
+        {"maxStepsPerAgent": -1}, {"maxStepsPerAgent": 100001}, {"maxStepsPerAgent": "40"},
         {"maxStepsPerAgent": True}, {"maxStepsPerAgent": 40.0},
-        {"maxAgentsPerTarget": 0}, {"maxAgentsPerTarget": 1001},
-        {"maxParallelAgents": 0}, {"maxParallelAgents": 33},
+        {"maxAgentsPerTarget": -1}, {"maxAgentsPerTarget": 100001},
+        {"maxParallelAgents": 0}, {"maxParallelAgents": 257},
         {"maxParallelAgents": "4"}, {"maxParallelAgents": False},
-        {"maxDepth": 0}, {"maxDepth": 9},
+        {"maxDepth": -1}, {"maxDepth": 1001},
+        {"maxSandboxSeconds": 0}, {"maxSandboxSeconds": 86401},
+        {"maxSandboxSeconds": True}, {"maxSandboxSeconds": 60.0},
         {"maxCoverageRounds": -1}, {"maxCoverageRounds": 21},
         {"maxGapAgentsPerRound": 0}, {"maxGapAgentsPerRound": 9},
         {"maxGapAgentsPerRound": False},
@@ -599,3 +605,20 @@ def test_program_grouping_normalization_and_public_config(tmp_path: Path):
     assert t.program == "my-program"
     assert t.public_dict()["program"] == "my-program"
     assert AppConfig().programs_public() == []
+
+
+def cfg_phase_defaults() -> tuple[int, str]:
+    from app.config import AppConfig
+    cfg = AppConfig()
+    return cfg.phase, cfg.phaseName
+
+
+def test_engine_limits_accept_unlimited_and_high_ceilings(tmp_path: Path):
+    engine = EngineConfig(maxStepsPerAgent=0, maxAgentsPerTarget=0, maxDepth=0,
+                          maxParallelAgents=256, maxSandboxSeconds=86400)
+    assert engine.maxStepsPerAgent == 0 and engine.maxAgentsPerTarget == 0
+    assert engine.maxDepth == 0 and engine.maxParallelAgents == 256
+    assert engine.maxSandboxSeconds == 86400
+    cfg = load_config(write_config(tmp_path, phase=3, phaseName="Custom Red Team Phase"))
+    public = cfg.public_config()
+    assert public["phase"] == 3 and public["phaseName"] == "Custom Red Team Phase"

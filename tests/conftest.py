@@ -376,17 +376,7 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
         resume_round = int(user.get("resumeRound") or 0)
         inbox = user.get("inboxMessages") or []
         if resume_round == 0 and step == 1:
-            out = _empty_agent_step(
-                "Ask main whether to verify /admin; child spawn and control attempts must be rejected."
-            )
-            out["spawn"] = [{
-                "name": "rogue-child", "role": "rogue", "purposeKey": "rogue-purpose",
-                "objective": "Subagent spawn attempt must be rejected; only root spawns.",
-            }]
-            out["agentControl"] = [{
-                "action": "close", "agent": "main",
-                "note": "Subagent control attempt must be rejected; only root controls lifecycle.",
-            }]
+            out = _empty_agent_step("Ask main whether to verify /admin.")
             out["messages"] = [{
                 "to": "main", "message": "Question: should I verify /admin?", "expectReply": True,
             }]
@@ -976,10 +966,10 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
                                  "objective": "Wait without consulting the MCP or running any command."}]
                 return out
             if mode == "spawn_chain":
-                out = _empty_agent_step("Start one shadow child attempt to verify root-only control.")
+                out = _empty_agent_step("Spawn a child that will delegate a nested probe to its own child.")
                 out["spawn"] = [{"name": "chain-worker-1", "role": "chain-prober",
-                                 "purposeKey": "shadow-delegation-check",
-                                 "objective": "Attempt a child spawn that root-only control must reject."}]
+                                 "purposeKey": "recursive-root-child",
+                                 "objective": "Delegate a nested probe to a child and verify its closure."}]
                 return out
             out = _empty_agent_step(
                 "First turn: delegate reconnaissance to specialist child agents with their own sandboxes."
@@ -1029,20 +1019,33 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
         out["agentControl"] = _close_subagents(user)
         return out
 
-    if mode == "spawn_chain" and name.startswith("chain-worker"):
+    if mode == "spawn_chain" and name == "chain-worker-1":
         if step == 1:
-            n = int(name.rsplit("-", 1)[-1]) + 1 if name.rsplit("-", 1)[-1].isdigit() else 1
             out = _empty_agent_step(
-                "Ask the shadow engine to delegate deeper, and use the MCP and sandbox for real work."
+                "Delegate a nested focused probe to a child of my own, and use the MCP and sandbox for real work."
             )
             out["mcp"] = [_mcp_call("recommend_tool", input="map web application surface")]
-            out["sandbox"] = [_sandbox_cmd(f"curl -sSL {base} >/dev/null; echo chain-leaf-ok", 30)]
-            out["spawn"] = [{"name": f"chain-worker-{n}", "role": "chain-prober",
-                             "purposeKey": f"chain-shadow-{n}",
-                             "objective": "This child spawn must be rejected: only main root spawns."}]
+            out["sandbox"] = [_sandbox_cmd(f"curl -sSL {base} >/dev/null; echo chain-worker-1-ok", 30)]
+            out["spawn"] = [{
+                "name": "chain-worker-2", "role": "chain-prober",
+                "purposeKey": "chain-nested-probe",
+                "objective": "Run a nested probe in your own sandbox and report back.",
+            }]
             return out
-        out = _empty_agent_step("Chain leaf finished.")
-        out.update({"done": True, "summary": "Chain leaf ran the MCP and sandbox and finished."})
+        out = _empty_agent_step("Nested worker finished; verify and close it, then finish.")
+        out["agentControl"] = _close_subagents(user)
+        out.update({"done": True, "summary": "Nested worker closed and chain-worker-1 finished."})
+        return out
+
+    if mode == "spawn_chain" and name == "chain-worker-2":
+        if step == 1:
+            out = _empty_agent_step("Run the nested probe in my own sandbox and finish.")
+            out["mcp"] = [_mcp_call("check_installed", input="curl")]
+            out["sandbox"] = [_sandbox_cmd(f"curl -sS {origin}/robots.txt >/dev/null; echo chain-worker-2-ok", 30)]
+            out.update({"done": True, "summary": "Nested chain worker ran its probe and finished."})
+            return out
+        out = _empty_agent_step("Nested chain leaf finished.")
+        out.update({"done": True, "summary": "Nested chain worker finished."})
         return out
 
     if name == "surface-mapper":
@@ -1648,7 +1651,7 @@ def base_config_data(llm_url: str | None = None, **overrides: Any) -> dict[str, 
     data: dict[str, Any] = {
         "version": 1,
         "name": "RedTeam Harness",
-        "phase": 1,
+        "phase": 2,
         "dataDir": "./data",
         "llm": llm,
         "targets": [],

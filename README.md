@@ -1,11 +1,14 @@
 # RedTeam Harness
 
-A standalone red-team operations console. Phase 1 ships **Agentic Recon**: a live
-multi-agent LLM runtime. A main root orchestrator agent controls every subagent: only
-the root spawns subagents, communicates with them bidirectionally, resumes the same
-agent for follow-up instead of spawning duplicates, and explicitly verifies and closes
-each subagent before the target can complete. Every agent runs its own LLM loop and has
-**no built-in recon or scanner tools**. Instead, agents choose tools through the real
+A standalone full-spectrum red-team operations console. The live multi-agent LLM
+runtime is driven by an autonomous root orchestrator that leads the target team; every
+agent may delegate focused work to its own subagents, communicates bidirectionally with
+its parent and root, resumes the same agent for follow-up instead of spawning
+duplicates, and explicitly verifies and closes its own direct subagents before it can
+complete. Agents operate as full-spectrum offensive security operators (recon through
+exploitation, privilege escalation, lateral movement and impact proof) with **no
+hardcoded step/agent/depth caps by default** (`0 = unlimited`). Every agent runs its own
+LLM loop and has **no built-in recon or scanner tools**. Instead, agents choose tools through the real
 **cybersecurity-tool-enforcer MCP** server and execute the chosen tools inside their own
 **Docker sandbox container**.
 
@@ -27,7 +30,7 @@ touched.
 
 - **Console:** http://127.0.0.1:4291/
 - **API:** http://127.0.0.1:8013/ (OpenAPI docs at `/docs`)
-- **Version:** `0.1.0` · **Phase:** 1 — Agentic Recon
+- **Version:** `0.1.0` · **Phase:** 2 — Agentic Red Team
 - **Sandbox image:** `redteam-harness-sandbox:latest` (built from `sandbox/Dockerfile`)
 
 ## What a run does
@@ -39,19 +42,20 @@ agent and hands control to the live LLM:
    `runId`, `targetId`, `parentId`, `name`, `role`, `objective`, `purposeKey`, `depth`,
    `spawnOrder`, `status`, `closureVerified`/`closedAt`/`closedBy`/`closureNote`,
    `resumeCount`, provider/model, steps, tool calls, findings, children, token usage,
-   summary/error and timestamps. The engine creates the main root orchestrator; **only
-   the root may spawn subagents**, always flat at depth 1 (child spawn attempts are
-   rejected and the child is told to ask main via messages). Every spawn carries a
-   stable `purposeKey` (optional field; derived from role+objective when omitted) and
-   the engine rejects duplicate names, duplicate purposeKeys or identical
-   role+objective — even after closure. Subagents communicate bidirectionally with the
-   root through threaded `messages` (`inReplyTo`, `expectReply`); root can inspect state
-   with `agentControl status`, continue the **same** finished agent with
+   summary/error and timestamps. The engine creates the root orchestrator; **every agent
+   may spawn subagents up to `engine.maxDepth` / `engine.maxAgentsPerTarget`** (default
+   `0 = unlimited`), and each agent controls, verifies and closes its own direct
+   subagents. Every spawn carries a stable `purposeKey` (optional field; derived from
+   role+objective when omitted) and the engine rejects duplicate names, duplicate
+   purposeKeys or identical role+objective — even after closure. Agents communicate
+   bidirectionally through threaded `messages` (`inReplyTo`, `expectReply`; `to='parent'`
+   reaches the immediate parent, `main`/`root` reaches the root); an agent can inspect
+   state with `agentControl status`, continue the **same** finished subagent with
    `agentControl resume` plus a follow-up message, or explicitly verify and close it
-   with `agentControl close`. A subagent's own `done=true` is only task completion;
-   root `done=true` is deferred with `agent.close.required` until every subagent is
-   verified closed. Agent batches execute concurrently up to
-   `engine.maxParallelAgents` (default 8).
+   with `agentControl close`. A subagent's own `done=true` is only task completion:
+   every agent's `done=true` is deferred with `agent.close.required` until its direct
+   subagents are verified closed. Agent batches execute concurrently up to
+   `engine.maxParallelAgents` (default 8, up to 256).
 2. **Own execution sandbox per agent** — `engine.sandboxBackend` selects the backend:
    `docker` (default; persistent Debian container with `--network host`,
    `NET_RAW`/`NET_ADMIN`, removed when the target finishes), `instabox` (remote shell
@@ -76,11 +80,12 @@ agent and hands control to the live LLM:
    rationale, up to ~3 sentences), `spawn`, `mcp` (`{action, input}` MCP calls), `sandbox`
    (`{command, timeoutSeconds}` real bash commands), `findings`, `leads` (dynamic
    lead-board operations), `coverage`, `messages` (`to`, `message`, optional `inReplyTo`/
-   `expectReply`), `agentControl` (root-only `status`/`close`/`resume`),
+   `expectReply`), `agentControl` (`status`/`close`/`resume` on the agent's direct subagents),
    `skills` (`search`/`load` into the bundled skill library), `knowledge` (graph
-   entities) and `links` (graph relations), plus `done` and `summary`. Agents run up to
-   `engine.maxStepsPerAgent` steps (default 40: 39 tool turns plus one tool-free
-   **finalize** turn). Each step must write a fresh `thought` grounded in the newest
+   entities) and `links` (graph relations), plus `done` and `summary`. By default agents
+   have **no fixed step cap** (`engine.maxStepsPerAgent: 0` = unlimited): each agent runs
+   until it sets `done=true` or the operator stops the run. If a finite cap is configured
+   (`> 0`), the last step is a tool-free **finalize** turn. Each step must write a fresh `thought` grounded in the newest
    observation/result; earlier thoughts are omitted from prompt history (while step summaries
    and tool outputs remain) so the model does not copy the same reasoning verbatim across
    consecutive steps. This is an intelligence-first adaptive mission: there is no fixed
@@ -287,9 +292,11 @@ configured target:
 - runs never reject a target for authorization or scope reasons;
 - no request budget or rate limit: the agents choose every MCP call, shell command and
   tool;
-- configurable engine guards (`engine:` in `config.yaml`, editable in Settings):
-  `maxStepsPerAgent` (default 40, 3–200), `maxAgentsPerTarget` (256, 1–1000),
-  `maxParallelAgents` (8, 1–32 concurrent per target), `maxDepth` (3, 1–8),
+- configurable engine guardrails (`engine:` in `config.yaml`, editable in Settings);
+  all limits default to unbounded where possible:
+  `maxStepsPerAgent` (default 0 = unlimited, 0–100000), `maxAgentsPerTarget` (0 = unlimited,
+  0–100000), `maxParallelAgents` (8, 1–256 concurrent per target), `maxDepth` (0 = unlimited,
+  0–1000), `maxSandboxSeconds` (3600, 1–86400 max timeout per sandbox command),
   `coverageReview` (true; observational coverage evaluation only),
   `unrestrictedAuthorization` (true; unrestricted testing SoW), `redTeamMode` (false;
   full-spectrum Red Team agent toggle) and `dataIntegrityRule` (true; toggleable
@@ -298,7 +305,7 @@ configured target:
   (8, 0–20) and `maxGapAgentsPerRound` (4, 1–8) are accepted for compatibility but deprecated
   (no gap agents are spawned); the `dataIntegrityRule` toggle (default on) controls the
   non-overridable "never modify or delete data you do not own" rule;
-  sandbox command timeout 1–300 s, stdout cap 12 000 chars, stderr cap 6 000 chars;
+  sandbox stdout cap 12 000 chars, stderr cap 6 000 chars;
 - one active run at a time; operators can stop a run at the next safe step (active
   sandbox commands are killed and pending agent loops stop).
 
@@ -481,7 +488,7 @@ including OpenRouter's `retry_after_seconds` field in its JSON error body. The d
 ```bash
 .venv/bin/python run.py validate-config -c config.yaml
 .venv/bin/python run.py init-db -c config.yaml
-.venv/bin/python run.py run -c config.yaml --goal "Recon" [--target lab]
+.venv/bin/python run.py run -c config.yaml --goal "Full-spectrum red-team assessment" [--target lab]
 .venv/bin/python run.py serve -c config.yaml --host 127.0.0.1 --port 8013
 ```
 
@@ -680,7 +687,7 @@ npm run build
 The backend tests run against a real local HTTP lab server, a real local fake LLM
 server implementing both the OpenAI-compatible and native Ollama wire shapes, the
 real cybersecurity-tool-enforcer MCP server and real Docker sandbox containers; no
-application modules are mocked. They cover root-only subagent spawning, depth/spawn
+application modules are mocked. They cover recursive subagent spawning/closure, depth/spawn
 rejection, bidirectional main↔subagent conversation and same-agent resume, duplicate
 purpose blocking, explicit closure verification (done deferred until `agentControl
 close`), live sandbox tool inventory in prompts, automatic routing of misplaced `mcp`

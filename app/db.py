@@ -79,7 +79,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   status TEXT NOT NULL,
-  phase TEXT NOT NULL DEFAULT 'agentic-recon',
+  phase TEXT NOT NULL DEFAULT 'agentic-redteam',
   goal TEXT NOT NULL DEFAULT '',
   started_at TEXT,
   finished_at TEXT,
@@ -431,13 +431,13 @@ class Database:
 
     # ------------------------------------------------------------------ runs
     def create_run(self, run_id: str, *, goal: str, target_ids: list[str],
-                   program_id: str = "") -> dict[str, Any]:
+                   program_id: str = "", phase: str = "agentic-redteam") -> dict[str, Any]:
         ts = now_iso()
         with self.session() as c:
             c.execute(
                 """INSERT INTO runs(id,status,phase,goal,started_at,created_at,targets_json,summary_json,program_id)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (run_id, "queued", "agentic-recon", goal, ts, ts, _j(target_ids), _j({}),
+                (run_id, "queued", str(phase or "agentic-redteam"), goal, ts, ts, _j(target_ids), _j({}),
                  str(program_id or "")[:64]),
             )
             for tid in target_ids:

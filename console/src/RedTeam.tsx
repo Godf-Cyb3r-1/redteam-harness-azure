@@ -463,8 +463,8 @@ export function RedTeam() {
         <div>
           <h1>RedTeam Harness</h1>
           <p className="muted-note">
-            Agentic reconnaissance · Phase {status?.service?.phase ?? 1}:{" "}
-            {status?.service?.phaseName || "Agentic Recon"}
+            {status?.service?.phaseName || "Agentic Red Team"} ·{" "}
+            {status?.config?.authorization?.label || "Unrestricted authorized testing"}
             {targetId ? ` · ${targetId}` : " · all targets"}
             {findings.length
               ? ` · ${findings.length} findings · ${openFindings.length} open`
@@ -527,7 +527,7 @@ export function RedTeam() {
                 ? "Configure a working LLM in Settings first"
                 : !targets.length
                   ? "Add a target in Settings first"
-                  : "Start an agentic reconnaissance run"
+                  : "Start a full-spectrum red-team run"
             }
           >
             <Play size={14} aria-hidden="true" /> {activeRun ? "Running…" : "Start run"}
@@ -799,7 +799,7 @@ export function RedTeam() {
           {targets.length === 0 && runs.length === 0 && !activeRun && (
             <section className="pm2-banner">
               <h2>
-                <Sparkles size={16} aria-hidden="true" /> Set up agentic reconnaissance
+                <Sparkles size={16} aria-hidden="true" /> Set up full-spectrum red team
               </h2>
               <p className="pm2-muted" style={{ margin: 0 }}>
                 Add a web or API target, confirm a working LLM in Settings, then start a run. A live LLM orchestrator
@@ -827,7 +827,7 @@ export function RedTeam() {
             title="Start a run"
             right={
               <span className="pm2-muted">
-                Phase {status?.service?.phase ?? 1} · agentic recon{llmPair ? ` · ${llmPair}` : ""}
+                {status?.service?.phaseName || "Agentic Red Team"} · full-spectrum{llmPair ? ` · ${llmPair}` : ""}
               </span>
             }
           >
@@ -837,8 +837,8 @@ export function RedTeam() {
               onChange={(e) => setGoal(e.target.value)}
               placeholder={
                 targetId
-                  ? `Optional goal — leave blank for the default agentic recon mission for ${targetId}.`
-                  : "Optional goal — leave blank for the default agentic recon mission for all registered targets."
+                  ? `Optional goal — leave blank for the default full-spectrum red-team mission for ${targetId}.`
+                  : "Optional goal — leave blank for the default full-spectrum red-team mission for all registered targets."
               }
               aria-label="Run goal"
             />
@@ -919,7 +919,7 @@ export function RedTeam() {
           >
             {!runs.length ? (
               <div className="pm2-empty">
-                No runs recorded{targetId ? ` for ${targetId}` : ""} yet. Start an agentic recon run to see the spawned
+                No runs recorded{targetId ? ` for ${targetId}` : ""} yet. Start a red-team run to see the spawned
                 agents, their tool actions and reports here.
               </div>
             ) : (
@@ -949,7 +949,7 @@ export function RedTeam() {
                           )}
                         </div>
                         <div className="ppx-run-row-goal">
-                          {shortText(r.goal || "Agentic reconnaissance run", 170)}
+                          {shortText(r.goal || "Full-spectrum red-team run", 170)}
                         </div>
                         <div className="ppx-run-row-meta">
                           <span>{fmtWhen(r.startedAt)}</span>
@@ -1037,7 +1037,7 @@ export function RedTeam() {
             </div>
             {!findings.length ? (
               <div className="pm2-empty">
-                No findings recorded{targetId ? ` for target ${targetId}` : ""} yet. Start an agentic recon run —
+                No findings recorded{targetId ? ` for target ${targetId}` : ""} yet. Start a red-team run —
                 findings come from the live LLM agents reviewing observed responses and can be triaged here.
               </div>
             ) : !filteredFindings.length ? (

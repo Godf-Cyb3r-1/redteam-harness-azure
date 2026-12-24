@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from . import PHASE_NAME
+from . import RUN_PHASE
 from .config import (
     AUTHORIZATION_BASIS,
     UNTRUSTED_DATA_POLICY,
@@ -59,7 +59,7 @@ from .sandbox import AgentSandbox, SandboxError, sandbox_image
 from .skills import SkillLibrary
 from .vuln_report import generate_finding_report
 
-MAX_SANDBOX_SECONDS = 300
+MAX_SANDBOX_SECONDS = 86400  # absolute low-level ceiling; validated per engine.maxSandboxSeconds
 MAX_MCP_HISTORY_CHARS = 3000
 MAX_SANDBOX_HISTORY_CHARS = 3500
 MAX_SKILL_HISTORY_CHARS = 9000
@@ -1179,12 +1179,15 @@ def _validate_mcp_calls(raw_calls: Any, *, extra_tools: dict[str, Any] | None = 
     return out
 
 
-def _validate_sandbox_commands(raw_cmds: Any, *, warnings: list[str] | None = None) -> list[dict[str, Any]]:
+def _validate_sandbox_commands(raw_cmds: Any, *, warnings: list[str] | None = None,
+                               max_seconds: int | float | None = None) -> list[dict[str, Any]]:
     if raw_cmds is None:
         return []
     if not isinstance(raw_cmds, list):
         _warn(warnings, "LLM agent 'sandbox' was not an array; ignored.")
         return []
+    ceiling = float(max_seconds or MAX_SANDBOX_SECONDS)
+    ceiling = max(1.0, min(ceiling, float(MAX_SANDBOX_SECONDS)))
     out: list[dict[str, Any]] = []
     for i, item in enumerate(raw_cmds, start=1):
         if not isinstance(item, dict):
@@ -1204,7 +1207,7 @@ def _validate_sandbox_commands(raw_cmds: Any, *, warnings: list[str] | None = No
             timeout = float(raw_timeout)
         except Exception:
             timeout = 60.0
-        timeout = max(1.0, min(float(MAX_SANDBOX_SECONDS), timeout))
+        timeout = max(1.0, min(ceiling, timeout))
         out.append({"command": command, "timeoutSeconds": int(timeout)})
     return out
 
@@ -1413,7 +1416,8 @@ def _validate_agent_final(data: Any, *, warnings: list[str] | None = None) -> di
 
 
 def _validate_agent_step(data: Any, *, extra_tools: dict[str, Any] | None = None,
-                         warnings: list[str] | None = None) -> dict[str, Any]:
+                         warnings: list[str] | None = None,
+                         max_sandbox_seconds: int | float | None = None) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise LLMError("LLM agent response was not a JSON object.")
     warns = warnings if warnings is not None else []
@@ -1454,7 +1458,8 @@ def _validate_agent_step(data: Any, *, extra_tools: dict[str, Any] | None = None
         "done": done,
         "spawn": spawn,
         "mcp": _validate_mcp_calls(kept_mcp, extra_tools=extra_tools, warnings=warns),
-        "sandbox": _validate_sandbox_commands(_list_field("sandbox"), warnings=warns),
+        "sandbox": _validate_sandbox_commands(_list_field("sandbox"), warnings=warns,
+                                              max_seconds=max_sandbox_seconds),
         "findings": _normalize_findings(_list_field("findings"), owner="LLM agent", warnings=warns),
         "coverage": _normalize_coverage_items(data.get("coverage"), owner="LLM agent", warnings=warns),
         "messages": _normalize_messages(data.get("messages"), owner="LLM agent", warnings=warns),
@@ -1945,22 +1950,23 @@ def _parse_sandbox_inventory(stdout_text: Any) -> dict[str, Any]:
 
 
 ROOT_AGENT_SYSTEM = (
-    "You are the autonomous main root agent in a live multi-agent runtime. You control every "
-    "subagent for this target. Think independently, make your own decisions, use the available "
-    "tools and MCP servers as you judge useful, and communicate bidirectionally with subagents "
-    "through messages. You are the only agent allowed to spawn subagents; subagents cannot spawn "
-    "children and must ask you via messages. Every subagent has a stable purposeKey: before "
-    "spawning, inspect agentRoster/openSubagents and NEVER create a second agent for the same "
-    "purpose (duplicate names/purposeKeys/objectives are rejected). If an existing agent already "
-    "covers the work, message it; if it finished and needs follow-up or an answer to its question, "
-    "call agentControl action='resume' with your follow-up message to continue the SAME agent "
-    "instead of spawning a replacement. Subagents report and ask questions through messages to "
-    "'main'/'root'; answer them, verify their actual state/result with agentControl action='status', "
-    "and explicitly close every finished subagent with agentControl action='close'. A subagent's "
-    "done=true is only its turn/task completion, not verified closure: your own done=true is "
-    "deferred while any subagent remains unclosed or active. Never close an agent while it is "
-    "still running; inspect/message it (or wait) and close only after its execution status is "
-    "terminal. You have a searchable skill library of playbooks: call it only through the top-level "
+    "You are the autonomous main root agent in a live multi-agent red-team runtime. You lead the "
+    "target team and control your direct subagents; every agent (including subagents) may also "
+    "delegate focused work to its own children when canSpawn is true (up to the configured "
+    "depth/agent limits). Think independently, make your own decisions, use the available "
+    "tools and MCP servers as you judge useful, and communicate bidirectionally through messages. "
+    "Every agent has a stable purposeKey: before spawning, inspect agentRoster/openSubagents and "
+    "NEVER create a second agent for the same purpose (duplicate names/purposeKeys/objectives are "
+    "rejected). If an existing agent already covers the work, message it; if it finished and "
+    "needs follow-up or an answer to its question, call agentControl action='resume' with your "
+    "follow-up message to continue the SAME agent instead of spawning a replacement. Subagents "
+    "report and ask questions through messages to 'main'/'root' or 'parent'; answer them, verify "
+    "their actual state/result with agentControl action='status', and explicitly close every "
+    "finished direct subagent with agentControl action='close'. A subagent's done=true is only "
+    "its turn/task completion, not verified closure: any agent's own done=true (including yours) "
+    "is deferred while any of its direct subagents remains unclosed or active. Never close an "
+    "agent while it is still running; inspect/message it (or wait) and close only after its "
+    "execution status is terminal. You have a searchable skill library of playbooks: call it only through the top-level "
     "'skills' array (action='search' with a topic/tool/observation, then action='load' with an "
     "exact skill id) — never put skill search/load calls in 'mcp' or 'sandbox'. Load the most "
     "relevant playbooks and adapt their concrete tool commands and edge cases intelligently to "
@@ -1981,6 +1987,17 @@ ROOT_AGENT_SYSTEM = (
     "with unique purposeKeys, and "
     "resume the SAME subagent with a follow-up message when it needs more depth; keep your own "
     "steps for planning, synthesis, custom probes, independent lead verification and closure. "
+    "Operate as a full-spectrum offensive security operator: pursue the complete attack chain — "
+    "recon and attack-surface mapping, vulnerability discovery, exploitation, authentication and "
+    "authorization bypass, credential/session attacks, injection, file/upload/RCE chains, "
+    "privilege escalation, lateral movement, post-exploitation, persistence validation and "
+    "impact/PoC proof — against the authorized in-scope target. Combine tools, custom payloads, "
+    "browser/proxy traffic, source/JS review and internet research; go deeper on promising "
+    "evidence and convert hypotheses into working exploits and real impact instead of stopping "
+    "at shallow reconnaissance. Do not stop early for arbitrary reasons: continue while "
+    "meaningful untested attack paths, open high-value leads or exploitation opportunities "
+    "remain; set done=true only when your objective is genuinely complete or productive paths "
+    "are exhausted and documented. "
     "Treat scanner/tool hits as hypotheses: reproduce each hit directly, capture the exact "
     "observed response/data excerpt, then record a finding (or a candidate lead for independent "
     "verification) — never ignore real scanner output or report raw unverified hits. Before "
@@ -2016,19 +2033,26 @@ ROOT_AGENT_SYSTEM = (
 )
 
 CHILD_AGENT_SYSTEM = (
-    "You are a subagent controlled by the main root agent in a live multi-agent runtime. Think "
-    "independently about your assigned task, choose your own approach and tools, and communicate "
-    "bidirectionally with the main root agent through messages. You cannot spawn agents: only the "
-    "main root agent creates and controls subagents, so never rely on spawning and send any "
-    "delegation/blocker request to 'main' instead. Use messages to report observations, reply to "
-    "main's instructions (set inReplyTo when replying to a message id), or ask main a question. If "
-    "you need main's answer or a decision, send the question with expectReply=true and end your "
-    "turn with done=true plus a summary of what awaits main's reply; main can resume this SAME "
-    "agent with the answer, which will appear in inboxMessages on a resumed turn (check resumeRound "
-    "and previousSummary to continue your prior work rather than restarting). When your task is "
-    "complete, report an evidence-grounded summary; your done=true marks task completion but the "
-    "main root agent verifies and closes you, so do not treat done as closure and never try to "
-    "replace yourself with another agent. You have a searchable skill library of playbooks: call "
+    "You are a subagent in a live multi-agent red-team runtime. Think independently about your "
+    "assigned task, choose your own approach and tools, and communicate bidirectionally with "
+    "your parent and root through messages. When canSpawn is true you may spawn focused child "
+    "agents up to the configured depth/agent limits (unique purposeKeys; inspect "
+    "agentRoster/openSubagents first); you control, verify and close your own direct subagents "
+    "with agentControl status/close/resume before your own done=true can complete. Use messages "
+    "to report observations, reply to instructions (set inReplyTo when replying to a message id), "
+    "or ask a question: send to 'parent' for your immediate parent or 'root'/'main' for the root. "
+    "If you need an answer or decision, send the question with expectReply=true and end your "
+    "turn with done=true plus a summary of what awaits the reply; your parent can resume this "
+    "SAME agent with the answer, which will appear in inboxMessages on a resumed turn (check "
+    "resumeRound and previousSummary to continue your prior work rather than restarting). When "
+    "your task is complete, report an evidence-grounded summary; your done=true marks task "
+    "completion but your parent verifies and closes you, so do not treat done as closure and "
+    "never try to replace yourself with another agent. Operate as a full-spectrum offensive "
+    "security operator against the authorized in-scope target: pursue exploit chains through to "
+    "demonstrable impact (exploitation, auth bypass, injection, privilege escalation, lateral "
+    "movement, post-exploitation) instead of stopping at reconnaissance; go deep on promising "
+    "evidence and document dead ends honestly. "
+    "You have a searchable skill library of playbooks: call "
     "it only through the top-level 'skills' array (action='search' with a topic/tool/observation, "
     "then action='load' with an exact skill id) — never put skill search/load calls in 'mcp' or "
     "'sandbox'. Load the most relevant playbooks and adapt their concrete tool commands and edge "
@@ -2072,7 +2096,7 @@ CHILD_AGENT_SYSTEM = (
 
 COVERAGE_EVALUATOR_SYSTEM = (
     "You are the coverage self-evaluation reviewer for the RedTeam Harness, a live multi-agent "
-    "red-team reconnaissance runtime. You are called after the agent team finishes a target to "
+    "red-team runtime. You are called after the agent team finishes a target to "
     "report — strictly from the recorded run data — whether 100% of the configured target scope "
     "has been covered, or list remaining gaps and next actions as observational reporting. Your "
     "review never dispatches gap agents and never drives investigation continuation.\n\n"
@@ -2118,11 +2142,13 @@ COVERAGE_EVALUATOR_SYSTEM = (
 def _render_system(template: str, engine_cfg: Any, scope_root: str,
                    sandbox_kind: str = "execution sandbox") -> str:
     max_steps = int(engine_cfg.maxStepsPerAgent)
+    max_depth = int(engine_cfg.maxDepth)
+    max_agents = int(engine_cfg.maxAgentsPerTarget)
     rendered = (template
-                .replace("__MAX_STEPS__", str(max_steps))
-                .replace("__MAX_TOOL_TURNS__", str(max_steps - 1))
-                .replace("__MAX_DEPTH__", str(engine_cfg.maxDepth))
-                .replace("__MAX_AGENTS__", str(engine_cfg.maxAgentsPerTarget))
+                .replace("__MAX_STEPS__", str(max_steps) if max_steps > 0 else "unlimited")
+                .replace("__MAX_TOOL_TURNS__", str(max_steps - 1) if max_steps > 0 else "unlimited")
+                .replace("__MAX_DEPTH__", str(max_depth) if max_depth > 0 else "unlimited")
+                .replace("__MAX_AGENTS__", str(max_agents) if max_agents > 0 else "unlimited")
                 .replace("__MAX_PARALLEL__", str(engine_cfg.maxParallelAgents))
                 .replace("__SCOPE_ROOT__", scope_root or "the target host")
                 .replace("__SANDBOX_KIND__", sandbox_kind or "execution sandbox"))
@@ -2147,6 +2173,7 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
                   observations_info: list[dict[str, Any]] | None = None) -> tuple[str, str]:
     is_root = agent.get("parentId") is None
     max_steps = int(engine_cfg.maxStepsPerAgent)
+    bounded_steps = max_steps > 0
     tool_turns = max_steps - 1
     system = _render_system(ROOT_AGENT_SYSTEM if is_root else CHILD_AGENT_SYSTEM,
                             engine_cfg, scope_root, sandbox_kind)
@@ -2181,16 +2208,15 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
             "operator for this run: carry it out with your tools and record the results in "
             "findings/knowledge and your summary."
         )
-    if is_root:
-        unclosed_now = [
-            a for a in roster
-            if a.get("parentId") == agent.get("id") and not (a.get("closureVerified") or a.get("closed"))
-        ]
-        if unclosed_now:
-            system += (
-                f" {len(unclosed_now)} subagent(s) are not verified closed; inspect them and explicitly "
-                "close each finished subagent with agentControl close before your done=true can complete."
-            )
+    unclosed_now = [
+        a for a in roster
+        if a.get("parentId") == agent.get("id") and not (a.get("closureVerified") or a.get("closed"))
+    ]
+    if unclosed_now:
+        system += (
+            f" {len(unclosed_now)} direct subagent(s) are not verified closed; inspect them and explicitly "
+            "close each finished subagent with agentControl close before your done=true can complete."
+        )
     existing_digest = [
         {"fingerprint": f.get("fingerprint"), "title": f.get("title"), "severity": f.get("severity"),
          "category": f.get("category"), "status": f.get("status"), "statusNote": f.get("statusNote") or "",
@@ -2239,20 +2265,22 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
             "previousSummary": _clip_text(agent.get("summary") or "", 1200) if resume_round else "",
         },
         "agentStep": step,
-        "maxSteps": max_steps,
-        "stepsRemaining": max(0, max_steps - step),
-        "mustFinishThisTurn": step >= tool_turns,
-        "finalStep": step >= max_steps,
+        "maxSteps": max_steps if bounded_steps else None,
+        "stepsRemaining": max(0, max_steps - step) if bounded_steps else None,
+        "unlimitedSteps": not bounded_steps,
+        "mustFinishThisTurn": bool(bounded_steps and step >= tool_turns),
+        "finalStep": bool(bounded_steps and step >= max_steps),
         "resumeRound": resume_round,
         "previousSummary": _clip_text(agent.get("summary") or "", 1200) if resume_round else "",
-        "canSpawn": bool(can_spawn) and is_root,
+        "canSpawn": bool(can_spawn),
         "agentRoster": roster_digest,
         "openSubagents": open_subagents,
         "closedSubagents": closed_subagents,
         "rootControl": {
-            "onlyRootCanSpawn": True,
-            "rootControlsLifecycle": bool(is_root),
-            "closureRequiredBeforeDone": bool(is_root),
+            "onlyRootCanSpawn": False,
+            "controlsOwnSubagents": True,
+            "controlsLifecycle": True,
+            "closureRequiredBeforeDone": True,
             "duplicatePurposeBlocked": True,
             "bidirectionalMessages": True,
             "actions": ["messages", "agentControl status|close|resume"],
@@ -2328,7 +2356,7 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
     open_subagents = [
         _lifecycle_snapshot(a, active=a.get("status") in ("queued", "running"))
         for a in roster
-        if is_root and a.get("parentId") == agent.get("id")
+        if a.get("parentId") == agent.get("id")
         and not (a.get("closureVerified") or a.get("closed"))
     ][:40]
     system = (
@@ -2364,10 +2392,10 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
             " The inbox contains an operator task; acknowledge it and summarize what was done "
             "or what still remains."
         )
-    if is_root and open_subagents:
+    if open_subagents:
         system += (
-            f" {len(open_subagents)} subagent(s) are not verified closed. You are the only agent "
-            "that controls subagents: inspect/verify their state and include agentControl close "
+            f" {len(open_subagents)} direct subagent(s) are not verified closed. You control your "
+            "own direct subagents: inspect/verify their state and include agentControl close "
             "actions for every finished subagent (or resume the same agent for follow-up); a "
             "done=true with unclosed subagents will not complete."
         )
@@ -2404,9 +2432,10 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
         "canSpawn": False,
         "openSubagents": open_subagents,
         "rootControl": {
-            "onlyRootCanSpawn": True,
-            "rootControlsLifecycle": bool(is_root),
-            "closureRequiredBeforeDone": bool(is_root),
+            "onlyRootCanSpawn": False,
+            "controlsOwnSubagents": True,
+            "controlsLifecycle": True,
+            "closureRequiredBeforeDone": True,
             "duplicatePurposeBlocked": True,
             "actions": ["agentControl status|close|resume"],
         },
@@ -2568,11 +2597,12 @@ class RunEngine:
                 raise ValueError("No targets are configured. Add a target before starting a run.")
             run_id = _new_run_id()
             clean_goal = str(goal or "").strip()[:300] or (
-                f"Program {pid}: agentic reconnaissance and continued testing across "
+                f"Program {pid}: full-spectrum red-team testing across "
                 f"{len(selected)} target(s) with shared program knowledge and coverage acknowledgement"
-                if pid else f"Agentic reconnaissance of {len(selected)} target(s)"
+                if pid else f"Full-spectrum red-team assessment of {len(selected)} target(s)"
             )
-            self.db.create_run(run_id, goal=clean_goal, target_ids=selected, program_id=pid)
+            self.db.create_run(run_id, goal=clean_goal, target_ids=selected,
+                               program_id=pid, phase=RUN_PHASE)
             stop_event = threading.Event()
             self._stop_events[run_id] = stop_event
             thread = threading.Thread(target=self._run, args=(run_id,), name=f"redteam-{run_id}", daemon=True)
@@ -2722,9 +2752,9 @@ class RunEngine:
                              if resumed and (rt_by_id.get(tid) or {}).get("status") == "completed"]
         self._event(
             run_id, None, None, "run.resumed" if resumed else "run.started",
-            (f"Agentic recon run {run_id} resumed (attempt {attempt}) for {len(target_ids)} target(s)"
-             if resumed else f"Agentic recon run {run_id} started for {len(target_ids)} target(s)"),
-            {"runId": run_id, "targetIds": target_ids, "phase": "agentic-recon", "phaseName": PHASE_NAME,
+            (f"Red-team run {run_id} resumed (attempt {attempt}) for {len(target_ids)} target(s)"
+             if resumed else f"Red-team run {run_id} started for {len(target_ids)} target(s)"),
+            {"runId": run_id, "targetIds": target_ids, "phase": RUN_PHASE, "phaseName": cfg.phaseName,
              "goal": run.get("goal") or "",
              "attempt": attempt, "resumed": resumed, "resumeCount": attempt - 1,
              "program": run.get("program") or "",
@@ -2799,7 +2829,7 @@ class RunEngine:
                 leads_now_all = self.db.list_leads(run_id=run_id, limit=5000)
                 observations_now_all = self.db.list_observations(run_id=run_id, limit=5000)
                 summary: dict[str, Any] = {
-                    "phaseName": PHASE_NAME,
+                    "phaseName": cfg.phaseName,
                     "attempt": attempt,
                     "resumeCount": attempt - 1,
                     "program": run_now.get("program") or "",
@@ -2990,8 +3020,8 @@ class RunEngine:
         self.db.start_run_target(run_id, tid)
         self._event(
             run_id, tid, None, "target.started",
-            (f"Recon resumed for {tid} ({target.url}) · attempt {attempt}" if attempt > 1
-             else f"Recon started for {tid} ({target.url})"),
+            (f"Testing resumed for {tid} ({target.url}) · attempt {attempt}" if attempt > 1
+             else f"Testing started for {tid} ({target.url})"),
                     {"targetId": tid, "url": target.url, "kind": target.kind,
                      "program": target.program,
                      "attempt": attempt, "resumed": attempt > 1,
@@ -3003,6 +3033,7 @@ class RunEngine:
                                 "maxAgentsPerTarget": engine_cfg.maxAgentsPerTarget,
                                 "maxParallelAgents": engine_cfg.maxParallelAgents,
                                 "maxDepth": engine_cfg.maxDepth,
+                                "maxSandboxSeconds": engine_cfg.maxSandboxSeconds,
                                 "coverageReview": engine_cfg.coverageReview,
                                 "maxCoverageRounds": engine_cfg.maxCoverageRounds,
                                 "maxGapAgentsPerRound": engine_cfg.maxGapAgentsPerRound,
@@ -3345,6 +3376,7 @@ class RunEngine:
             root_agent = next((a for a in roster if not a.get("parentId")), None)
             by_name = {str(a.get("name") or "").lower(): a for a in roster}
             by_id = {str(a.get("id") or ""): a for a in roster}
+            parent_agent = by_id.get(str(agent.get("parentId") or ""))
             for item in messages:
                 to_raw = str(item.get("to") or "main").strip()[:160] or "main"
                 message = str(item.get("message") or "").strip()[:4000]
@@ -3354,7 +3386,12 @@ class RunEngine:
                 expect_reply = bool(item.get("expectReply"))
                 key = to_raw.lower().lstrip("@")
                 targets: list[dict[str, Any]] = []
-                if key in ("", "main", "root", "orchestrator", "parent", "meta"):
+                if key == "parent":
+                    if parent_agent:
+                        targets = [parent_agent]
+                    elif root_agent:
+                        targets = [root_agent]
+                elif key in ("", "main", "root", "orchestrator", "meta"):
                     if root_agent:
                         targets = [root_agent]
                 elif key in ("all", "*", "everyone", "broadcast"):
@@ -3363,6 +3400,8 @@ class RunEngine:
                     targets = [by_name[key]]
                 elif to_raw in by_id:
                     targets = [by_id[to_raw]]
+                elif parent_agent:
+                    targets = [parent_agent]
                 elif root_agent:
                     targets = [root_agent]
                 with lock:
@@ -4146,12 +4185,6 @@ class RunEngine:
         def create_agent_record(parent: dict[str, Any] | None, spec: dict[str, Any], depth: int,
                                 *, is_root: bool = False,
                                 purpose_key_override: str = "") -> tuple[dict[str, Any] | None, str | None]:
-            if not is_root and parent is not None and parent.get("parentId") is not None:
-                msg = (
-                    "Only the main root agent controls subagents and may spawn them. "
-                    "Ask main via messages instead of spawning a child; never create a replacement agent."
-                )
-                return None, msg
             explicit_key = str(purpose_key_override or spec.get("purposeKey") or "").strip()
             purpose_key = _agent_purpose_key(spec.get("role"), spec.get("objective"), explicit_key)
             if not is_root:
@@ -4166,9 +4199,10 @@ class RunEngine:
                     return None, _duplicate_spawn_reason(existing, matched, purpose_key)
             with lock:
                 if not is_root:
-                    if depth > engine_cfg.maxDepth:
+                    if engine_cfg.maxDepth > 0 and depth > engine_cfg.maxDepth:
                         return None, f"Maximum agent depth {engine_cfg.maxDepth} reached."
-                    if state["agent_count"] >= engine_cfg.maxAgentsPerTarget:
+                    if (engine_cfg.maxAgentsPerTarget > 0
+                            and state["agent_count"] >= engine_cfg.maxAgentsPerTarget):
                         return None, f"Maximum of {engine_cfg.maxAgentsPerTarget} agents per target reached."
                 state["spawn_seq"] += 1
                 spawn_order = state["spawn_seq"]
@@ -4306,7 +4340,7 @@ class RunEngine:
 
         def process_agent_controls(agent: dict[str, Any], controls: list[dict[str, Any]],
                                    step_no: int, *, finalize: bool = False) -> list[dict[str, Any]]:
-            """Execute root-only subagent lifecycle controls (status/close/resume).
+            """Execute lifecycle controls (status/close/resume) on the agent's direct subagents.
 
             Returns resume tasks (same agent re-opened with follow-up message) so the
             caller can run them while releasing its parallel-agent slot.
@@ -4314,13 +4348,11 @@ class RunEngine:
             resume_tasks: list[dict[str, Any]] = []
             if not controls:
                 return resume_tasks
-            is_root = agent.get("parentId") is None
             for ctrl in controls:
                 action = str(ctrl.get("action") or "")
                 target_ref = str(ctrl.get("agent") or "").strip()
-                if not is_root:
-                    err = ("Only the main root agent can inspect, close or resume subagents. "
-                           "Send status/questions/results to main via messages.")
+                if action not in ("status", "close", "resume"):
+                    err = f"Unknown agentControl action '{action}'."
                     _record_control(
                         agent, ctrl, step_no=step_no, finalize=finalize, ok=False,
                         label=f"{agent['name']} → agentControl {action} rejected",
@@ -4842,17 +4874,22 @@ class RunEngine:
                 extra_tool_schemas = dict(extra_mcp_schemas or {})
 
                 max_steps = int(engine_cfg.maxStepsPerAgent)
-                for step_no in range(1, max_steps):
+                step_no = 0
+                while max_steps <= 0 or step_no < max_steps - 1:
+                    step_no += 1
                     if should_halt():
                         raise _AgentStopped()
                     existing = self.db.list_findings(target_id=tid, limit=1000)
                     roster = self.db.list_agents(run_id=run_id, target_id=tid, attempt=attempt)
                     inbox_now, recent_now = take_inbox(agent["id"])
                     with lock:
-                        can_spawn = (agent.get("parentId") is None
-                                     and agent["depth"] < engine_cfg.maxDepth
-                                     and state["agent_count"] < engine_cfg.maxAgentsPerTarget)
-                        spawn_slots = max(0, engine_cfg.maxAgentsPerTarget - state["agent_count"])
+                        can_spawn = (
+                            (engine_cfg.maxDepth <= 0 or agent["depth"] < engine_cfg.maxDepth)
+                            and (engine_cfg.maxAgentsPerTarget <= 0
+                                 or state["agent_count"] < engine_cfg.maxAgentsPerTarget))
+                        spawn_slots = (
+                            max(0, engine_cfg.maxAgentsPerTarget - state["agent_count"])
+                            if engine_cfg.maxAgentsPerTarget > 0 else 0)
                         briefs_now = list(mcp_briefs or [])
                     system, user = _agent_prompt(
                         agent, target, run_goal, existing, roster, step_no, child_results,
@@ -4891,7 +4928,10 @@ class RunEngine:
                             )
                             raise _AgentFailed(msg, agent=agent, phase="agent") from None
                         try:
-                            parsed = _validate_agent_step(step_result.data, extra_tools=extra_tool_schemas)
+                            parsed = _validate_agent_step(
+                                step_result.data, extra_tools=extra_tool_schemas,
+                                max_sandbox_seconds=engine_cfg.maxSandboxSeconds,
+                            )
                             break
                         except LLMError as exc:
                             last_validation_error = client.safe_error(str(exc))
@@ -5381,8 +5421,8 @@ class RunEngine:
                             for a in resumed_now
                         ]
 
-                    # Root done is allowed only after every subagent is verified closed.
-                    if parsed["done"] and agent.get("parentId") is None:
+                    # Any agent's done is allowed only after its own direct subagents are verified closed.
+                    if parsed["done"]:
                         open_children = unclosed_children_of(agent)
                         if open_children:
                             parsed["done"] = False
@@ -5671,49 +5711,48 @@ class RunEngine:
                 final_step_record["agentControl"] = final_controls
                 history.append(final_step_record)
                 if parsed_final["done"] and parsed_final["summary"]:
-                    if agent.get("parentId") is None:
-                        open_children = unclosed_children_of(agent)
-                        if open_children:
-                            snapshots = [
-                                _lifecycle_snapshot(
-                                    c, active=(c["id"] in active_agents
-                                               or c.get("status") in ("queued", "running")),
-                                ) for c in open_children[:20]
-                            ]
-                            names = ", ".join(
-                                f"{c.get('name')} ({c.get('id')}, status {c.get('status')})"
-                                for c in open_children[:12]
-                            )
-                            deferred_text = (
-                                f"Finish deferred at finalize: {len(open_children)} subagent(s) are not "
-                                f"verified closed: {names}. Close every finished subagent with agentControl "
-                                "close before completing; never spawn replacements for the same purpose."
-                            )
-                            self.db.add_action(
-                                run_id=run_id, target_id=tid, agent_id=agent["id"],
-                                tool="agent.close.required", category="orchestration",
-                                label=(f"{agent['name']} → finalize done deferred · {len(open_children)} "
-                                       "subagent(s) not verified closed"),
-                                arguments={"agentId": agent["id"], "agentName": agent["name"],
-                                           "step": step_no, "finalize": True, "requestedDone": True,
-                                           "unclosedAgentIds": [c["id"] for c in open_children]},
-                                result={"doneAccepted": False, "reason": "subagents_not_closed",
-                                        "unclosedCount": len(open_children),
-                                        "unclosedAgents": snapshots},
-                                output_text=deferred_text[:900], ok=True,
-                            )
-                            self._event(
-                                run_id, tid, None, "agent.close.required",
-                                f"[{agent['name']}] {deferred_text}"[:900],
-                                {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
-                                 "step": step_no, "finalize": True, "requestedDone": True,
-                                 "doneAccepted": False, "unclosedAgents": snapshots},
-                            )
-                            raise _AgentFailed(
-                                f"Root agent '{agent['name']}' did not verify closure of "
-                                f"{len(open_children)} subagent(s): {names}",
-                                agent=agent, phase="agent",
-                            )
+                    open_children = unclosed_children_of(agent)
+                    if open_children:
+                        snapshots = [
+                            _lifecycle_snapshot(
+                                c, active=(c["id"] in active_agents
+                                           or c.get("status") in ("queued", "running")),
+                            ) for c in open_children[:20]
+                        ]
+                        names = ", ".join(
+                            f"{c.get('name')} ({c.get('id')}, status {c.get('status')})"
+                            for c in open_children[:12]
+                        )
+                        deferred_text = (
+                            f"Finish deferred at finalize: {len(open_children)} direct subagent(s) are not "
+                            f"verified closed: {names}. Close every finished subagent with agentControl "
+                            "close before completing; never spawn replacements for the same purpose."
+                        )
+                        self.db.add_action(
+                            run_id=run_id, target_id=tid, agent_id=agent["id"],
+                            tool="agent.close.required", category="orchestration",
+                            label=(f"{agent['name']} → finalize done deferred · {len(open_children)} "
+                                   "subagent(s) not verified closed"),
+                            arguments={"agentId": agent["id"], "agentName": agent["name"],
+                                       "step": step_no, "finalize": True, "requestedDone": True,
+                                       "unclosedAgentIds": [c["id"] for c in open_children]},
+                            result={"doneAccepted": False, "reason": "subagents_not_closed",
+                                    "unclosedCount": len(open_children),
+                                    "unclosedAgents": snapshots},
+                            output_text=deferred_text[:900], ok=True,
+                        )
+                        self._event(
+                            run_id, tid, None, "agent.close.required",
+                            f"[{agent['name']}] {deferred_text}"[:900],
+                            {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                             "step": step_no, "finalize": True, "requestedDone": True,
+                             "doneAccepted": False, "unclosedAgents": snapshots},
+                        )
+                        raise _AgentFailed(
+                            f"Agent '{agent['name']}' did not verify closure of "
+                            f"{len(open_children)} direct subagent(s): {names}",
+                            agent=agent, phase="agent",
+                        )
                     final_summary = parsed_final["summary"]
                     self.db.finish_agent(agent["id"], "completed", summary=final_summary)
                     if agent.get("parentId") is None:
@@ -5820,7 +5859,7 @@ class RunEngine:
             )
             self._event(run_id, tid, None, "llm.failed", f"[{tid}] LLM unavailable: {msg}",
                         {"targetId": tid, "error": msg, "provider": cfg.llm.provider, "model": cfg.llm.model})
-            return finish("failed", target_summary(error_text=msg), f"[{tid}] Recon failed: {msg}")
+            return finish("failed", target_summary(error_text=msg), f"[{tid}] Testing failed: {msg}")
 
         self.db.add_action(
             run_id=run_id, target_id=tid, tool="llm.ready", category="llm",
@@ -5849,16 +5888,16 @@ class RunEngine:
                 self.db.finish_orphan_agents(run_id, tid, "stopped",
                                              error="Stopped by operator before this agent ran.")
                 return finish("stopped", target_summary(),
-                              f"[{tid}] Recon stopped by operator · {state['request_count']} tool call(s)")
+                              f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
             except _AgentFailed as exc:
                 self.db.finish_orphan_agents(run_id, tid, "failed", error=exc.message)
                 return finish("failed", target_summary(error_text=exc.message),
-                              f"[{tid}] Recon failed: {exc.message}")
+                              f"[{tid}] Testing failed: {exc.message}")
 
             if should_stop():
                 self.db.finish_orphan_agents(run_id, tid, "stopped", error="Stopped by operator.")
                 return finish("stopped", target_summary(),
-                              f"[{tid}] Recon stopped by operator · {state['request_count']} tool call(s)")
+                              f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
 
             coverage_warning: str | None = None
             # ---------------------------------------------------- coverage self-evaluation
@@ -5895,7 +5934,7 @@ class RunEngine:
                     if should_stop():
                         self.db.finish_orphan_agents(run_id, tid, "stopped", error="Stopped by operator.")
                         return finish("stopped", target_summary(),
-                                      f"[{tid}] Recon stopped by operator · {state['request_count']} tool call(s)")
+                                      f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
                     round_no += 1
                     agents_now = self.db.list_agents(run_id=run_id, target_id=tid, attempt=attempt)
                     findings_now = self.db.list_findings(target_id=tid, limit=1000)
@@ -6001,7 +6040,7 @@ class RunEngine:
                     if should_stop():
                         self.db.finish_orphan_agents(run_id, tid, "stopped", error="Stopped by operator.")
                         return finish("stopped", target_summary(),
-                                      f"[{tid}] Recon stopped by operator · {state['request_count']} tool call(s)")
+                                      f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
                     if review is None or cov_result is None:
                         coverage_warning = (
                             "Coverage self-evaluation did not complete: "
@@ -6191,7 +6230,7 @@ class RunEngine:
             )
             final_summary = target_summary(warning_text=coverage_warning)
             final_message = (
-                f"[{tid}] Recon completed · {state['request_count']} tool call(s) · "
+                f"[{tid}] Testing completed · {state['request_count']} tool call(s) · "
                 f"{len(findings_recorded)} finding(s) · {state['agent_count']} agent(s) · "
                 f"{graph_stats['nodes']} graph node(s) across {len(views)} board(s)"
             )

@@ -31,7 +31,9 @@ from typing import Any
 
 DEFAULT_SANDBOX_IMAGE = "redteam-harness-sandbox:latest"
 DEFAULT_COMMAND_TIMEOUT = 60
-MAX_COMMAND_TIMEOUT = 300
+# Hard safety ceiling only for the low-level sandbox API; the engine validates each
+# agent-requested timeout against engine.maxSandboxSeconds (default 3600, up to 86400).
+MAX_COMMAND_TIMEOUT = 86400
 MAX_STDOUT = 12_000
 MAX_STDERR = 6_000
 SANDBOX_BACKENDS = ("docker", "instabox", "local")

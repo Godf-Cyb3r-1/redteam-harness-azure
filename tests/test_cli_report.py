@@ -59,7 +59,7 @@ def test_cli_validate_config_with_and_without_llm_key(lab_server, tmp_path):
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)
     assert out["ok"] is True and out["targets"][0]["id"] == "lab"
-    assert out["phaseName"] == "Agentic Recon"
+    assert out["phaseName"] == "Agentic Red Team"
     assert out["authorizationBasis"] == "Signed SoW (auto-applied)"
     assert "mode" not in out and "policy" not in out
     assert out["llm"]["provider"] == "openai-compatible"
@@ -68,7 +68,8 @@ def test_cli_validate_config_with_and_without_llm_key(lab_server, tmp_path):
     assert "apiKey" not in out["llm"]
     assert out["engine"] == {
         "unrestrictedAuthorization": True, "redTeamMode": False, "dataIntegrityRule": True,
-        "maxStepsPerAgent": 40, "maxAgentsPerTarget": 256, "maxParallelAgents": 8, "maxDepth": 3,
+        "maxStepsPerAgent": 0, "maxAgentsPerTarget": 0, "maxParallelAgents": 8, "maxDepth": 0,
+        "maxSandboxSeconds": 3600,
         "coverageReview": True, "maxCoverageRounds": 8, "maxGapAgentsPerRound": 4,
         "sandboxBackend": "docker", "instaboxMachine": "", "instaboxAccount": "", "instaboxScript": "",
         "mitmStudioMcpCommand": "", "mitmStudioUrl": "", "extraMcpServers": {},
@@ -107,7 +108,7 @@ def test_cli_run_llm_driven_against_lab(lab_server, fake_llm, tmp_path):
     assert res["error"] is None
     assert res["targets"][0]["requests"] == 5
     assert res["targets"][0]["findings"] == 5
-    assert res["summary"]["phaseName"] == "Agentic Recon"
+    assert res["summary"]["phaseName"] == "Agentic Red Team"
     assert res["summary"]["llm"] == {"provider": "openai-compatible", "model": "fake-llm"}
     assert res["summary"]["agentCount"] == 4 and res["summary"]["spawnedAgentCount"] == 3
     assert res["summary"]["reportAvailable"] is True

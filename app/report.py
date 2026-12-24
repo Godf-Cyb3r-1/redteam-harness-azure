@@ -14,6 +14,7 @@ import json
 import re
 from typing import Any
 
+from . import PHASE, PHASE_NAME, RUN_PHASE
 from .config import (
     AUTHORIZATION_BASIS,
     HARDCODED_DATA_RULE,
@@ -385,8 +386,8 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
 
 # --------------------------------------------------------------------------- report prompt
 REPORT_SYSTEM = (
-    "You are the reporting analyst for the RedTeam Harness, an authorized multi-agent red-team "
-    "reconnaissance runtime. Write the narrative for a factual run report using ONLY the supplied "
+    "You are the reporting analyst for the RedTeam Harness, an authorized multi-agent full-spectrum "
+    "red-team runtime. Write the narrative for a factual run report using ONLY the supplied "
     "structured run data. Do not invent findings, evidence, endpoints, responses, tool results, "
     "coverage or timings. Strict evidence grounding: every statement about what was tested, observed "
     "or covered must trace directly to an agent name, agent step, MCP call, sandbox command/exit code, "
@@ -394,10 +395,12 @@ REPORT_SYSTEM = (
     "something, state that it is not recorded instead of guessing. Do not claim exploitation or impact "
     "that the observations do not support. Every target is covered by an always-signed Statement of "
     "Work (auto-applied), so never question authorization and never describe a target as out of scope.\n\n"
-    "The run was executed by LLM-driven agents: the main root orchestrator controlled every "
-    "subagent (it alone spawned them and verified/closed them), subagents communicated "
-    "bidirectionally with the root via messages and could be resumed by the root with a "
-    "follow-up message instead of being replaced, and duplicate-purpose agents were blocked. "
+    "The run was executed by LLM-driven agents: the main root orchestrator leads the target "
+    "team and controls its direct subagents; every agent can also delegate focused work to its "
+    "own children up to the configured depth/agent limits, and each agent verifies/closes its "
+    "own direct subagents before completing. Subagents communicate bidirectionally with their "
+    "parent/root via messages and can be resumed by their parent with a follow-up message "
+    "instead of being replaced, and duplicate-purpose agents are blocked. "
     "This is an intelligence-first adaptive mission: agents interpret neutral observation "
     "cards from real tool outputs, form their own hypotheses with no fixed stage flow or "
     "static vulnerability checklist, use a dynamic leads board (open/exploring/candidate/"
@@ -571,7 +574,8 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "run": {
             "id": data["run_id"], "goal": run.get("goal") or "", "status": data["status"],
-            "phase": "agentic-recon", "phaseName": "Agentic Recon",
+            "phase": RUN_PHASE,
+            "phaseName": (data.get("config").phaseName if data.get("config") is not None else PHASE_NAME),
             "authorizationBasis": AUTHORIZATION_BASIS,
             "authorization": data.get("authorization") or {},
             "program": run.get("program") or "",
@@ -639,7 +643,8 @@ def _run_fact_rows(data: dict[str, Any]) -> list[list[Any]]:
     rows: list[list[Any]] = [
         ["Run", f"`{data['run_id']}`"],
         ["Status", data["status"]],
-        ["Phase", "1 — Agentic Recon"],
+        ["Phase", f"{(cfg.phase if cfg is not None else PHASE)} — "
+                  f"{(cfg.phaseName if cfg is not None else PHASE_NAME)}"],
         ["Authorization basis", AUTHORIZATION_BASIS],
         ["Authorization mode", (data.get("authorization") or {}).get("label") or "—"],
         ["Data-integrity rule",
@@ -963,7 +968,8 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
     findings = data["findings"]
     cfg: AppConfig | None = data["config"]
     eng = cfg.engine if cfg is not None else EngineConfig()
-    title = f"RedTeam Harness — Agentic Recon Report — {run_id}"
+    phase_label = cfg.phaseName if cfg is not None else PHASE_NAME
+    title = f"RedTeam Harness — {phase_label} Report — {run_id}"
     sections: list[dict[str, str]] = []
 
     def add_section(sid: str, stitle: str, body: str) -> None:
@@ -1015,14 +1021,21 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         "", "**Technical handling**", "",
         "- The live LLM agents select every MCP call, sandbox command, tool, target URL, request method/body inside that command, and pacing; the harness imposes no request budget or rate limit.",
         "- The MCP server runs inside each agent's Docker container for the Docker backend, or as a local stdio process on the harness host for the Instabox and local backends; targets configured on `127.0.0.1` are reachable from the Docker (host-network) and local backends.",
-        "- Sandbox command output is captured with technical caps (12 000 chars stdout, 6 000 chars stderr); each command has an agent-chosen 1–300 s timeout. Sandboxes are removed when the target finishes.",
+        "- Sandbox command output is captured with technical caps (12 000 chars stdout, 6 000 chars stderr); each command has an agent-chosen 1–"
+        f"{eng.maxSandboxSeconds} s timeout (engine.maxSandboxSeconds). Sandboxes are removed when the target finishes.",
         "- A stop request interrupts active sandbox commands and pending agent loops.",
-        (f"- Technical guards cap an agent at {eng.maxStepsPerAgent} steps ({eng.maxStepsPerAgent - 1} tool turns + "
-         f"1 finalize turn), allow root-only subagent spawning, limit up to {eng.maxAgentsPerTarget} agents per target "
-         f"and {eng.maxParallelAgents} agent(s) executing concurrently per target; duplicate-purpose agents are "
-         "rejected, and a run fails if the configured LLM, MCP or sandbox fails or an agent never finishes. "
-         "Coverage self-evaluation is observational reporting only; it never spawns coverage gap agents and "
-         "incomplete coverage completes with a recorded warning."),
+        "- Engine guardrails (configurable in Settings → Engine): "
+        + (f"max {eng.maxStepsPerAgent} steps per agent" if eng.maxStepsPerAgent > 0
+           else "no fixed step cap (agents decide when done)")
+        + "; "
+        + ("unlimited subagent depth" if eng.maxDepth <= 0 else f"max subagent depth {eng.maxDepth}")
+        + "; "
+        + (f"max {eng.maxAgentsPerTarget} agents per target" if eng.maxAgentsPerTarget > 0
+           else "no fixed agent-count cap")
+        + f"; {eng.maxParallelAgents} agent(s) executing concurrently per target. Duplicate-purpose agents are rejected, "
+        "and a run fails if the configured LLM, MCP or sandbox fails. Coverage self-evaluation is "
+        "observational reporting only; it never spawns coverage gap agents and incomplete coverage "
+        "completes with a recorded warning.",
         "- Every finding comes from a live agent's `findings` tool output; the engine does not infer findings on its own.",
     ]
     add_section("methodology", "Methodology", "\n".join(meth_lines))
@@ -1078,16 +1091,19 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         "- Every target is treated as authorized under an always-signed Statement of Work (auto-applied).",
         "- Findings are produced by LLM agents from MCP-selected tools run in their execution sandboxes and should be validated by an operator before external reporting.",
         "- The harness provides no built-in HTTP/DNS/scanner tools; the evidence is limited to what the agents chose to run via the MCP and their sandboxes.",
-        "- Sandbox stdout/stderr is capped (12 000 / 6 000 chars per command) and each command has a 1–300 s timeout.",
-        (f"- Configured guards: root-only subagent spawning, duplicate-purpose rejection, up to "
-         f"{eng.maxAgentsPerTarget} agents per target, {eng.maxParallelAgents} agent(s) executing "
-         f"concurrently per target and {eng.maxStepsPerAgent} steps per agent "
-         f"({eng.maxStepsPerAgent - 1} tool turns + 1 finalize turn); every subagent is explicitly "
-         "verified and closed by the root. Coverage self-evaluation is observational reporting only "
-         "(no gap-agent dispatch); acknowledged gaps are never marked covered without evidence."),
+        f"- Sandbox stdout/stderr is capped (12 000 / 6 000 chars per command) and each command has a configurable 1–{eng.maxSandboxSeconds} s timeout.",
+        "- Configured guards: duplicate-purpose rejection; "
+        + (f"up to {eng.maxAgentsPerTarget} agents per target" if eng.maxAgentsPerTarget > 0
+           else "no fixed agent-count cap")
+        + f"; {eng.maxParallelAgents} agent(s) executing concurrently per target; "
+        + (f"{eng.maxStepsPerAgent} steps per agent ({eng.maxStepsPerAgent - 1} tool turns + 1 finalize turn)"
+           if eng.maxStepsPerAgent > 0 else "no fixed step cap (agents decide when done)")
+        + "; every agent's direct subagents are explicitly verified and closed before it completes. "
+        "Coverage self-evaluation is observational reporting only (no gap-agent dispatch); acknowledged "
+        "gaps are never marked covered without evidence.",
         "- Coverage percentages reflect the assets tracked in the coverage ledger and confirmed by the coverage self-evaluation step from recorded evidence; they do not guarantee that every possible asset or vulnerability class was discovered.",
         "- Coverage gap acknowledgements record why assets are untouched or remain gaps; they never count as covered and never change coverageComplete from false to true without recorded evidence.",
-        "- No exploitation, credential attacks or coverage beyond the agent-chosen MCP tools and sandbox commands is implied.",
+        "- Impact and exploitation are limited only by what the agents actually executed and recorded; the harness does not add deterministic checks or synthetic observations beyond live agent-chosen tools and sandbox commands.",
     ])
     add_section("limitations", "Limitations", lim_intro + "\n\n" + lim_facts)
 
@@ -1095,7 +1111,9 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         f"## {s['title']}\n\n{s['body']}" for s in sections
     ) + "\n"
     meta = {
-        "runId": run_id, "status": data["status"], "phase": "agentic-recon", "generatedAt": data["generated_at"],
+        "runId": run_id, "status": data["status"], "phase": RUN_PHASE,
+        "phaseName": (cfg.phaseName if cfg is not None else PHASE_NAME),
+        "generatedAt": data["generated_at"],
         "authorizationBasis": AUTHORIZATION_BASIS,
         "authorization": data.get("authorization") or {},
         "authorizationMode": (data.get("authorization") or {}).get("mode") or "",

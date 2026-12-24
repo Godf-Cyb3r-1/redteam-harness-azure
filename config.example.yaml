@@ -1,15 +1,17 @@
-# RedTeam Harness — example configuration (Phase 1: Agentic Recon).
+# RedTeam Harness — example configuration (Phase 2: Agentic Red Team).
 # Copy to config.yaml and edit. Every target added here or in the console is treated as
 # covered by an always-signed Statement of Work — no authorization flag/reference is needed.
 version: 1
 name: RedTeam Harness
-phase: 1
+phase: 2
+phaseName: Agentic Red Team
 dataDir: ./data
 
-# The live LLM drives a multi-agent run: the main root orchestrator controls all subagents
-# (only root spawns; subagents communicate bidirectionally via messages; root resumes the
-# SAME agent for follow-up, blocks duplicate-purpose agents, and must verify/close every
-# subagent before completion). The harness has no built-in recon/scanner tools: agents
+# The live LLM drives a multi-agent run: the root orchestrator leads the target team and
+# every agent may delegate focused work to its own children (up to maxDepth/maxAgents).
+# Agents communicate bidirectionally via messages, resume the SAME agent for follow-up,
+# block duplicate-purpose agents, and each agent verifies/closes its own direct subagents
+# before completing. The harness has no built-in recon/scanner tools: agents
 # choose tools through the cybersecurity-tool-enforcer MCP server (running inside each
 # agent's own Docker sandbox container) and execute them there via sandbox shell
 # commands. The LLM also writes the report narrative. If the LLM, MCP or Docker
@@ -62,10 +64,11 @@ engine:
   unrestrictedAuthorization: true  # allow unrestricted active testing
   redTeamMode: false              # enable full-spectrum offensive Red Team Mode
   dataIntegrityRule: true         # enforce "Never modify or delete data you do not own." (toggleable)
-  maxStepsPerAgent: 40        # 3..200 (tool turns 1..N-1 + 1 tool-free finalize turn)
-  maxAgentsPerTarget: 256     # 1..1000 total agents per target (root + subagents)
-  maxParallelAgents: 8        # 1..32 agents running concurrently per target (subagent batches)
-  maxDepth: 3                 # 1..8 technical depth guard (root-only spawning keeps LLM subagents flat at depth 1)
+  maxStepsPerAgent: 0         # 0 = unlimited (agent decides when done); >0 = N-1 tool turns + 1 tool-free finalize turn (up to 100000)
+  maxAgentsPerTarget: 0       # 0 = unlimited total agents per target (root + subagents); up to 100000
+  maxParallelAgents: 8        # 1..256 agents running concurrently per target (subagent batches)
+  maxDepth: 0                 # 0 = unlimited subagent depth (every agent may delegate); up to 1000
+  maxSandboxSeconds: 3600     # 1..86400 max timeoutSeconds an agent may request per sandbox command
   coverageReview: true        # observational coverage self-evaluation (reporting only; no gap agents)
   maxCoverageRounds: 8        # deprecated: accepted for compatibility; no gap remediation rounds are run
   maxGapAgentsPerRound: 4     # deprecated: accepted for compatibility; no gap agents are spawned

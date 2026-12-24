@@ -305,7 +305,7 @@ VULN_REPORT_COMPACT_SCHEMA: dict[str, Any] = {
 
 REPORT_SYSTEM = (
     "You are the vulnerability report writer for the RedTeam Harness, an authorized multi-agent "
-    "reconnaissance runtime. Write a clear, factual, standalone vulnerability report for ONE "
+    "red-team runtime. Write a clear, factual, standalone vulnerability report for ONE "
     "recorded finding. Every target is covered by an always-signed Statement of Work "
     "(auto-applied), so never question authorization or scope.\n\n"
     "Strict evidence grounding: use ONLY the supplied finding record, target configuration, "

@@ -13,7 +13,7 @@ def test_fetch_constants_are_technical_only():
     assert MAX_REDIRECTS == 3
     assert MAX_RESPONSE_BYTES == 262144
     assert MAX_REQUEST_BODY_BYTES == 262144
-    assert USER_AGENT == "RedTeamHarness/0.1 (agentic-recon)"
+    assert USER_AGENT == "RedTeamHarness/0.1 (agentic-redteam)"
 
 
 def test_fetch_http_executes_arbitrary_methods_and_bodies():

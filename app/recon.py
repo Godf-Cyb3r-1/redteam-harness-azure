@@ -23,7 +23,7 @@ DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_REDIRECTS = 3
 MAX_RESPONSE_BYTES = 262144
 MAX_REQUEST_BODY_BYTES = 262144
-USER_AGENT = "RedTeamHarness/0.1 (agentic-recon)"
+USER_AGENT = "RedTeamHarness/0.1 (agentic-redteam)"
 _METHOD_RE = re.compile(r"^[A-Z][A-Z0-9!#$%&'*+.^_`|~-]{0,19}$")
 
 SENSITIVE_PATH_RE = re.compile(

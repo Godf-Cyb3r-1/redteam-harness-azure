@@ -582,7 +582,7 @@ export function ScopeGraph({
           <Network size={26} aria-hidden="true" />
           <h3>No targets configured yet</h3>
           <p>
-            Add a target in Settings, then start an agentic reconnaissance run from Overview. A live LLM orchestrator
+            Add a target in Settings, then start a full-spectrum red-team run from Overview. A live LLM orchestrator
             spawns child agents; each agent chooses tools through the cybersecurity-tool-enforcer MCP and runs them in
             its own Docker sandbox shell, recording evidence-backed findings into the attack-surface board here.
           </p>
@@ -594,7 +594,7 @@ export function ScopeGraph({
           <Network size={26} aria-hidden="true" />
           <h3>No knowledge graph yet</h3>
           <p>
-            Nothing has been recorded for {activeId} yet. Start an agentic recon run from Overview — agents
+            Nothing has been recorded for {activeId} yet. Start a full-spectrum red-team run from Overview — agents
             record findings and knowledge entities/links into the attack-surface, findings, knowledge and any
             topic-specific graph boards they choose.
           </p>

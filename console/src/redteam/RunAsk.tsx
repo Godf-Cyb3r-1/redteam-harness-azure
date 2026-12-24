@@ -548,7 +548,7 @@ export function AskPage({
               >
                 {runs.map((r: any) => (
                   <option key={r.id} value={r.id}>
-                    {r.id} · {normRunStatus(r.status)} · {shortText(r.goal || "Agentic recon run", 90)}
+                    {r.id} · {normRunStatus(r.status)} · {shortText(r.goal || "Red-team run", 90)}
                   </option>
                 ))}
               </select>

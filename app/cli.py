@@ -6,7 +6,7 @@ import json
 import sys
 from typing import Any
 
-from . import PHASE, PHASE_NAME, __version__
+from . import __version__
 from .config import ConfigError, load_config
 
 
@@ -35,7 +35,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             f"LLM is not ready ({detail}); live agentic runs will fail until a working LLM is configured"
         )
     out: dict[str, Any] = {
-        "ok": True, "service": cfg.name, "version": __version__, "phase": PHASE, "phaseName": PHASE_NAME,
+        "ok": True, "service": cfg.name, "version": __version__, "phase": cfg.phase, "phaseName": cfg.phaseName,
         "authorizationBasis": cfg.public_config()["authorizationBasis"],
         "dataDir": str(cfg.data_path()), "db": str(cfg.db_path()),
         "llm": llm,
@@ -65,7 +65,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 1
     from .api import create_app
     app = create_app(cfg)
-    print(f"{cfg.name} {__version__} — phase {PHASE} ({PHASE_NAME}) — http://{args.host}:{args.port}/")
+    print(f"{cfg.name} {__version__} — phase {cfg.phase} ({cfg.phaseName}) — http://{args.host}:{args.port}/")
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
     return 0
 
@@ -123,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--log-level", default="info")
     s.set_defaults(func=cmd_serve)
 
-    r = sub.add_parser("run", help="Run one agentic recon pass synchronously")
+    r = sub.add_parser("run", help="Run one full-spectrum red-team pass synchronously")
     r.add_argument("--config", "-c", default="config.yaml")
     r.add_argument("--goal", "-g", default=None)
     r.add_argument("--target", default=None, help="Restrict the run to one configured target id")

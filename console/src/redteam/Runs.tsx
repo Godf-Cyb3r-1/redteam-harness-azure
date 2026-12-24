@@ -564,7 +564,7 @@ function RunDetail({
                 {fmtDur(run.durationMs)}
               </span>
             </div>
-            <p className="ppx-run-goal">{run.goal || "Agentic reconnaissance run"}</p>
+            <p className="ppx-run-goal">{run.goal || "Full-spectrum red-team run"}</p>
             <div className="ppx-run-stats">
               <span>
                 <b>{runTargets.length}</b> target(s)
@@ -1725,7 +1725,7 @@ export function RunsPage({
         {runsQ.error && <div className="ppx-error">{String((runsQ.error as Error)?.message || runsQ.error)}</div>}
         {!items.length && !runsQ.isLoading && (
           <div className="ppx-muted">
-            No runs recorded{targetId ? ` for ${targetId}` : ""} yet. Start an agentic reconnaissance run from Overview.
+            No runs recorded{targetId ? ` for ${targetId}` : ""} yet. Start a full-spectrum red-team run from Overview.
           </div>
         )}
         <div className="ppx-run-list">
@@ -1745,7 +1745,7 @@ export function RunsPage({
                       <span className="ppx-pill ppx-st-muted">no report</span>
                     )}
                   </div>
-                  <div className="ppx-run-row-goal">{shortText(r.goal || "Agentic reconnaissance run", 190)}</div>
+                  <div className="ppx-run-row-goal">{shortText(r.goal || "Full-spectrum red-team run", 190)}</div>
                   <div className="ppx-run-row-meta">
                     <span>{fmtWhen(r.startedAt)}</span>
                     <span>{fmtDur(r.durationMs)}</span>

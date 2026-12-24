@@ -51,7 +51,7 @@ ASK_SCHEMA: dict[str, Any] = {
 
 ASK_SYSTEM = (
     "You are the run analyst for the RedTeam Harness, an authorized multi-agent red-team "
-    "reconnaissance runtime. The operator is asking about ONE specific run, which may still be "
+    "red-team runtime. The operator is asking about ONE specific run, which may still be "
     "queued/running or may already be completed, failed or stopped. You receive a JSON payload "
     "with the operator's question, recent conversation history for this run, and the complete "
     "bounded run context: run metadata and summary, live progress, targets, agents, findings, "

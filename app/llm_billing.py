@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-CLIENT_USER_AGENT = "RedTeamHarness/0.1 (agentic-recon)"
+CLIENT_USER_AGENT = "RedTeamHarness/0.1 (agentic-redteam)"
 
 # Approximate public list rates, USD per 1M tokens: (input, output, cached_input or None).
 # Used ONLY for providers whose chat response does not include a vendor-computed cost.

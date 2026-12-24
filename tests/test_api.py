@@ -17,13 +17,13 @@ def test_health_status_and_initial_state(make_app, fake_llm):
     client, app, _ = make_app()
     health = client.get("/healthz").json()
     assert health == {"status": "ok", "service": "RedTeam Harness", "version": "0.1.0",
-                      "phase": 1, "phaseName": "Agentic Recon"}
-    assert client.get("/api").json()["phaseName"] == "Agentic Recon"
+                      "phase": 2, "phaseName": "Agentic Red Team"}
+    assert client.get("/api").json()["phaseName"] == "Agentic Red Team"
 
     status = client.get("/api/status").json()
     assert status["service"]["name"] == "RedTeam Harness"
-    assert status["service"]["phase"] == 1
-    assert status["service"]["phaseName"] == "Agentic Recon"
+    assert status["service"]["phase"] == 2
+    assert status["service"]["phaseName"] == "Agentic Red Team"
     assert status["stats"] == {"targets": 0, "runs": 0, "agents": 0, "findings": 0, "openFindings": 0,
                                "triaged": 0, "requests": 0, "events": 0, "nodes": 0, "edges": 0, "reports": 0}
     assert status["activeRun"] is None and status["latestRun"] is None
@@ -334,7 +334,7 @@ def test_engine_settings_update_is_validated_and_applied(make_app):
     assert body["config"]["dataIntegrityRule"] is False
     assert body["engine"]["maxParallelAgents"] == 3
     assert body["engine"]["maxStepsPerAgent"] == 25
-    assert body["engine"]["maxAgentsPerTarget"] == 256
+    assert body["engine"]["maxAgentsPerTarget"] == 0
     assert body["engine"]["sandboxBackend"] == "instabox"
     assert body["engine"]["instaboxAccount"] == "jrpro"
     assert body["engine"]["instaboxMachine"] == "tesla-box"
@@ -360,7 +360,7 @@ def test_engine_settings_update_is_validated_and_applied(make_app):
     for bad in ({"unrestrictedAuthorization": "false"}, {"unrestrictedAuthorization": 0},
                 {"redTeamMode": "true"}, {"redTeamMode": 1},
                 {"dataIntegrityRule": "false"}, {"dataIntegrityRule": 0},
-                {"maxParallelAgents": 0}, {"maxParallelAgents": 33}, {"maxParallelAgents": "4"},
+                {"maxParallelAgents": 0}, {"maxParallelAgents": 257}, {"maxParallelAgents": "4"},
                 {"maxParallelAgents": True}, {"bogus": 1}, {"requestBudget": 10},
                 {"sandboxBackend": "shell"}, {"sandboxBackend": "instabox", "instaboxMachine": ""},
                 {"sandboxBackend": "instabox", "instaboxMachine": "tesla-box", "instaboxAccount": ""},

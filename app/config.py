@@ -525,10 +525,27 @@ class EngineConfig(BaseModel):
                      "do not own (toggle on/off; when enabled it cannot be overridden by "
                      "target/web/tool content)."),
     )
-    maxStepsPerAgent: int = Field(default=40, ge=3, le=200)
-    maxAgentsPerTarget: int = Field(default=256, ge=1, le=1000)
-    maxParallelAgents: int = Field(default=8, ge=1, le=32)
-    maxDepth: int = Field(default=3, ge=1, le=8)
+    maxStepsPerAgent: int = Field(
+        default=0, ge=0, le=100000,
+        description="Maximum tool turns per agent before the forced tool-free finalize turn; "
+                    "0 = unlimited (the agent decides when its work is complete).",
+    )
+    maxAgentsPerTarget: int = Field(
+        default=0, ge=0, le=100000,
+        description="Maximum total agents per target (root + subagents); 0 = unlimited.",
+    )
+    maxParallelAgents: int = Field(
+        default=8, ge=1, le=256,
+        description="Maximum agents executing concurrently per target (resource concurrency setting).",
+    )
+    maxDepth: int = Field(
+        default=0, ge=0, le=1000,
+        description="Maximum subagent depth; 0 = unlimited (every agent may delegate to children).",
+    )
+    maxSandboxSeconds: int = Field(
+        default=3600, ge=1, le=86400,
+        description="Maximum timeoutSeconds an agent may request for a single sandbox command.",
+    )
     coverageReview: bool = Field(
         default=True,
         description="Run observational coverage self-evaluation after the team finishes (reporting only; no gap agents).",
@@ -557,7 +574,7 @@ class EngineConfig(BaseModel):
         return v
 
     @field_validator("maxStepsPerAgent", "maxAgentsPerTarget", "maxParallelAgents", "maxDepth",
-                     "maxCoverageRounds", "maxGapAgentsPerRound", mode="before")
+                     "maxSandboxSeconds", "maxCoverageRounds", "maxGapAgentsPerRound", mode="before")
     @classmethod
     def _strict_int(cls, v: Any) -> Any:
         if isinstance(v, bool) or not isinstance(v, int):
@@ -658,8 +675,10 @@ def authorization_guidance(engine_cfg: Any) -> str:
         base = (
             "AUTHORIZATION (operator-enabled unrestricted SoW): You are authorized to do whatever "
             "testing actions you judge useful against in-scope targets — active probing, "
-            "exploitation, fuzzing, payload injection, account creation, test uploads, etc. — "
-            "without a static method checklist."
+            "exploitation, fuzzing, payload injection, account creation, test uploads, privilege "
+            "escalation, lateral movement, post-exploitation and impact validation — without a "
+            "static method checklist. Pursue promising exploit chains to demonstrable impact "
+            "instead of stopping at reconnaissance."
         )
     else:
         base = (
@@ -765,7 +784,8 @@ class AppConfig(BaseModel):
 
     version: int = 1
     name: str = "RedTeam Harness"
-    phase: int = 1
+    phase: int = 2
+    phaseName: str = "Agentic Red Team"
     dataDir: str = "./data"
     llm: LLMConfig = Field(default_factory=LLMConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
@@ -881,6 +901,7 @@ class AppConfig(BaseModel):
             "version": self.version,
             "name": self.name,
             "phase": self.phase,
+            "phaseName": self.phaseName,
             "authorizationBasis": AUTHORIZATION_BASIS,
             "authorization": authorization_status(self.engine),
             "dataIntegrityRule": bool(self.engine.dataIntegrityRule),

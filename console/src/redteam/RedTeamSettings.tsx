@@ -116,10 +116,11 @@ function engineFormFrom(e: any) {
     unrestrictedAuthorization: d.unrestrictedAuthorization !== false,
     redTeamMode: d.redTeamMode === true,
     dataIntegrityRule: d.dataIntegrityRule !== false,
-    maxStepsPerAgent: String(d.maxStepsPerAgent ?? 40),
-    maxAgentsPerTarget: String(d.maxAgentsPerTarget ?? 48),
-    maxParallelAgents: String(d.maxParallelAgents ?? 4),
-    maxDepth: String(d.maxDepth ?? 3),
+    maxStepsPerAgent: String(d.maxStepsPerAgent ?? 0),
+    maxAgentsPerTarget: String(d.maxAgentsPerTarget ?? 0),
+    maxParallelAgents: String(d.maxParallelAgents ?? 8),
+    maxDepth: String(d.maxDepth ?? 0),
+    maxSandboxSeconds: String(d.maxSandboxSeconds ?? 3600),
     maxCoverageRounds: String(d.maxCoverageRounds ?? 8),
     maxGapAgentsPerRound: String(d.maxGapAgentsPerRound ?? 4),
     coverageReview: d.coverageReview !== false,
@@ -290,6 +291,7 @@ export function RedTeamSettings({ notify }: Props) {
       maxAgentsPerTarget: Number(engineForm.maxAgentsPerTarget),
       maxParallelAgents: Number(engineForm.maxParallelAgents),
       maxDepth: Number(engineForm.maxDepth),
+      maxSandboxSeconds: Number(engineForm.maxSandboxSeconds),
       maxCoverageRounds: Number(engineForm.maxCoverageRounds),
       maxGapAgentsPerRound: Number(engineForm.maxGapAgentsPerRound),
       coverageReview: !!engineForm.coverageReview,
@@ -534,7 +536,7 @@ export function RedTeamSettings({ notify }: Props) {
         title="Targets"
         description={
           <>
-            Web/API URLs, domains, wildcard domains, IP addresses, CIDR networks and IP ranges · Phase {cfg.phase}.
+            Web/API URLs, domains, wildcard domains, IP addresses, CIDR networks and IP ranges · Phase {cfg.phase}: {cfg.phaseName || "Agentic Red Team"}.
             Every target added here is treated as authorised under an always-signed Statement of Work (auto-applied) —
             no authorisation flag or reference is required, and runs are never rejected for authorisation or scope
             reasons.
@@ -543,8 +545,8 @@ export function RedTeamSettings({ notify }: Props) {
       >
         {!targets.length && (
           <div className="pp-muted">
-            No targets configured yet. Add a web/API URL, domain, wildcard, IP, CIDR or IP range to start agentic
-            reconnaissance.
+            No targets configured yet. Add a web/API URL, domain, wildcard, IP, CIDR or IP range to start a
+            full-spectrum red-team run.
           </div>
         )}
         {!!targets.length && (
@@ -1073,47 +1075,60 @@ export function RedTeamSettings({ notify }: Props) {
             </div>
           </div>
           <label className="pp-field">
-            <span>Max parallel agents per target (1–32, concurrency only)</span>
+            <span>Max parallel agents per target (1–256, concurrency only)</span>
             <input
               className="pp-input"
               type="number"
               min={1}
-              max={32}
+              max={256}
               value={engineForm.maxParallelAgents}
               onChange={(e) => setEngineField({ maxParallelAgents: e.target.value })}
             />
           </label>
           <label className="pp-field">
-            <span>Max total agents per target (1–1000)</span>
+            <span>Max total agents per target (0 = unlimited, up to 100000)</span>
             <input
               className="pp-input"
               type="number"
-              min={1}
-              max={1000}
+              min={0}
+              max={100000}
               value={engineForm.maxAgentsPerTarget}
               onChange={(e) => setEngineField({ maxAgentsPerTarget: e.target.value })}
             />
           </label>
           <label className="pp-field">
-            <span>Max steps per agent (3–200)</span>
+            <span>Max steps per agent (0 = unlimited, up to 100000)</span>
             <input
               className="pp-input"
               type="number"
-              min={3}
-              max={200}
+              min={0}
+              max={100000}
               value={engineForm.maxStepsPerAgent}
               onChange={(e) => setEngineField({ maxStepsPerAgent: e.target.value })}
+              title="0 = no fixed step cap: each agent runs until it sets done=true or the operator stops the run."
             />
           </label>
           <label className="pp-field">
-            <span>Max agent depth (1–8)</span>
+            <span>Max subagent depth (0 = unlimited, up to 1000)</span>
+            <input
+              className="pp-input"
+              type="number"
+              min={0}
+              max={1000}
+              value={engineForm.maxDepth}
+              onChange={(e) => setEngineField({ maxDepth: e.target.value })}
+            />
+          </label>
+          <label className="pp-field">
+            <span>Max sandbox command timeout seconds (1–86400)</span>
             <input
               className="pp-input"
               type="number"
               min={1}
-              max={8}
-              value={engineForm.maxDepth}
-              onChange={(e) => setEngineField({ maxDepth: e.target.value })}
+              max={86400}
+              value={engineForm.maxSandboxSeconds}
+              onChange={(e) => setEngineField({ maxSandboxSeconds: e.target.value })}
+              title="Maximum timeoutSeconds an agent may request for one sandbox command."
             />
           </label>
           <label className="pp-field">
