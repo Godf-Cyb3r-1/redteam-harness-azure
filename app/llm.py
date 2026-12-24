@@ -27,6 +27,15 @@ from .llm_billing import estimate_usage_cost
 HTTP_PROVIDERS = frozenset({"ollama", "openai", "opencode-go", "openai-compatible", "anthropic"})
 
 
+def _is_google_gemini_base_url(url: str) -> bool:
+    """Return True for Google AI Studio/Gemini's OpenAI-compatible endpoint."""
+    try:
+        host = (urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "generativelanguage.googleapis.com"
+
+
 class LLMError(Exception):
     """Raised when the configured LLM cannot be reached or returns unusable output."""
 
@@ -599,8 +608,9 @@ class LLMClient:
             "response_format": {"type": "json_object"},
             # `reasoning_effort` is understood by OpenAI-style gateways; Ollama's
             # non-standard `think` field is rejected by some of them, so it is only
-            # sent on the native Ollama path.
-            "reasoning_effort": "none",
+            # sent on the native Ollama path. Google Gemini rejects "none" on
+            # Gemini 3.x models, so use "low" (about 1024 thinking tokens) there.
+            "reasoning_effort": ("low" if _is_google_gemini_base_url(self.llm.baseUrl) else "none"),
         }
         headers = {"Authorization": f"Bearer {self._api_key}", **self._request_headers()}
         try:
@@ -790,7 +800,7 @@ def test_connection(config: AppConfig,
             user="Return the connection test result JSON.",
             schema=schema,
             schema_name="connection_test",
-            max_tokens=160,
+            max_tokens=(2048 if _is_google_gemini_base_url(config.llm.baseUrl) else 160),
             temperature=0.0,
             usage_sink=usage_sink,
         )

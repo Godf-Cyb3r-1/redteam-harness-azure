@@ -445,6 +445,25 @@ records acknowledgement reason/attempted-agent for remaining gaps:
   Coverage evaluation is reporting only: no gap agents are spawned from it; future
   investigation is driven by the autonomous agents and the leads board.
 
+### Using Google Gemini free API (OpenAI-compatible endpoint)
+
+Google AI Studio's Gemini API exposes an OpenAI-compatible Chat Completions endpoint.
+In **Settings → LLM** choose:
+
+- **Provider:** `openai-compatible`
+- **Base URL:** `https://generativelanguage.googleapis.com/v1beta/openai`
+- **Model:** `gemini-3.5-flash-lite` (preferred free-tier balance; fallback `gemini-3.1-flash-lite`)
+- **API key:** Google AI Studio API key (stored write-only in `secrets/llm.key`)
+- Suggested timeouts/retries: timeout ~180–240 s, retries ~4 with backoff ~2 s
+
+For Gemini endpoints the client sends `reasoning_effort: "low"` (Gemini rejects `"none"`
+on Gemini 3.x models) and gives the connection test enough output-token headroom for
+thinking. Free-tier quotas are low and vary by account/model (Flash-Lite models generally
+allow far more requests/day than full Flash models; check AI Studio → Rate limits). One
+multi-agent run makes many LLM calls, so a single free-tier daily quota may be exhausted
+quickly. Google may use free-tier prompts to improve its products — avoid sending sensitive
+client data or credentials on the free tier; use paid tier or a local model for that.
+
 ### CLI
 
 ```bash
@@ -559,7 +578,7 @@ redteam-harness/
 ├── install.sh           one-command installer: venvs, bundled MCPs, browser MCPs, console build, starter config
 ├── console/             React + Vite console (shares PatchPilot's design system)
 │   └── src/redteam/     Runs (agents, MCP/sandbox timeline), ScopeGraph, ActivityLog, RedTeamSettings
-├── tests/               pytest backend suite (140 tests) with a real local fake LLM + HTTP lab + MCP + Docker
+├── tests/               pytest backend suite (141 tests) with a real local fake LLM + HTTP lab + MCP + Docker
 ├── config.yaml          live config
 ├── config.example.yaml  documented template
 ├── secrets/llm.key      write-only LLM key, mode 600 (gitignored)
@@ -637,7 +656,7 @@ Target summaries include `sandboxInventory` (`availableTools`, `wordlists`,
 
 ```bash
 # Backend
-.venv/bin/python -m pytest tests -q  # 140 tests collected
+.venv/bin/python -m pytest tests -q  # 141 tests collected
 
 # Console
 cd console

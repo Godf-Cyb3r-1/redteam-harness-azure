@@ -20,6 +20,9 @@ llm:
   # opencode-go        OpenCode Go OpenAI-compatible API with an API key (configured default)
   # ollama             native Ollama /api/chat, keyless
   # openai-compatible  OpenAI-shaped /chat/completions with an API key (vLLM, LM Studio, gateways)
+  # google gemini free API: use provider openai-compatible, baseUrl
+  #   https://generativelanguage.googleapis.com/v1beta/openai and model gemini-3.5-flash-lite
+  #   (or gemini-3.1-flash-lite); add the Google AI Studio key in Settings -> LLM.
   # openai             hosted OpenAI API with an API key
   # anthropic          hosted Anthropic Messages API with an API key
   # codex              local `codex` CLI session, keyless (optional; requires the CLI on PATH)

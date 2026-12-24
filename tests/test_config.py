@@ -168,6 +168,16 @@ def test_sandbox_proxy_env_override(monkeypatch):
     assert _sandbox_proxy_env()["NO_PROXY"] == "127.0.0.1,localhost"
 
 
+def test_google_gemini_openai_compat_endpoint_detection():
+    from app.llm import _is_google_gemini_base_url
+    assert _is_google_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/openai/")
+    assert _is_google_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/openai")
+    assert not _is_google_gemini_base_url("https://opencode.ai/zen/go/v1")
+    assert not _is_google_gemini_base_url("https://api.openai.com/v1")
+    assert not _is_google_gemini_base_url("http://127.0.0.1:9000/v1")
+    assert not _is_google_gemini_base_url("")
+
+
 def test_engine_config_defaults_and_public_exposure(tmp_path: Path):
     engine = EngineConfig()
     assert engine.unrestrictedAuthorization is True
