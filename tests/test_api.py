@@ -221,7 +221,7 @@ def test_llm_connection_test_endpoint_success(make_app, fake_llm):
 
 
 def test_llm_connection_test_endpoint_redacts_failure(make_app, fake_llm):
-    client, app, _ = make_app()
+    client, app, _ = make_app(config_overrides={"llm": {"retryBackoffSeconds": 0.0}})
     fake_llm.fail("test", "http_error")
     res = client.post("/api/config/llm/test")
     assert res.status_code == 200, res.text
@@ -516,6 +516,39 @@ def test_llm_transient_failure_is_retried(make_app, fake_llm):
     body = res.json()
     assert body["ok"] is True
     assert [c["kind"] for c in fake_llm.calls] == ["test", "test"]
+
+
+def test_llm_rate_limit_honors_retry_after_header(make_app, fake_llm, monkeypatch):
+    import app.llm as llm_module
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm_module.time, "sleep", lambda seconds: sleeps.append(float(seconds)))
+    fake_llm.fail("test", "rate_limit_once")
+    fake_llm.httpd.retry_after_header = "5"
+    client, app, _ = make_app(config_overrides={"llm": {"retryBackoffSeconds": 1.0}})
+    res = client.post("/api/config/llm/test")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["ok"] is True
+    assert [c["kind"] for c in fake_llm.calls] == ["test", "test"]
+    # Exponential base delay would be 1s; the provider's Retry-After: 5 wins as a minimum.
+    assert sleeps == [5.0]
+
+
+def test_llm_rate_limit_retries_with_increasing_delay_then_gives_up(make_app, fake_llm, monkeypatch):
+    import app.llm as llm_module
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm_module.time, "sleep", lambda seconds: sleeps.append(float(seconds)))
+    fake_llm.fail("test", "rate_limit")
+    fake_llm.httpd.retry_after_header = None
+    client, app, _ = make_app(config_overrides={"llm": {"retryBackoffSeconds": 2.0}})
+    res = client.post("/api/config/llm/test")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["ok"] is False
+    assert "HTTP 429" in body["message"]
+    # Default maxRetries=4 means 5 total attempts with doubling delays.
+    assert [c["kind"] for c in fake_llm.calls] == ["test"] * 5
+    assert sleeps == [2.0, 4.0, 8.0, 16.0]
 
 
 def test_program_batch_add_programs_api_and_validation(make_app):

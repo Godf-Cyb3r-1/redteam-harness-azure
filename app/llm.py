@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import secrets
 import shutil
@@ -15,6 +16,8 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -65,6 +68,10 @@ class LLMError(Exception):
 class RetryableLLMError(LLMError):
     """Transient provider failure (timeout, connection error, rate limit, 5xx)."""
 
+    def __init__(self, message: str, *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 class LLMOutputError(LLMError):
     """Provider replied, but the model content was empty, truncated or not valid JSON."""
@@ -78,6 +85,97 @@ class LLMOutputError(LLMError):
 
 def _retryable_status(status_code: int) -> bool:
     return status_code in (408, 409, 425, 429) or status_code >= 500
+
+
+MAX_RETRY_DELAY_SECONDS = 60.0
+
+
+def _parse_retry_after(value: Any) -> float | None:
+    """Parse an HTTP Retry-After value (delta seconds or HTTP-date)."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        if math.isfinite(seconds):
+            return max(0.0, seconds)
+        return None
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(raw)
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
+def _retry_after_from_mapping(mapping: Any) -> float | None:
+    if mapping is None:
+        return None
+    try:
+        items = list(mapping.items())
+    except Exception:
+        return None
+    lowered = {str(k).lower(): v for k, v in items}
+    for key in ("retry-after", "retry_after", "retry_after_seconds"):
+        if key in lowered:
+            seconds = _parse_retry_after(lowered.get(key))
+            if seconds is not None:
+                return seconds
+    return None
+
+
+def _extract_retry_after(resp: Any) -> float | None:
+    """Return provider-requested retry delay from headers or an OpenRouter-style body."""
+    try:
+        seconds = _retry_after_from_mapping(getattr(resp, "headers", None))
+        if seconds is not None:
+            return seconds
+    except Exception:
+        pass
+    try:
+        body = resp.json()
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    candidates: list[Any] = [body]
+    err = body.get("error")
+    if isinstance(err, dict):
+        candidates.append(err)
+        metadata = err.get("metadata")
+        if isinstance(metadata, dict):
+            candidates.append(metadata)
+            candidates.append(metadata.get("headers"))
+    for candidate in candidates:
+        seconds = _retry_after_from_mapping(candidate)
+        if seconds is not None:
+            return seconds
+    return None
+
+
+def _retry_delay(failure_number: int, base_backoff_seconds: float,
+                 retry_after_seconds: float | None = None,
+                 max_delay_seconds: float = MAX_RETRY_DELAY_SECONDS) -> float:
+    """Exponential backoff (base * 2^(n-1)), honoring Retry-After as a minimum, capped."""
+    attempt = max(1, int(failure_number))
+    base = max(0.0, float(base_backoff_seconds or 0.0))
+    cap = max(0.0, float(max_delay_seconds))
+    exponential = min(cap, base * (2 ** (attempt - 1)))
+    if retry_after_seconds is not None:
+        try:
+            requested = float(retry_after_seconds)
+        except (TypeError, ValueError):
+            requested = 0.0
+        if math.isfinite(requested) and requested > 0:
+            return min(cap, max(exponential, requested))
+    return exponential
 
 
 def _is_truncated_finish_reason(reason: Any) -> bool:
@@ -478,7 +576,9 @@ class LLMClient:
                 transport_failures += 1
                 if transport_failures >= attempts:
                     raise LLMError(self.safe_error(exc)) from None
-                delay = min(30.0, backoff * (2 ** (transport_failures - 1)))
+                delay = _retry_delay(
+                    transport_failures, backoff, getattr(exc, "retry_after", None)
+                )
                 if delay > 0:
                     time.sleep(delay)
             except LLMOutputError as exc:
@@ -537,6 +637,12 @@ class LLMClient:
             text = ""
         return redact_text(f"HTTP {resp.status_code}: {text or resp.reason_phrase}", secret)
 
+    def _raise_http_error(self, resp: httpx.Response, prefix: str) -> None:
+        text = f"{prefix} — {self._http_error_text(resp, self._api_key)}"
+        if _retryable_status(resp.status_code):
+            raise RetryableLLMError(text, retry_after=_extract_retry_after(resp))
+        raise LLMError(text)
+
     def _call_ollama(self, *, system: str, user: str, schema: dict[str, Any],
                      max_tokens: int, temperature: float,
                      usage_sink: Callable[[dict[str, Any]], None] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -570,8 +676,7 @@ class LLMClient:
         except httpx.HTTPError as exc:
             raise RetryableLLMError(redact_text(f"Ollama request to {url} failed: {type(exc).__name__}: {exc}", self._api_key)) from None
         if resp.status_code >= 400:
-            err_cls = RetryableLLMError if _retryable_status(resp.status_code) else LLMError
-            raise err_cls(f"Ollama at {url} failed — {self._http_error_text(resp, self._api_key)}")
+            self._raise_http_error(resp, f"Ollama at {url} failed")
         try:
             body = resp.json()
         except Exception:
@@ -648,8 +753,7 @@ class LLMClient:
         except httpx.HTTPError as exc:
             raise RetryableLLMError(redact_text(f"{self.provider} request to {url} failed: {type(exc).__name__}: {exc}", self._api_key)) from None
         if resp.status_code >= 400:
-            err_cls = RetryableLLMError if _retryable_status(resp.status_code) else LLMError
-            raise err_cls(f"{self.provider} at {url} failed — {self._http_error_text(resp, self._api_key)}")
+            self._raise_http_error(resp, f"{self.provider} at {url} failed")
         try:
             body = resp.json()
         except Exception:
@@ -715,8 +819,7 @@ class LLMClient:
         except httpx.HTTPError as exc:
             raise RetryableLLMError(redact_text(f"Anthropic request to {url} failed: {type(exc).__name__}: {exc}", self._api_key)) from None
         if resp.status_code >= 400:
-            err_cls = RetryableLLMError if _retryable_status(resp.status_code) else LLMError
-            raise err_cls(f"Anthropic at {url} failed — {self._http_error_text(resp, self._api_key)}")
+            self._raise_http_error(resp, f"Anthropic at {url} failed")
         try:
             body = resp.json()
         except Exception:

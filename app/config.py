@@ -399,7 +399,7 @@ class LLMConfig(BaseModel):
     apiKeyFile: str = "secrets/llm.key"
     apiKeyEnv: str = "REDTEAM_LLM_API_KEY"
     timeoutSeconds: float = Field(default=120.0, ge=5.0, le=600.0)
-    maxRetries: int = Field(default=2, ge=0, le=5)
+    maxRetries: int = Field(default=4, ge=0, le=5)
     retryBackoffSeconds: float = Field(default=1.0, ge=0.0, le=30.0)
     reasoningEffort: str = Field(
         default="auto",

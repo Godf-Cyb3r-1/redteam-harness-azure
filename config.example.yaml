@@ -34,8 +34,8 @@ llm:
   apiKeyFile: secrets/llm.key         # write-only from the UI, mode 600; ignored by keyless providers
   apiKeyEnv: REDTEAM_LLM_API_KEY      # environment fallback when the key file is absent
   timeoutSeconds: 120.0               # per LLM request, 5..600 seconds
-  maxRetries: 2                       # 0..5 retries on timeout / network / 429 / 5xx
-  retryBackoffSeconds: 1.0            # 0..30 base exponential retry delay
+  maxRetries: 4                       # 0..5 retries on timeout / network / 429 / 5xx
+  retryBackoffSeconds: 1.0            # 0..30 base exponential retry delay; doubles each retry, 60s cap; Retry-After honored as minimum
   reasoningEffort: auto               # auto (OpenRouter omit · Gemini low · others none) | omit | none | minimal | low | medium | high
 
 # Agent engine limits, authorization policy and intelligence-first adaptive mission.

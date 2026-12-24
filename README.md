@@ -468,6 +468,14 @@ multi-agent run makes many LLM calls, so a single free-tier daily quota may be e
 quickly. Google may use free-tier prompts to improve its products — avoid sending sensitive
 client data or credentials on the free tier; use paid tier or a local model for that.
 
+### LLM rate-limit and transient retries
+
+Transient LLM failures (HTTP 408/409/425/429 or 5xx, timeouts, connection errors) are
+retried with exponential backoff: `retryBackoffSeconds × 2^(attempt-1)`, capped at 60 s.
+For rate limits, `Retry-After` (delta seconds or HTTP-date) is honored as a minimum delay,
+including OpenRouter's `retry_after_seconds` field in its JSON error body. The default is
+`maxRetries: 4` (five total attempts); configure both values in **Settings → LLM**.
+
 ### CLI
 
 ```bash

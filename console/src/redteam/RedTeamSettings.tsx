@@ -56,7 +56,7 @@ function llmFormFrom(l: any) {
     apiKeyFile: String(d.apiKeyFile || "secrets/llm.key"),
     apiKeyEnv: String(d.apiKeyEnv || "REDTEAM_LLM_API_KEY"),
     timeoutSeconds: String(d.timeoutSeconds ?? 120),
-    maxRetries: String(d.maxRetries ?? 2),
+    maxRetries: String(d.maxRetries ?? 4),
     retryBackoffSeconds: String(d.retryBackoffSeconds ?? 1),
     reasoningEffort: String(d.reasoningEffort || "auto"),
     apiKey: "",
@@ -1282,7 +1282,7 @@ export function RedTeamSettings({ notify }: Props) {
             />
           </label>
           <label className="pp-field">
-            <span>Max retries on timeout / transient error (0–5)</span>
+            <span>Max retries on timeout / rate limit / 5xx (0–5)</span>
             <input
               className="pp-input"
               type="number"
@@ -1293,7 +1293,7 @@ export function RedTeamSettings({ notify }: Props) {
             />
           </label>
           <label className="pp-field">
-            <span>Retry backoff seconds (0–30)</span>
+            <span>Retry backoff seconds (0–30, doubles each retry, cap 60s, honors Retry-After)</span>
             <input
               className="pp-input"
               type="number"

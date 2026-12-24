@@ -357,10 +357,52 @@ def test_llm_defaults_are_the_opencode_go_backend():
     assert llm.baseUrl == "https://opencode.ai/zen/go/v1"
     assert llm.model == "deepseek-v4.1-flash"
     assert llm.timeoutSeconds == 120.0
-    assert llm.maxRetries == 2
+    assert llm.maxRetries == 4
     assert llm.retryBackoffSeconds == 1.0
     assert llm.reasoningEffort == "auto"
 
+
+def test_reasoning_effort_and_retry_helpers():
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+    import httpx
+    from app.llm import (
+        _extract_retry_after,
+        _parse_retry_after,
+        _retry_delay,
+    )
+    assert _parse_retry_after("5") == 5.0
+    assert _parse_retry_after(" 2.5 ") == 2.5
+    assert _parse_retry_after("0") == 0.0
+    assert _parse_retry_after("-3") == 0.0
+    assert _parse_retry_after("") is None
+    assert _parse_retry_after("not-a-date") is None
+    future_http_date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=5), usegmt=True)
+    parsed_date = _parse_retry_after(future_http_date)
+    assert parsed_date is not None and 3.0 <= parsed_date <= 6.0
+    # Header takes precedence.
+    header_resp = httpx.Response(429, headers={"Retry-After": "7"},
+                                 json={"error": {"metadata": {"retry_after_seconds": 3}}})
+    assert _extract_retry_after(header_resp) == 7.0
+    # OpenRouter embeds retry_after_seconds in the error JSON body (with a headers map).
+    body_resp = httpx.Response(429, json={"error": {"message": "Provider returned error", "metadata": {
+        "retry_after_seconds": 5, "headers": {"Retry-After": "5"},
+    }}})
+    assert _extract_retry_after(body_resp) == 5.0
+    no_header = httpx.Response(429, json={"error": {"metadata": {"retry_after_seconds": 4}}})
+    assert _extract_retry_after(no_header) == 4.0
+    assert _extract_retry_after(httpx.Response(429, text="not json")) is None
+    # Exponential growth, zero backoff, and Retry-After as a minimum with a hard cap.
+    assert _retry_delay(1, 1.0) == 1.0
+    assert _retry_delay(2, 1.0) == 2.0
+    assert _retry_delay(3, 1.0) == 4.0
+    assert _retry_delay(4, 1.0) == 8.0
+    assert _retry_delay(8, 1.0) == 60.0
+    assert _retry_delay(1, 0.0) == 0.0
+    assert _retry_delay(1, 1.0, 5.0) == 5.0
+    assert _retry_delay(2, 1.0, 5.0) == 5.0
+    assert _retry_delay(4, 1.0, 5.0) == 8.0
+    assert _retry_delay(1, 1.0, 999.0) == 60.0
 
 def test_llm_provider_and_endpoint_validation():
     with pytest.raises(ValidationError):

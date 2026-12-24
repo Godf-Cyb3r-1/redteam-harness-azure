@@ -1496,6 +1496,17 @@ class _FakeLLMHandler(BaseHTTPRequestHandler):
             body = json.dumps({"error": {"message": f"upstream rejected credential: {auth}"}}).encode()
             self._send(500, body)
             return
+        if mode == "rate_limit":
+            body = json.dumps({"error": {"message": "rate limited by upstream provider"}}).encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            retry_after = getattr(server, "retry_after_header", "1")
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         finish_reason = "stop"
         if mode == "empty":
             content = ""
@@ -1541,6 +1552,7 @@ class FakeLLM:
     def __init__(self) -> None:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _FakeLLMHandler)
         self.httpd.fail = {}  # type: ignore[attr-defined]
+        self.httpd.retry_after_header = "1"  # type: ignore[attr-defined]
         self.httpd.finalize_fail_mode = None  # type: ignore[attr-defined]
         self.httpd.fail_seen = {}  # type: ignore[attr-defined]
         self.httpd.fail_lock = threading.Lock()  # type: ignore[attr-defined]

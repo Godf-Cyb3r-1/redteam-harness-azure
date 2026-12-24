@@ -726,7 +726,7 @@ def test_sandbox_missing_image_fails_run(lab_server, make_app, fake_llm, monkeyp
 
 def test_llm_agent_failure_fails_run_and_redacts_key(lab_server, make_app, fake_llm):
     fake_llm.fail("agent", "http_error")
-    client, app, _ = make_app()
+    client, app, _ = make_app(config_overrides={"llm": {"retryBackoffSeconds": 0.0}})
     add_target(client, lab_server)
     run = run_and_wait(client)
     run_id = run["id"]
@@ -768,7 +768,7 @@ def test_llm_agent_failure_fails_run_and_redacts_key(lab_server, make_app, fake_
     assert report["meta"]["narrativeGenerated"] is True and report["meta"]["reportError"] is None
     assert "HTTP 500" in report["markdown"] and "[redacted]" in report["markdown"]
     assert SECRET not in json.dumps(report_payload)
-    assert [c["kind"] for c in fake_llm.calls] == ["agent"] * 3 + ["report"]
+    assert [c["kind"] for c in fake_llm.calls] == ["agent"] * 5 + ["report"]
 
 
 def test_failed_report_run_can_resume_and_regenerate_report(lab_server, make_app, fake_llm):
@@ -830,7 +830,7 @@ def test_failed_report_run_can_resume_and_regenerate_report(lab_server, make_app
 
 def test_resume_after_agent_llm_failure_same_run(lab_server, make_app, fake_llm):
     fake_llm.fail("agent", "http_error")
-    client, app, _ = make_app()
+    client, app, _ = make_app(config_overrides={"llm": {"retryBackoffSeconds": 0.0}})
     add_target(client, lab_server)
     run = run_and_wait(client)
     run_id = run["id"]
@@ -1027,7 +1027,7 @@ def test_subagent_spawn_is_rejected_and_only_root_controls_subagents(lab_server,
 def test_report_llm_failure_marks_run_failed_and_saves_failure_report(
         lab_server, make_app, fake_llm, mode, needle):
     fake_llm.fail("report", mode)
-    client, app, _ = make_app()
+    client, app, _ = make_app(config_overrides={"llm": {"retryBackoffSeconds": 0.0}})
     add_target(client, lab_server)
     run = run_and_wait(client)
     run_id = run["id"]
@@ -1079,7 +1079,7 @@ def test_report_llm_failure_marks_run_failed_and_saves_failure_report(
     assert SECRET not in html.text
     if mode == "http_error":
         # Transient 5xx responses are retried before the report fails.
-        assert [c["kind"] for c in fake_llm.calls] == ["agent"] * 8 + ["coverage"] + ["report"] * 3
+        assert [c["kind"] for c in fake_llm.calls] == ["agent"] * 8 + ["coverage"] + ["report"] * 5
     else:
         assert [c["kind"] for c in fake_llm.calls] == AGENT_CALL_KINDS
 
@@ -2516,9 +2516,10 @@ def test_operator_task_can_be_injected_live_and_agent_executes_it(lab_server, ma
 def test_operator_task_queued_on_failed_run_can_auto_resume_same_run(lab_server, make_app, fake_llm):
     fake_llm.fail("agent", "http_error")
     fake_llm.httpd.agent_mode = "operator_task_probe"
-    client, app, _ = make_app(config_overrides={"engine": {
-        "sandboxBackend": "local", "maxParallelAgents": 1,
-    }})
+    client, app, _ = make_app(config_overrides={
+        "llm": {"retryBackoffSeconds": 0.0},
+        "engine": {"sandboxBackend": "local", "maxParallelAgents": 1},
+    })
     add_target(client, lab_server)
     run = run_and_wait(client)
     run_id = run["id"]
