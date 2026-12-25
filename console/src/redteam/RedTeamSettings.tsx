@@ -368,7 +368,9 @@ export function RedTeamSettings({ notify }: Props) {
         program: bulkProgram.trim(),
       });
       if (Array.isArray(res?.targets)) setCfg((c: any) => (c ? { ...c, targets: res.targets } : c));
-      notify(`Saved ${lines.length} target(s) — ${res?.createdCount ?? 0} new, ${res?.updatedCount ?? 0} updated.`);
+      const createdCount = Number(res?.createdCount ?? 0);
+      const updatedCount = Number(res?.updatedCount ?? 0);
+      notify(`Saved ${createdCount + updatedCount} target(s) — ${createdCount} new, ${updatedCount} updated.`);
       setBulkText("");
       setBulkDescription("");
       setBulkTags("");
@@ -665,20 +667,22 @@ export function RedTeamSettings({ notify }: Props) {
           <div className="pp-editor">
             <h3>Add multiple targets</h3>
             <div className="pp-muted" style={{ marginBottom: 6 }}>
-              One target per line. Mixed target types are auto-detected: URLs, bare domains, wildcard domains
-              (<span className="pp-mono">*.example.com</span>), IPs, CIDRs (<span className="pp-mono">10.0.0.0/24</span>)
-              and IP ranges (<span className="pp-mono">192.168.1.10-192.168.1.50</span>). IDs are generated
-              automatically and deduplicated. Set a Program to group all added targets (wildcard, API,
-              domain, single URL, IP/network...) under shared program knowledge for sequential continuation.
+              One target per line, or paste a sentence/instruction containing targets (for example
+              “find subdomains of every google.com and do the testing”). Mixed target types are auto-detected:
+              URLs, bare domains, wildcard domains (<span className="pp-mono">*.example.com</span>), IPs,
+              CIDRs (<span className="pp-mono">10.0.0.0/24</span>) and IP ranges
+              (<span className="pp-mono">192.168.1.10-192.168.1.50</span>). IDs are generated automatically and
+              deduplicated. Set a Program to group all added targets (wildcard, API, domain, single URL,
+              IP/network...) under shared program knowledge for sequential continuation.
             </div>
             <label className="pp-field">
-              <span>Targets *</span>
+              <span>Targets or text *</span>
               <textarea
                 className="pp-input"
                 rows={6}
                 value={bulkText}
                 onChange={(e) => setBulkText(e.target.value)}
-                placeholder={"https://app.example.com/\napi.example.com\n*.example.org\n10.0.0.0/24\n192.168.1.10-192.168.1.50"}
+                placeholder={"https://app.example.com/\napi.example.com\n*.example.org\n10.0.0.0/24\n192.168.1.10-192.168.1.50\nfind subdomains of every google.com and do the testing"}
               />
             </label>
             <div className="pp-grid">

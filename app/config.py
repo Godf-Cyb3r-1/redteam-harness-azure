@@ -260,6 +260,106 @@ def suggest_target_id(raw: str) -> str:
     return cleaned or "target"
 
 
+_NON_TARGET_FILE_SUFFIXES = frozenset({
+    "json", "js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "html", "htm",
+    "xml", "yaml", "yml", "txt", "md", "markdown", "csv", "tsv", "log", "conf",
+    "config", "ini", "toml", "env", "lock", "py", "rb", "php", "java", "class",
+    "jar", "go", "rs", "c", "cpp", "hpp", "cs", "sh", "bash", "zsh", "ps1", "bat",
+    "cmd", "exe", "dll", "so", "dylib", "png", "jpg", "jpeg", "gif", "svg", "webp",
+    "ico", "pdf", "zip", "tar", "gz", "tgz", "bz2", "xz", "rar", "7z", "mp3", "mp4",
+    "mov", "avi", "wav", "apk", "ipa", "dmg", "iso", "img", "bin", "dat", "sql",
+    "db", "sqlite", "pkl", "pickle",
+})
+_TARGET_URL_RE = re.compile(r"(?i)\bhttps?://[^\s<>\"'`]+")
+_TARGET_CIDR_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}(?!\w)")
+_TARGET_IP_RANGE_RE = re.compile(
+    r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}\s*-\s*(?:(?:\d{1,3}\.){3})?\d{1,3}(?!\w)"
+)
+_TARGET_WILDCARD_RE = re.compile(
+    r"(?<![\w*])\*\.[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?![A-Za-z0-9_./-])"
+)
+_TARGET_IPV6_RE = re.compile(
+    r"(?<![0-9A-Za-z:])(?:"
+    r"(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?"
+    r"|:(?::[0-9A-Fa-f]{1,4}){1,7}"
+    r")(?![0-9A-Za-z:])"
+)
+_TARGET_IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+_TARGET_DOMAIN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.@/-])"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}(?![A-Za-z0-9_-])"
+)
+
+
+def _trim_target_candidate(raw: str) -> str:
+    s = str(raw or "").strip()
+    while s and s[-1] in ".,;:!?\"'":
+        s = s[:-1]
+    for opener, closer in (("(", ")"), ("[", "]"), ("{", "}")):
+        while s.endswith(closer) and s.count(closer) > s.count(opener):
+            s = s[:-1]
+    return s.strip()
+
+
+def extract_target_values(text: str) -> list[str]:
+    """Extract normalized target values from free text or a multi-target list.
+
+    The input may contain one target per line, multiple targets in prose, or a
+    natural-language instruction such as "find subdomains of every google.com and
+    do the testing". URLs, bare domains, wildcards, IPs, CIDRs and IP ranges are
+    supported; obvious file names in instructions (for example openapi.json) are
+    ignored. No network access is performed.
+    """
+    source = str(text or "")
+    if not source.strip():
+        return []
+    spans: list[tuple[int, int]] = []
+    records: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+
+    def overlaps(start: int, end: int) -> bool:
+        return any(start < e and end > s for s, e in spans)
+
+    def add(raw: str, start: int, end: int, *, bare_domain: bool = False) -> None:
+        candidate = _trim_target_candidate(raw)
+        if bare_domain and candidate:
+            suffix = candidate.rsplit(".", 1)[-1].lower()
+            if suffix in _NON_TARGET_FILE_SUFFIXES:
+                return
+        try:
+            kind = infer_target_kind(candidate)
+            normalized = normalize_target_value(candidate, kind)
+        except ValueError:
+            return
+        key = f"{kind}:{normalized.lower() if kind != 'web' else normalized}"
+        if key not in seen:
+            seen.add(key)
+            records.append((start, normalized, key))
+
+    patterns: list[tuple[re.Pattern[str], bool]] = [
+        (_TARGET_URL_RE, False),
+        (_TARGET_CIDR_RE, False),
+        (_TARGET_IP_RANGE_RE, False),
+        (_TARGET_WILDCARD_RE, False),
+        (_TARGET_IPV6_RE, False),
+        (_TARGET_IPV4_RE, False),
+        (_TARGET_DOMAIN_RE, True),
+    ]
+    for pattern, bare_domain in patterns:
+        for match in pattern.finditer(source):
+            start, end = match.span()
+            if overlaps(start, end):
+                continue
+            # Reserve the matched span so a shorter inner token (e.g. the domain
+            # inside a URL or wildcard) is never extracted separately.
+            spans.append((start, end))
+            add(match.group(0), start, end, bare_domain=bare_domain)
+    records.sort(key=lambda item: item[0])
+    return [item[1] for item in records]
+
+
 def normalize_program_id(raw: Any) -> str:
     """Normalize an optional program/group key shared by multiple targets."""
     s = str(raw or "").strip().lower()

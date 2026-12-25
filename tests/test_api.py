@@ -290,6 +290,79 @@ def test_runs_validation_errors(make_app):
     assert client.get("/api/nope").status_code == 404
 
 
+def test_run_text_input_adds_target_and_uses_full_text_as_goal(lab_server, make_app, fake_llm):
+    client, app, _ = make_app(config_overrides={"engine": {
+        "sandboxBackend": "local", "maxParallelAgents": 1,
+    }})
+    text = f"find issues on {lab_server.url}/ and do the testing"
+    res = client.post("/api/runs", json={"text": text})
+    assert res.status_code == 201, res.text
+    body = res.json()
+    run = body["run"]
+    expected_url = lab_server.url + "/"
+    assert run["goal"] == text
+    assert run["targetIds"] == ["127.0.0.1"]
+    assert body["parsedTargets"] == [expected_url]
+    assert [t["url"] for t in body["addedTargets"]] == [expected_url]
+    assert body["addedTargets"][0]["kind"] == "web"
+    assert [t["url"] for t in client.get("/api/targets").json()["targets"]] == [expected_url]
+    final = wait_for_status(client, run["id"], timeout=90.0)
+    assert final["status"] == "completed", (final.get("error"), final.get("summary"))
+
+
+def test_run_text_input_adds_multiple_targets_in_one_run(lab_server, make_server, make_app, fake_llm):
+    second = make_server()
+    client, app, _ = make_app(config_overrides={"engine": {
+        "sandboxBackend": "local", "maxParallelAgents": 1,
+    }})
+    text = f"Scan {lab_server.url}/ and {second.url}/ for auth issues"
+    res = client.post("/api/runs", json={"text": text})
+    assert res.status_code == 201, res.text
+    body = res.json()
+    run = body["run"]
+    assert run["goal"] == text
+    assert set(body["parsedTargets"]) == {lab_server.url + "/", second.url + "/"}
+    added = body["addedTargets"]
+    assert len(added) == 2 and len({t["id"] for t in added}) == 2
+    assert {t["url"] for t in added} == {lab_server.url + "/", second.url + "/"}
+    assert set(run["targetIds"]) == {t["id"] for t in added}
+    targets = client.get("/api/targets").json()["targets"]
+    assert {t["url"] for t in targets} == {lab_server.url + "/", second.url + "/"}
+    final = wait_for_status(client, run["id"], timeout=120.0)
+    assert final["status"] == "completed", (final.get("error"), final.get("summary"))
+    assert set(final["targetIds"]) == set(run["targetIds"])
+
+
+def test_run_text_target_reuse_deduplication_and_program_guard(make_app, fake_llm):
+    client, app, _ = make_app(config_overrides={"engine": {"sandboxBackend": "local"}})
+    res = client.post("/api/config/targets", json={
+        "id": "existing", "kind": "domain", "url": "google.com",
+    })
+    assert res.status_code == 201, res.text
+
+    # Mentioning the same target in free text reuses it; only genuinely new targets are added.
+    matched, added = app.state.settings.ensure_targets(
+        ["google.com", "example.com", "google.com", "*.example.org"],
+    )
+    assert [t["id"] for t in matched] == ["existing", "example.com", "wildcard-example.org"]
+    assert [t["id"] for t in added] == ["example.com", "wildcard-example.org"]
+    matched_again, added_again = app.state.settings.ensure_targets(
+        ["google.com", "example.com", "*.example.org"],
+    )
+    assert [t["id"] for t in matched_again] == ["existing", "example.com", "wildcard-example.org"]
+    assert added_again == []
+    assert len(client.get("/api/targets").json()["targets"]) == 3
+
+    # Program runs cannot be combined with explicit target values parsed from text.
+    res = client.post("/api/runs", json={
+        "text": "find subdomains of every google.com and do the testing",
+        "programId": "cannot-combine",
+    })
+    assert res.status_code == 400
+    assert "programId" in res.json()["detail"]
+    assert len(client.get("/api/targets").json()["targets"]) == 3
+
+
 def test_config_hot_reload_picks_up_hand_edits(make_app, tmp_path):
     client, app, cfg_path = make_app()
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
@@ -419,6 +492,35 @@ def test_mixed_target_kinds_bulk_add_and_auto_ids(make_app):
     before = len(client.get("/api/targets").json()["targets"])
     r = client.post("/api/config/targets", json={"targets": ["*.ok.example", "not a valid target"]})
     assert r.status_code == 400
+    assert len(client.get("/api/targets").json()["targets"]) == before
+
+
+def test_bulk_targets_extracts_targets_from_sentence_lines(make_app):
+    client, app, _ = make_app()
+    res = client.post("/api/config/targets", json={
+        "targets": [
+            "find subdomains of every google.com and do the testing",
+            "check https://app.example.test/ and api.example.test, plus *.example.org",
+        ],
+        "description": "from text",
+        "tags": ["text-batch"],
+    })
+    assert res.status_code == 201, res.text
+    body = res.json()
+    assert body["createdCount"] == 4 and body["updatedCount"] == 0
+    # targets includes the complete current config; inspect the batch-created subset by description.
+    created = {t["url"]: t for t in body["targets"] if t.get("description") == "from text"}
+    assert set(created) == {
+        "google.com", "https://app.example.test/", "api.example.test", "*.example.org",
+    }
+    assert created["google.com"]["kind"] == "domain"
+    assert created["https://app.example.test/"]["kind"] == "web"
+    assert created["*.example.org"]["kind"] == "wildcard"
+    assert all(t["tags"] == ["text-batch"] for t in created.values())
+    # Lines with no recognizable target still fail atomically as before.
+    before = len(client.get("/api/targets").json()["targets"])
+    bad = client.post("/api/config/targets", json={"targets": ["not a target with no domain"]})
+    assert bad.status_code == 400
     assert len(client.get("/api/targets").json()["targets"]) == before
 
 

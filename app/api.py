@@ -13,7 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from . import __version__
 from .ask import AskError, answer_run_question
-from .config import AppConfig, ConfigError, normalize_program_id
+from .config import AppConfig, ConfigError, extract_target_values, normalize_program_id
 from .db import FINDING_STATUSES, Database
 from .engine import RunConflictError, RunEngine, resolve_host
 from .kg import BOARD_KEY, KnowledgeGraph
@@ -38,6 +38,7 @@ class RunRequest(BaseModel):
     goal: str | None = None
     targetIds: list[str] | None = None
     programId: str | None = None
+    text: str | None = None
 
 
 class AskRequest(BaseModel):
@@ -502,14 +503,37 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.post("/api/runs", status_code=201)
     def create_run(payload: RunRequest | None = Body(default=None)) -> dict[str, Any]:
         payload = payload or RunRequest()
+        run_text = str(payload.text or "").strip()
+        run_goal = str(payload.goal or "").strip() or (run_text or None)
+        target_ids = list(payload.targetIds) if payload.targetIds else None
+        parsed_values: list[str] = []
+        added_targets: list[dict[str, Any]] = []
+        matched_targets: list[dict[str, Any]] = []
+        if run_text:
+            parsed_values = extract_target_values(run_text)
+            if parsed_values and payload.programId:
+                raise HTTPException(
+                    400, "Use either programId or explicit target values in text, not both."
+                )
+            if parsed_values:
+                matched_targets, added_targets = settings.ensure_targets(
+                    parsed_values, description="Added from run input",
+                )
+                target_ids = [str(t["id"]) for t in matched_targets]
         try:
-            run = engine.start_run(goal=payload.goal, target_ids=payload.targetIds,
+            run = engine.start_run(goal=run_goal, target_ids=target_ids,
                                    program_id=payload.programId)
         except RunConflictError as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return {"run": run_detail(run["id"])}
+        result: dict[str, Any] = {"run": run_detail(run["id"])}
+        if parsed_values:
+            result["parsedTargets"] = parsed_values
+            result["matchedTargets"] = matched_targets
+        if added_targets:
+            result["addedTargets"] = added_targets
+        return result
 
     @app.get("/api/runs")
     def list_runs(limit: int = Query(default=50, ge=1, le=500), targetId: str | None = Query(default=None)) -> dict[str, Any]:

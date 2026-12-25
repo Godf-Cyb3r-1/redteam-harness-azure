@@ -402,6 +402,32 @@ ranges** to paste many mixed targets one per line; `POST /api/config/targets` al
 accepts `{"targets": [...]}` for atomic batch creation with optional shared
 `description`/`tags`.
 
+**One-box Start a run input (targets + mission):** The Overview **Start a run** box
+accepts multiple targets and a natural-language instruction together, for example:
+
+```text
+find subdomains of every google.com and do the testing
+```
+
+or a pasted list with a mission:
+
+```text
+https://app.example.com
+api.example.com
+*.example.org
+10.0.0.0/24
+Check for auth and business-logic flaws.
+```
+
+URLs, bare domains, wildcards, IPs, CIDRs and IP ranges found anywhere in the text are
+auto-detected. New ones are added to the target configuration automatically (existing
+equal kind+value targets are reused without duplication), those explicit targets are
+used for the run, and the full text becomes the run goal. If no target is found in the
+text, the selected target pill (or all configured targets, or a program button) is used
+as before. `POST /api/runs` exposes the same behavior with `{"text": "..."}`; the
+response includes `parsedTargets`, `matchedTargets` and any `addedTargets`. A `text`
+containing explicit targets cannot be combined with `programId`.
+
 ### Programs (multi-target groups) & shared knowledge
 
 Optional target field `program` groups mixed target types (wildcard, domain, API, web
@@ -681,7 +707,7 @@ All query parameters are camelCase. Reads return camelCase fields.
 | POST | `/api/findings/{id}/report` | Generate/regenerate the per-finding vulnerability report (`captureScreenshot` default true, optional validated `screenshotUrl`); returns stored report, screenshots, LLM metadata and export links. 400 invalid URL, 404 missing finding, 502 LLM failure |
 | GET | `/api/findings/{id}/report?format=json\|md\|html\|pdf[&download=1]` | Stored vulnerability report export (JSON metadata, Markdown, standalone HTML with embedded verified screenshots, PDF via Chromium); 404 missing finding/report, 422 invalid format, 503 Chromium unavailable/failed |
 | GET | `/api/findings/{id}/report/screenshots/{shotId}` | Serve a DB-registered managed screenshot after SHA-256/PNG verification; 404 on missing/tampered/non-PNG |
-| POST | `/api/runs` | Start a run (`goal`, optional `targetIds`, or `programId` for all targets in a program) |
+| POST | `/api/runs` | Start a run (`goal`, optional `targetIds`, or `programId` for all targets in a program). With `text`, targets found in free text/multi-target input are auto-added or reused, used for the run, and the full text becomes the goal; returns `parsedTargets`/`matchedTargets`/`addedTargets` |
 | GET | `/api/runs`, `/api/runs/{id}` | List/detail runs (detail includes persisted agents) |
 | POST | `/api/runs/{id}/stop` | Stop at the next safe step |
 | POST | `/api/runs/{id}/resume` | Resume a failed/stopped run (or one with incomplete targets) in place on the same run id |

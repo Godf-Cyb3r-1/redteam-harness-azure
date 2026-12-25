@@ -20,8 +20,10 @@ from .config import (
     EngineConfig,
     LLMConfig,
     TargetConfig,
+    extract_target_values,
     infer_target_kind,
     load_config,
+    normalize_target_value,
     suggest_target_id,
 )
 
@@ -157,6 +159,19 @@ class SettingsManager:
             raise SettingsError("targets must be a non-empty array of target values or objects.")
         if len(raw_items) > 200:
             raise SettingsError("A batch can contain at most 200 targets.")
+        expanded_items: list[Any] = []
+        for raw in raw_items:
+            if isinstance(raw, str):
+                extracted = extract_target_values(raw)
+                if extracted:
+                    expanded_items.extend(extracted)
+                else:
+                    expanded_items.append(raw)
+            else:
+                expanded_items.append(raw)
+        if len(expanded_items) > 200:
+            raise SettingsError("A batch can contain at most 200 targets.")
+        raw_items = expanded_items
         defaults: dict[str, Any] = {}
         for key in ("description", "tags", "program"):
             if key in payload:
@@ -228,6 +243,74 @@ class SettingsManager:
                 else:
                     updated_count += 1
             return results, created_count, updated_count
+
+    def ensure_targets_from_text(self, text: str, *,
+                                 description: str = "Added from run input",
+                                 tags: list[str] | None = None,
+                                 program: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Extract and ensure targets mentioned in a combined run input.
+
+        Returns (matched_targets, created_targets) in input order. Existing targets
+        with the same kind and normalized value are reused without modification.
+        """
+        return self.ensure_targets(
+            extract_target_values(text), description=description, tags=tags, program=program,
+        )
+
+    def ensure_targets(self, values: list[str], *,
+                       description: str = "Added from run input",
+                       tags: list[str] | None = None,
+                       program: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Ensure normalized target values exist, reusing equal targets and adding new ones."""
+        prepared_values: list[tuple[str, str]] = []
+        for raw in values or []:
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            try:
+                kind = infer_target_kind(value)
+                normalized = normalize_target_value(value, kind)
+            except ValueError:
+                continue
+            prepared_values.append((kind, normalized))
+        if not prepared_values:
+            return [], []
+        with self._lock:
+            cfg = self._candidate()
+            existing_by_key = {(t.kind, t.url): t for t in cfg.targets}
+            used_ids = {t.id for t in cfg.targets}
+            selected_ids: list[str] = []
+            created_ids: list[str] = []
+            for kind, normalized in prepared_values:
+                key = (kind, normalized)
+                existing = existing_by_key.get(key)
+                if existing is None:
+                    base_id = suggest_target_id(normalized)
+                    candidate = base_id
+                    n = 2
+                    while candidate in used_ids:
+                        candidate = f"{base_id[:58]}-{n}"
+                        n += 1
+                    data: dict[str, Any] = {
+                        "id": candidate, "kind": kind, "url": normalized,
+                        "description": description,
+                    }
+                    if tags:
+                        data["tags"] = list(tags)
+                    if program:
+                        data["program"] = program
+                    target = TargetConfig.model_validate(data)
+                    cfg.targets.append(target)
+                    used_ids.add(candidate)
+                    existing_by_key[key] = target
+                    created_ids.append(candidate)
+                    existing = target
+                if existing.id not in selected_ids:
+                    selected_ids.append(existing.id)
+            saved = self._save(cfg) if created_ids else self.config
+            matched = [saved.target(tid).public_dict() for tid in selected_ids if saved.target(tid)]
+            created = [saved.target(tid).public_dict() for tid in created_ids if saved.target(tid)]
+            return matched, created
 
     def delete_target(self, target_id: str) -> bool:
         with self._lock:

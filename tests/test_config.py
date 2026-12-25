@@ -13,6 +13,7 @@ from app.config import (
     LLMConfig,
     ReportingConfig,
     TargetConfig,
+    extract_target_values,
     infer_target_kind,
     load_config,
     normalize_target_url,
@@ -137,6 +138,51 @@ def test_target_rejects_unknown_fields_and_bad_kind(tmp_path: Path):
     payload = target_payload("../bad", "http://127.0.0.1:8080/")
     with pytest.raises(ConfigError):
         load_config(write_config(tmp_path, targets=[payload]))
+
+
+def test_extract_target_values_from_natural_language_and_lists():
+    # Natural-language mission: domain target extracted from the instruction.
+    assert extract_target_values(
+        "find subdomains of every google.com and do the testing"
+    ) == ["google.com"]
+    assert extract_target_values(
+        "Test example.com and acme.co.uk thoroughly"
+    ) == ["example.com", "acme.co.uk"]
+    assert extract_target_values(
+        "check foo@example.com and version 1.2.3 and app.js and /openapi.json"
+    ) == []
+
+    # Multiple mixed targets in one text box, in input order and deduplicated.
+    text = (
+        "https://app.example.com/path?x=1\n"
+        "api.example.com\n"
+        "*.example.org\n"
+        "10.0.0.0/24\n"
+        "192.168.1.10-192.168.1.50\n"
+        "127.0.0.1\n"
+        "2001:db8::1\n"
+        "duplicate https://app.example.com/path?x=1 and api.example.com"
+    )
+    assert extract_target_values(text) == [
+        "https://app.example.com/path?x=1",
+        "api.example.com",
+        "*.example.org",
+        "10.0.0.0/24",
+        "192.168.1.10-192.168.1.50",
+        "127.0.0.1",
+        "2001:db8::1",
+    ]
+
+    # URLs/wildcards are not split into inner bare-domain duplicates; punctuation is trimmed.
+    assert extract_target_values(
+        "Check (https://app.example.com/a), *.example.org, and http://127.0.0.1:8080/."
+    ) == [
+        "https://app.example.com/a",
+        "*.example.org",
+        "http://127.0.0.1:8080/",
+    ]
+    assert extract_target_values("") == []
+    assert extract_target_values("just some words with no targets") == []
 
 
 def test_no_request_policy_section_is_accepted(tmp_path: Path):

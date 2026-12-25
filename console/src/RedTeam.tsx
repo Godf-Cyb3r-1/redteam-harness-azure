@@ -243,21 +243,27 @@ export function RedTeam() {
       setView("settings");
       return;
     }
-    if (!targets.length) {
-      notify("Add a target in Settings before starting a run.", true);
-      setView("settings");
+    const text = goal.trim();
+    if (!targets.length && !text) {
+      notify("Type one or more targets (or add a target in Settings) before starting.", true);
       return;
     }
     setBusy("run");
     try {
       const body: any = {};
-      if (goal.trim()) body.goal = goal.trim();
+      if (text) body.text = text;
       if (targetId) body.targetIds = [targetId];
       const res = await rtPost<any>("/api/runs", body);
       const rid = res?.run?.id;
       if (rid) setRunSel(String(rid));
       setGoal("");
-      notify(rid ? `Recon run ${rid} started.` : "Recon run started.");
+      const added = Array.isArray(res?.addedTargets) ? res.addedTargets : [];
+      const used = Array.isArray(res?.run?.targetIds) ? res.run.targetIds : [];
+      const addedText = added.length
+        ? ` Added ${added.length} new target(s): ${added.slice(0, 4).map((t: any) => t.id).join(", ")}${added.length > 4 ? "…" : ""}.`
+        : "";
+      const targetText = used.length ? ` for ${used.length} target(s)` : "";
+      notify(rid ? `Run ${rid} started${targetText}.${addedText}` : `Run started.${addedText}`);
       refreshAll();
     } catch (e: any) {
       notify(String(e?.message || e), true);
@@ -521,12 +527,12 @@ export function RedTeam() {
             type="button"
             className="btn-primary"
             onClick={() => void startRun()}
-            disabled={busy !== null || !!activeRun || !targets.length || !llmOk}
+            disabled={busy !== null || !!activeRun || (!targets.length && !goal.trim()) || !llmOk}
             title={
               !llmOk
                 ? "Configure a working LLM in Settings first"
-                : !targets.length
-                  ? "Add a target in Settings first"
+                : !targets.length && !goal.trim()
+                  ? "Type targets or a mission, or add a target in Settings first"
                   : "Start a full-spectrum red-team run"
             }
           >
@@ -802,7 +808,10 @@ export function RedTeam() {
                 <Sparkles size={16} aria-hidden="true" /> Set up full-spectrum red team
               </h2>
               <p className="pm2-muted" style={{ margin: 0 }}>
-                Add a web or API target, confirm a working LLM in Settings, then start a run. A live LLM orchestrator
+                Add a web or API target, confirm a working LLM in Settings, then start a run. You can also type
+                multiple targets and/or a natural-language mission (for example “find subdomains of every
+                google.com and do the testing”) directly in the Start a run box below — any targets found are
+                added automatically. A live LLM orchestrator
                 spawns child agents (which can spawn their own agents). The harness ships no built-in recon or scanner
                 tools: each agent chooses the best tool through the cybersecurity-tool-enforcer MCP and executes it in
                 its own Docker sandbox shell. Agents record evidence-backed findings and the LLM writes the report
@@ -833,23 +842,36 @@ export function RedTeam() {
           >
             <textarea
               className="pm2-goal"
+              rows={5}
               value={goal}
               onChange={(e) => setGoal(e.target.value)}
               placeholder={
-                targetId
-                  ? `Optional goal — leave blank for the default full-spectrum red-team mission for ${targetId}.`
-                  : "Optional goal — leave blank for the default full-spectrum red-team mission for all registered targets."
+                "Enter multiple targets and/or a mission, e.g.\n" +
+                "find subdomains of every google.com and do the testing\n\n" +
+                "or paste targets:\n" +
+                "https://app.example.com\n" +
+                "api.example.com\n" +
+                "*.example.org\n" +
+                "10.0.0.0/24\n" +
+                "Check for auth and business-logic flaws."
               }
-              aria-label="Run goal"
+              aria-label="Targets and mission input"
             />
+            <div className="ppx-muted ppx-small">
+              URLs, bare domains, wildcards (<span className="ppx-mono">*.example.com</span>), IPs, CIDRs and IP
+              ranges found anywhere in this box are auto-detected, added as targets if new, and used for this run.
+              If none are found, the selected/all configured targets are used. The full text becomes the mission goal.
+            </div>
             {targetId ? (
               <div className="ppx-live-note">
-                Targeted run — only <b>{targetId}</b> will be reconnoitred. Switch to “All targets” to include every
-                configured target.
+                Selected target: <b>{targetId}</b> — used when no explicit targets are written above. Explicit target
+                values in the text are added/used for this run instead.
               </div>
             ) : (
               <div className="ppx-muted ppx-small">
-                Includes all {targets.length} configured target{targets.length === 1 ? "" : "s"}.
+                {targets.length
+                  ? `Explicit targets in the text override the configured set; otherwise all ${targets.length} configured target${targets.length === 1 ? "" : "s"} are included.`
+                  : "No targets configured yet — type one or more targets above and start the run."}
               </div>
             )}
             {programs.length > 0 && (
@@ -875,14 +897,14 @@ export function RedTeam() {
                 {!llmOk && (
                   <span className="pp-error">Configure a working LLM in Settings first — every run is driven by the live LLM.</span>
                 )}
-                {!targets.length && (
-                  <span className="pp-error">Add at least one target in Settings first.</span>
+                {!targets.length && !goal.trim() && (
+                  <span className="pp-error">Type one or more targets (e.g. google.com or https://app.example.com), or add targets in Settings.</span>
                 )}
                 <button
                   type="button"
                   className="pp-btn"
                   onClick={() => void startRun()}
-                  disabled={busy !== null || !!activeRun || !targets.length || !llmOk}
+                  disabled={busy !== null || !!activeRun || (!targets.length && !goal.trim()) || !llmOk}
                 >
                   <Play size={14} aria-hidden="true" />{" "}
                   {busy === "run" ? "Starting…" : activeRun ? "Running…" : "Start run"}
