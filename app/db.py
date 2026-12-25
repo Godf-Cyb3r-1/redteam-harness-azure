@@ -331,6 +331,14 @@ CREATE TABLE IF NOT EXISTS leads (
   verified_by TEXT,
   verified_at TEXT,
   finding_id TEXT,
+  impact TEXT NOT NULL DEFAULT '',
+  test_plan TEXT NOT NULL DEFAULT '',
+  priority TEXT NOT NULL DEFAULT 'medium',
+  owner TEXT NOT NULL DEFAULT '',
+  attempts_json TEXT NOT NULL DEFAULT '[]',
+  blockers_json TEXT NOT NULL DEFAULT '[]',
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  verification_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -405,6 +413,15 @@ class Database:
                                 "working_json TEXT NOT NULL DEFAULT '{}'")
             self._ensure_column(c, "run_targets", "coverage_json",
                                 "coverage_json TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(c, "leads", "impact", "impact TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(c, "leads", "test_plan", "test_plan TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(c, "leads", "priority", "priority TEXT NOT NULL DEFAULT 'medium'")
+            self._ensure_column(c, "leads", "owner", "owner TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(c, "leads", "attempts_json", "attempts_json TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(c, "leads", "blockers_json", "blockers_json TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(c, "leads", "depends_on_json", "depends_on_json TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(c, "leads", "verification_json",
+                                "verification_json TEXT NOT NULL DEFAULT '{}'")
             self._ensure_column(c, "kg_nodes", "graph", "graph TEXT NOT NULL DEFAULT 'attack-surface'")
             self._ensure_column(c, "kg_edges", "graph", "graph TEXT NOT NULL DEFAULT 'attack-surface'")
             c.execute("CREATE INDEX IF NOT EXISTS idx_kg_nodes_target_graph ON kg_nodes(target_id, graph)")
@@ -852,6 +869,14 @@ class Database:
             "note": d.get("note") or "",
             "finding": _unjson(d.get("finding_json"), {}),
             "evidenceActionIds": _unjson(d.get("evidence_actions_json"), []),
+            "impact": d.get("impact") or "",
+            "testPlan": d.get("test_plan") or "",
+            "priority": d.get("priority") or "medium",
+            "owner": d.get("owner") or d.get("agent_name") or "",
+            "attempts": _unjson(d.get("attempts_json"), []),
+            "blockers": _unjson(d.get("blockers_json"), []),
+            "dependsOn": _unjson(d.get("depends_on_json"), []),
+            "verification": _unjson(d.get("verification_json"), {}),
             "verifiedBy": d.get("verified_by"), "verifiedAt": d.get("verified_at"),
             "findingId": d.get("finding_id"),
             "createdAt": d.get("created_at"), "updatedAt": d.get("updated_at"),
@@ -862,42 +887,52 @@ class Database:
                     hypothesis: str = "", status: str = "open", confidence: str = "medium",
                     evidence: str = "", next_step: str = "", note: str = "",
                     finding: dict[str, Any] | None = None,
-                    evidence_actions: list[Any] | None = None) -> dict[str, Any]:
+                    evidence_actions: list[Any] | None = None,
+                    impact: str = "", test_plan: str = "", priority: str = "medium",
+                    owner: str = "", attempts: list[Any] | None = None,
+                    blockers: list[Any] | None = None,
+                    depends_on: list[Any] | None = None) -> dict[str, Any]:
         lead_id = f"lead-{secrets_token_hex()}"
         ts = now_iso()
         with self.session() as c:
             c.execute(
                 """INSERT INTO leads(id,run_id,target_id,program,agent_id,agent_name,title,
                    hypothesis,status,confidence,evidence,next_step,note,finding_json,
-                   evidence_actions_json,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   evidence_actions_json,impact,test_plan,priority,owner,attempts_json,
+                   blockers_json,depends_on_json,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (lead_id, run_id, target_id, str(program or "")[:120], agent_id,
                  str(agent_name or "")[:160], str(title or "")[:400],
                  str(hypothesis or "")[:4000], str(status or "open")[:40],
                  str(confidence or "medium")[:40], str(evidence or "")[:8000],
                  str(next_step or "")[:2000], str(note or "")[:2000],
-                 _j(finding or {}), _j(evidence_actions or []), ts, ts),
+                 _j(finding or {}), _j(evidence_actions or []),
+                 str(impact or "")[:2000], str(test_plan or "")[:2000],
+                 str(priority or "medium")[:20],
+                 str(owner or agent_name or "")[:160],
+                 _j(attempts or []), _j(blockers or []), _j(depends_on or []), ts, ts),
             )
             row = c.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
         return self._lead_row(row)
 
     def update_lead(self, lead_id: str, **fields: Any) -> dict[str, Any] | None:
         allowed = {"title", "hypothesis", "status", "confidence", "evidence", "next_step",
-                   "note", "verified_by", "verified_at", "finding_id", "program"}
+                   "note", "verified_by", "verified_at", "finding_id", "program",
+                   "impact", "test_plan", "priority", "owner"}
         sets: list[str] = []
         params: list[Any] = []
         for key, value in fields.items():
             if key not in allowed:
                 continue
             sets.append(f"{key}=?")
-            if key in ("title", "status", "confidence"):
+            if key in ("title", "status", "confidence", "priority"):
                 params.append(str(value or "")[:400])
-            elif key in ("hypothesis", "next_step", "note"):
+            elif key in ("hypothesis", "next_step", "note", "impact", "test_plan"):
                 params.append(str(value or "")[:4000])
             elif key == "evidence":
                 params.append(str(value or "")[:8000])
-            elif key == "program":
-                params.append(str(value or "")[:120])
+            elif key in ("program", "owner"):
+                params.append(str(value or "")[:160])
             else:
                 params.append(value)
         if "finding" in fields:
@@ -906,6 +941,18 @@ class Database:
         if "evidence_actions" in fields:
             sets.append("evidence_actions_json=?")
             params.append(_j(fields.get("evidence_actions") or []))
+        if "attempts" in fields:
+            sets.append("attempts_json=?")
+            params.append(_j((fields.get("attempts") or [])[:60]))
+        if "blockers" in fields:
+            sets.append("blockers_json=?")
+            params.append(_j((fields.get("blockers") or [])[:30]))
+        if "depends_on" in fields:
+            sets.append("depends_on_json=?")
+            params.append(_j((fields.get("depends_on") or [])[:30]))
+        if "verification" in fields:
+            sets.append("verification_json=?")
+            params.append(_j(fields.get("verification") or {}))
         if not sets:
             return self.get_lead(lead_id)
         sets.append("updated_at=?")

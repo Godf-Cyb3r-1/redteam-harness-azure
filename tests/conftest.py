@@ -448,17 +448,23 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
             ]
             out["leads"] = [
                 {"action": "create", "title": "Lead A: independent admin-surface hypothesis",
-                 "hypothesis": "The observed admin path may expose an unauthenticated surface.",
-                 "confidence": "medium",
+                 "hypothesis": "The observed admin path may expose an unauthenticated admin surface.",
+                 "impact": "Unauthenticated access to administrative functionality/data.",
+                 "testPlan": "Request /admin without cookies; HTTP 200 with admin content proves exposure, 401/404 disproves it.",
+                 "priority": "high", "confidence": "medium",
                  "evidence": "Neutral observation preview shows admin path activity in sandbox output.",
                  "nextStep": "Independently reproduce the admin response before promotion."},
                 {"action": "create", "title": "Lead B: stale discovery hypothesis",
                  "hypothesis": "An earlier discovery clue might be stale and need re-checking.",
-                 "confidence": "low", "evidence": "Low-confidence discovery note.",
+                 "impact": "Unknown until re-checked.",
+                 "testPlan": "Re-check the original clue with a recorded probe.",
+                 "priority": "low", "confidence": "low", "evidence": "Low-confidence discovery note.",
                  "nextStep": "Re-check later or reject."},
                 {"action": "create", "title": "Lead C: candidate admin finding hypothesis",
                  "hypothesis": "The admin endpoint may be exposed without a supporting response.",
-                 "confidence": "medium"},
+                 "impact": "Potential unauthenticated administrative access.",
+                 "testPlan": "Probe the candidate path and verify an admin response.",
+                 "priority": "medium", "confidence": "medium"},
             ]
             return out
         if step == 2:
@@ -471,6 +477,12 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
             actions: list[dict[str, Any]] = []
             if lead_a:
                 actions.append({
+                    "action": "attempt", "id": lead_a["id"],
+                    "surface": "/admin", "technique": "GET /admin without authentication cookies",
+                    "outcome": "HTTP 200 admin surface observed in recorded probe.",
+                    "note": "Baseline unauthenticated request reached the admin surface.",
+                })
+                actions.append({
                     "action": "update", "id": lead_a["id"], "status": "exploring",
                     "evidence": "Observed sandbox output lead-observation-admin in the neutral observation card.",
                 })
@@ -482,6 +494,7 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
                         "title": "Unauthenticated admin surface exposed",
                         "severity": "high", "category": "exposure", "confidence": "high",
                         "description": "A recorded sandbox probe reached /admin without authentication.",
+                        "impact": "An unauthenticated caller can reach the administrative surface and its controls/data.",
                         "location": base + "/admin",
                         "evidence": "HTTP 200 admin surface observed from a recorded /admin probe.",
                         "remediation": "Require authentication on /admin and review the exposed surface.",
@@ -562,6 +575,7 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
                 out["leads"] = [{
                     "action": "verify", "id": lead_a["id"],
                     "evidence": "Independent sandbox probe of /admin returned HTTP 200 and confirmed the admin surface.",
+                    "impact": "Unauthenticated access to the admin surface and controls.",
                 }]
             out.update({"done": True, "summary": "Independently reproduced and verified candidate Lead A."})
             return out
@@ -623,6 +637,136 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
             return out
         out = _empty_agent_step("Verifier task finished.")
         out.update({"done": True, "summary": "Verifier finished its sandbox probe."})
+        return out
+
+    if mode == "lead_impact_probe" and is_root:
+        if step == 1:
+            out = _empty_agent_step(
+                "Create a candidate lead without declared impact and spawn an independent verifier."
+            )
+            out["leads"] = [{
+                "action": "candidate", "title": "Impact gate lead",
+                "hypothesis": "The /admin endpoint may be reachable without authentication.",
+                "confidence": "medium",
+                "evidence": "Initial probe suggested /admin responds.",
+                "finding": {
+                    "fingerprint": "llm:impact-gate-finding",
+                    "title": "Unauthenticated admin endpoint",
+                    "severity": "high", "category": "access-control", "confidence": "medium",
+                    "description": "The /admin endpoint may respond without authentication.",
+                    "location": base + "/admin",
+                    "evidence": "Recorded probe observed HTTP 200 on /admin.",
+                    "remediation": "Require authentication on /admin.",
+                    "references": [],
+                },
+            }]
+            out["spawn"] = [{
+                "name": "impact-verifier", "role": "independent verifier",
+                "purposeKey": "verify-impact-gate",
+                "objective": "Reproduce the candidate lead: first verify without impact (must be blocked), then verify with demonstrated impact.",
+            }]
+            return out
+        out = _empty_agent_step("Close the verifier after its impact-gated verification and finish.")
+        out["agentControl"] = _close_subagents(user)
+        out.update({"done": True, "summary": "Impact-gated verification completed."})
+        return out
+
+    if mode == "lead_impact_probe" and name == "impact-verifier":
+        lead = next((l for l in (user.get("leads") or []) if isinstance(l, dict)
+                     and "Impact gate lead" in str(l.get("title") or "")), None)
+        lead_id = str((lead or {}).get("id") or "")
+        if step == 1:
+            out = _empty_agent_step(
+                "Attempt verification without any demonstrated impact; the engine must reject it."
+            )
+            out["leads"] = [{
+                "action": "verify", "id": lead_id,
+                "evidence": "Independent sandbox probe of /admin returned HTTP 200 admin page.",
+            }]
+            return out
+        out = _empty_agent_step(
+            "Provide the demonstrated impact and independently verify the candidate."
+        )
+        out["leads"] = [{
+            "action": "verify", "id": lead_id,
+            "evidence": "Independent sandbox probe of /admin returned HTTP 200 admin page.",
+            "impact": "An unauthenticated caller reaches administrative functionality and controls.",
+        }]
+        out.update({"done": True, "summary": "First verify blocked for missing impact; second verified with impact."})
+        return out
+
+    if mode == "supervision_probe" and is_root:
+        if step == 1:
+            out = _empty_agent_step("Spawn a slow hypothesis worker and keep leading the research.")
+            out["spawn"] = [{
+                "name": "slow-worker", "role": "slow hypothesis tester",
+                "purposeKey": "slow-worker-purpose",
+                "objective": "Run a slow sandbox probe and report the observation.",
+            }]
+            return out
+        if step == 2:
+            out = _empty_agent_step(
+                "The worker is still running; send focused guidance and run my own quick test."
+            )
+            out["messages"] = [{
+                "to": "slow-worker",
+                "message": "Guidance: after your probe, report the /admin observation and finish.",
+            }]
+            out["sandbox"] = [_sandbox_cmd("echo root-active-while-worker-runs", 10)]
+            return out
+        out = _empty_agent_step("Collect the guided worker result, verify closure and finish.")
+        out["agentControl"] = _close_subagents(user)
+        out.update({"done": True, "summary": "Supervised the slow worker while running own test."})
+        return out
+
+    if mode == "supervision_probe" and name == "slow-worker":
+        if step == 1:
+            out = _empty_agent_step("Run a slow sandbox probe while the root continues supervising.")
+            out["sandbox"] = [_sandbox_cmd("sleep 5; echo slow-worker-probe-done", 15)]
+            return out
+        inbox = user.get("inboxMessages") or []
+        guidance = "; ".join(str(m.get("message") or "") for m in inbox
+                             if isinstance(m, dict) and m.get("fromName") == "orchestrator")
+        out = _empty_agent_step("Read the root's guidance and finish with the observation.")
+        out.update({"done": True,
+                    "summary": f"Slow worker finished after guidance: {guidance}"})
+        return out
+
+    if mode == "supervision_stop_probe" and is_root:
+        if step == 1:
+            out = _empty_agent_step("Spawn a stalled worker and supervise it.")
+            out["spawn"] = [{
+                "name": "looper", "role": "slow worker",
+                "purposeKey": "supervision-stop-purpose",
+                "objective": "Run a very slow sandbox loop; the root may stop stalled work.",
+            }]
+            return out
+        if step == 2:
+            out = _empty_agent_step("The worker is stalled in a long slow probe; stop it.")
+            out["agentControl"] = [{
+                "action": "stop", "agent": "looper",
+                "note": "Stalled loop: stop and report.",
+            }]
+            return out
+        opens = [a for a in (user.get("openSubagents") or []) if isinstance(a, dict)]
+        if opens:
+            out = _empty_agent_step("Verify the stopped worker's terminal status and close it.")
+            out["agentControl"] = [{
+                "action": "close", "agent": str(opens[0].get("name") or "looper"),
+                "note": "Verified stopped loop and accepted closure.",
+            }]
+            return out
+        out = _empty_agent_step("Worker verified closed; finish.")
+        out.update({"done": True, "summary": "Stopped stalled worker, verified closure and finished."})
+        return out
+
+    if mode == "supervision_stop_probe" and name == "looper":
+        if step == 1:
+            out = _empty_agent_step("Run a long sandbox command that will be stopped by the parent.")
+            out["sandbox"] = [_sandbox_cmd("sleep 6; echo looper-probe-done", 20)]
+            return out
+        out = _empty_agent_step("If the stop request arrived after this turn, finish now.")
+        out.update({"done": True, "summary": "Looper reached its own stop check."})
         return out
 
     if mode == "injection_probe" and is_root:
@@ -1402,7 +1546,7 @@ def _request_kind(payload: dict[str, Any]) -> str:
         return "test"
     if "run analyst for the RedTeam Harness" in system:
         return "ask"
-    if "coverage self-evaluation reviewer" in system:
+    if "independent LLM strategy/quality reviewer" in system or "coverage self-evaluation reviewer" in system:
         return "coverage"
     if "vulnerability report writer" in system:
         return "vuln_report"

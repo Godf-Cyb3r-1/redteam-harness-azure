@@ -604,7 +604,7 @@ class ExtraMcpServerConfig(BaseModel):
 
 
 class EngineConfig(BaseModel):
-    """Runtime limits, authorization mode and coverage self-evaluation settings."""
+    """Runtime limits, authorization mode and strategy-review settings."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -648,16 +648,19 @@ class EngineConfig(BaseModel):
     )
     coverageReview: bool = Field(
         default=True,
-        description="Run coverage self-evaluation after the team finishes and, while gaps remain, "
-                    "resume the autonomous root team for deeper attack waves that attack the observed "
-                    "items/gaps until 100% coverage is proven, maxCoverageRounds is reached, or the "
-                    "operator stops the run.",
+        description="Run the independent LLM strategy/quality review after the team finishes and "
+                    "after every follow-up attack wave. It flags unsupported/public-data findings, "
+                    "unverified candidates and concrete unresolved high-value hypotheses/tests only "
+                    "(dead/NXDOMAIN/404/blocked assets never block completion). Each named hypothesis "
+                    "resumes the autonomous root team; failures/unresolved items become warnings, "
+                    "never a target failure over asset counts.",
     )
     maxCoverageRounds: int = Field(
         default=0, ge=0, le=1000,
-        description="Maximum coverage attack waves after the initial team run; 0 = unlimited "
-                    "(continues until coverage is proven 100% or the operator stops; if a finite cap "
-                    "is reached with gaps remaining the target fails).",
+        description="Maximum follow-up hypothesis attack waves after the initial team run; 0 = "
+                    "unlimited (continues until the strategy reviewer confirms no concrete high-value "
+                    "test remains, a wave makes no new progress, or the operator stops; reaching a "
+                    "finite cap completes the target with unresolved hypotheses documented as a warning).",
     )
     maxGapAgentsPerRound: int = Field(
         default=0, ge=0, le=1000,

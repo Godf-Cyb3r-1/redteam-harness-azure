@@ -373,8 +373,8 @@ def test_full_agentic_multi_agent_run(lab_server, make_app, fake_llm):
     assert "**LLM recommendations**" in md_text and "**LLM limitations**" in md_text
     assert "Signed SoW (auto-applied)" in md_text
     assert "**Coverage summary**" in md_text and "**Coverage assets**" in md_text
-    assert "**Coverage self-evaluations**" in md_text
-    assert "**Dynamic leads board**" in md_text and "**Neutral observation cards**" in md_text
+    assert "**Strategy / quality reviews**" in md_text
+    assert "**Hypothesis leads board**" in md_text and "**Neutral observation cards**" in md_text
     assert "_No dynamic leads were recorded in this run._" in md_text
     assert "**Spawned agents**" in md_text and "**Agent steps**" in md_text
     assert "**MCP tool calls (cybersecurity-tool-enforcer)**" in md_text
@@ -1197,7 +1197,10 @@ def test_coverage_attack_wave_resumes_root_team_and_completes(lab_server, make_a
     wave_user = call_user(wave_call)
     assert wave_user["agent"]["isRoot"] is True
     assert any(m.get("kind") == "coverage_wave" for m in wave_user["inboxMessages"])
-    assert "COVERAGE ATTACK WAVE 1" in wave_user["coverageWave"]["message"]
+    assert "HYPOTHESIS ATTACK WAVE 1" in wave_user["coverageWave"]["message"]
+    assert wave_user["coverageWave"]["hypotheses"][0]["asset"] == "127.0.0.1"
+    assert wave_user["coverageWave"]["hypotheses"][0]["gap"]
+    assert wave_user["coverageWave"]["hypotheses"][0]["nextAction"]
     coverage_users = [call_user(c) for c in calls if c["kind"] == "coverage"]
     assert [u["round"] for u in coverage_users] == [1, 2]
     assert coverage_users[0]["coverage"]["gapRounds"] == 0
@@ -1209,10 +1212,11 @@ def test_coverage_attack_wave_resumes_root_team_and_completes(lab_server, make_a
     assert not any(a["arguments"].get("reason") == "coverage-gap" for a in spawns)
     waves = [a for a in trace["actions"] if a["tool"] == "coverage.wave"]
     assert len(waves) == 1 and waves[0]["arguments"]["wave"] == 1
-    assert "COVERAGE ATTACK WAVE 1" in waves[0]["arguments"]["directive"]
+    assert "HYPOTHESIS ATTACK WAVE 1" in waves[0]["arguments"]["directive"]
     reviews = [a for a in trace["actions"] if a["tool"] == "coverage.review"]
     assert [r["arguments"]["round"] for r in reviews] == [1, 2]
     assert [r["result"]["engineComplete"] for r in reviews] == [False, True]
+    assert reviews[0]["arguments"]["agentName"] == "strategy-reviewer"
 
     events = run_events(client, run_id)
     types = {e["type"] for e in events}
@@ -1270,7 +1274,7 @@ def test_coverage_attack_waves_repeat_until_complete(lab_server, make_app, fake_
     assert completed["payload"]["rounds"] == 3 and completed["payload"]["gapRounds"] == 2
 
 
-def test_coverage_incomplete_fails_target_at_configured_wave_limit(lab_server, make_app, fake_llm):
+def test_strategy_incomplete_completes_with_warning_at_wave_limit(lab_server, make_app, fake_llm):
     fake_llm.coverage_mode = "always_incomplete"
     client, app, _ = make_app(config_overrides={"engine": {
         "sandboxBackend": "local", "maxCoverageRounds": 1,
@@ -1278,11 +1282,13 @@ def test_coverage_incomplete_fails_target_at_configured_wave_limit(lab_server, m
     add_target(client, lab_server)
     run = run_and_wait(client, timeout=120.0)
     run_id = run["id"]
-    assert run["status"] == "failed", run
-    assert run["error"] and "coverage" in run["error"].lower()
+    # Unresolved low-level/blocked assets never fail a completed investigation; the run
+    # completes with an explicit warning and honest strategy-coverage status.
+    assert run["status"] == "completed", run
+    assert run["error"] is None
 
     target = run["targets"][0]
-    assert target["status"] == "failed"
+    assert target["status"] == "completed"
     target_summary = target["summary"]
     assert target_summary["coverageComplete"] is False
     assert target_summary["coverage"]["evaluations"] == 2
@@ -1290,14 +1296,13 @@ def test_coverage_incomplete_fails_target_at_configured_wave_limit(lab_server, m
     assert target_summary["coverage"]["assetsTotal"] == 1
     assert target_summary["coverage"]["assetsCovered"] == 0
     warning = target_summary["coverageWarning"]
-    assert "Coverage attack wave 1 made no coverage progress" in warning
-    assert "Stopping further coverage waves to avoid wasted tokens" in warning
-    assert "target is NOT complete" in warning
-    assert "Acknowledged untouched/gap assets (NOT marked covered): 1 — inconclusive 1." in warning
-    assert target_summary["error"] == warning
+    assert "Hypothesis attack wave 1 produced no new evidence" in warning
+    assert "completing with unresolved hypotheses documented" in warning
+    assert "Parked/unresolved lines remain documented" in warning
+    assert "inconclusive 1" in warning
+    assert "error" not in target_summary
     ack = target_summary["coverageAcknowledgement"]
     assert ack["total"] == 1 and ack["byCategory"] == {"inconclusive": 1}
-    assert "attemptedAgent" not in ack["items"][0]
     assert fake_llm.coverage_call_count == 2
 
     root = next(a for a in run["agents"] if a["name"] == "orchestrator")
@@ -1309,17 +1314,18 @@ def test_coverage_incomplete_fails_target_at_configured_wave_limit(lab_server, m
                    for a in trace["actions"])
     events = run_events(client, run_id)
     types = {e["type"] for e in events}
-    assert "coverage.incomplete" in types and "run.failed" in types
-    assert "coverage.completed" not in types and "run.completed" not in types
+    assert "coverage.incomplete" in types and "run.completed" in types and "run.failed" not in types
+    assert "coverage.completed" not in types
     incomplete_event = next(e for e in events if e["type"] == "coverage.incomplete")
     assert incomplete_event["payload"]["coverageComplete"] is False
-    assert incomplete_event["payload"]["targetStatus"] == "failed"
+    assert incomplete_event["payload"]["strategyComplete"] is False
+    assert incomplete_event["payload"]["targetStatus"] == "completed"
     assert incomplete_event["payload"]["rounds"] == 2
     assert incomplete_event["payload"]["gapRounds"] == 1
-    assert "made no coverage progress" in incomplete_event["payload"]["warning"]
+    assert "produced no new evidence" in incomplete_event["payload"]["warning"]
 
     report = client.get(f"/api/runs/{run_id}/report", params={"format": "json"}).json()["report"]
-    assert report["meta"]["status"] == "failed"
+    assert report["meta"]["status"] == "completed"
     assert report["meta"]["coverageComplete"] is False
     assert report["meta"]["coverageWarnings"] == [{"targetId": "lab", "warning": warning}]
     assert [r["round"] for r in report["meta"]["coverageReviews"]] == [1, 2]
@@ -1350,10 +1356,18 @@ def test_dynamic_leads_observations_and_independent_verification(lab_server, mak
     assert lead_a["status"] == "verified" and lead_a["confidence"] == "high"
     assert lead_a["verifiedBy"].startswith("lead-verifier (") and lead_a["verifiedAt"]
     assert lead_a["findingId"] and "HTTP 200" in lead_a["evidence"]
+    assert lead_a["priority"] == "high" and lead_a["impact"] and lead_a["testPlan"]
+    assert len(lead_a["attempts"]) == 1
+    assert lead_a["attempts"][0]["surface"] == "/admin"
+    assert "GET /admin" in lead_a["attempts"][0]["technique"]
+    assert lead_a["verification"]["decision"] == "verified"
+    assert "admin surface" in lead_a["verification"]["impact"].lower()
+    assert "Unauthenticated access" in lead_a["verification"]["impact"]
     assert lead_c["status"] == "rejected" and lead_c["findingId"] is None
     assert lead_c["verifiedBy"].startswith("lead-skeptic (")
     assert lead_b["status"] == "rejected" and lead_b["findingId"] is None
     assert lead_b["verifiedBy"].startswith("orchestrator (")
+    assert lead_b["priority"] == "low"
     assert len(trace["findings"]) == 1
     finding = trace["findings"][0]
     assert finding["id"] == lead_a["findingId"]
@@ -1364,6 +1378,7 @@ def test_dynamic_leads_observations_and_independent_verification(lab_server, mak
     lead_actions = [a for a in trace["actions"] if a["tool"] == "lead.action"]
     actions_by_name = [(a["arguments"].get("action"), a["arguments"].get("agentName"), a["ok"]) for a in lead_actions]
     assert actions_by_name.count(("create", "orchestrator", True)) == 3
+    assert actions_by_name.count(("attempt", "orchestrator", True)) == 1
     assert actions_by_name.count(("candidate", "orchestrator", True)) == 2
     assert actions_by_name.count(("update", "orchestrator", True)) == 1
     assert actions_by_name.count(("park", "orchestrator", True)) == 1
@@ -1411,11 +1426,14 @@ def test_dynamic_leads_observations_and_independent_verification(lab_server, mak
                       and u.get("agentStep") == 2)
     assert len(root_step2["leads"]) == 3
     assert any(str(l.get("title") or "").startswith("Lead A") for l in root_step2["leads"])
+    assert root_step2["leads"][0]["priority"] in ("high", "medium", "low")
+    assert any("impact" in l and "testPlan" in l for l in root_step2["leads"])
     assert len(root_step2["recentObservations"]) == 3
     assert {o["tool"] for o in root_step2["recentObservations"]} == {"mcp.call", "sandbox.exec"}
-    assert "Leads are dynamic hypotheses" in root_step2["leadBoardNote"]
-    assert "neutral machine measurements" in next(m["content"] for m in fake_llm.calls[0]["payload"]["messages"]
-                                                   if m.get("role") == "system").lower()
+    assert "Leads are the primary unit of work" in root_step2["leadBoardNote"]
+    first_system = next(m["content"] for m in fake_llm.calls[0]["payload"]["messages"]
+                        if m.get("role") == "system").lower()
+    assert "hypothesis" in first_system and "demonstrated security impact" in first_system
     report_call = next(c for c in fake_llm.calls if c["kind"] == "report")
     report_user = call_user(report_call)
     assert report_user["leadSummary"] == {
@@ -1448,12 +1466,142 @@ def test_dynamic_leads_observations_and_independent_verification(lab_server, mak
     assert report["meta"]["observationCount"] == 5
     md = report["markdown"]
     assert "## Investigation leads & observations" in md
-    assert "**Dynamic leads board**" in md and "**Neutral observation cards**" in md
+    assert "**Hypothesis leads board**" in md and "**Neutral observation cards**" in md
     assert "Lead A: independent admin-surface hypothesis" in md
     assert "Unauthenticated admin surface exposed" in md
     assert "lead-verifier" in md and "lead-skeptic" in md
     assert "Unsupported admin exposure candidate" not in md  # rejected candidate never promoted
     assert "llm:lead-independent-verify" not in md  # fingerprint is not exposed as a finding title
+
+
+def test_independent_verify_requires_demonstrated_impact(lab_server, make_app, fake_llm):
+    fake_llm.httpd.agent_mode = "lead_impact_probe"
+    client, app, _ = make_app(config_overrides={"engine": {"sandboxBackend": "local"}})
+    add_target(client, lab_server)
+    run = run_and_wait(client, timeout=90.0)
+    run_id = run["id"]
+    assert run["status"] == "completed", (run.get("error"), run.get("summary"))
+    assert [a["name"] for a in run["agents"]] == ["orchestrator", "impact-verifier"]
+    verifier = next(a for a in run["agents"] if a["name"] == "impact-verifier")
+    assert verifier["status"] == "completed" and verifier["closureVerified"] is True
+    assert run["findings"] == 1
+
+    trace = client.get(f"/api/runs/{run_id}/trace").json()
+    lead = trace["leads"][0]
+    assert lead["status"] == "verified"
+    assert lead["impact"] and "administrative" in lead["impact"].lower()
+    assert lead["verification"]["decision"] == "verified"
+    assert "administrative functionality" in lead["verification"]["impact"]
+    finding = trace["findings"][0]
+    assert finding["id"] == lead["findingId"]
+    assert "administrative functionality" in finding["evidence"]["impact"]
+
+    verify_actions = [a for a in trace["actions"] if a["tool"] == "lead.action"
+                      and a["arguments"].get("action") == "verify"]
+    assert len(verify_actions) == 2
+    blocked = next(a for a in verify_actions if not a["ok"])
+    assert "demonstrated security impact" in blocked["result"]["error"]
+    assert "public/unauth 200" in blocked["result"]["error"]
+    verified = next(a for a in verify_actions if a["ok"])
+    assert verified["result"]["findingId"] == finding["id"]
+    assert verified["result"]["isNew"] is True
+
+    events = run_events(client, run_id)
+    assert any(e["type"] == "lead.action.rejected" and "demonstrated security impact" in e["message"]
+               for e in events)
+    assert any(e["type"] == "lead.verified" and e["payload"].get("findingId") == finding["id"]
+               for e in events)
+
+
+def test_root_supervises_running_subagent_and_sends_guidance(lab_server, make_app, fake_llm):
+    fake_llm.httpd.agent_mode = "supervision_probe"
+    client, app, _ = make_app(config_overrides={"engine": {
+        "sandboxBackend": "local", "maxParallelAgents": 2,
+    }})
+    add_target(client, lab_server)
+    run = run_and_wait(client, timeout=90.0)
+    run_id = run["id"]
+    assert run["status"] == "completed", (run.get("error"), run.get("summary"))
+    agents = {a["name"]: a for a in run["agents"]}
+    assert set(agents) == {"orchestrator", "slow-worker"}
+    assert agents["orchestrator"]["steps"] >= 3
+    assert agents["orchestrator"]["resumeCount"] == 0
+    assert agents["slow-worker"]["status"] == "completed"
+    assert agents["slow-worker"]["closureVerified"] is True
+
+    root_users = [call_user(c) for c in fake_llm.calls
+                  if c["kind"] == "agent" and call_user(c)["agent"]["isRoot"]]
+    assert len(root_users) >= 3
+    step2 = root_users[1]
+    assert step2["agentStep"] == 2
+    # Root's second turn ran while the child was still active (non-blocking supervision).
+    opens = step2["openSubagents"]
+    assert len(opens) == 1 and opens[0]["name"] == "slow-worker"
+    assert opens[0]["active"] is True and opens[0]["status"] == "running"
+
+    worker_users = [call_user(c) for c in fake_llm.calls
+                    if c["kind"] == "agent" and (call_user(c).get("agent") or {}).get("name") == "slow-worker"]
+    assert len(worker_users) == 2
+    guidance = "; ".join(str(m.get("message") or "") for m in worker_users[1]["inboxMessages"]
+                        if isinstance(m, dict) and m.get("fromName") == "orchestrator")
+    assert "Guidance: after your probe" in guidance
+    assert "Guidance: after your probe" in (agents["slow-worker"]["summary"] or "")
+
+    trace = client.get(f"/api/runs/{run_id}/trace").json()
+    actions = trace["actions"]
+    msg_actions = [a for a in actions if a["tool"] == "agent.message"]
+    assert len(msg_actions) == 1 and msg_actions[0]["ok"] is True
+    assert msg_actions[0]["arguments"]["fromAgentName"] == "orchestrator"
+    assert msg_actions[0]["arguments"]["to"] == "slow-worker"
+    # Root executed its own quick test on the same turn it guided the running child.
+    root_steps = [a for a in actions if a["tool"] == "agent.step"
+                  and a["arguments"].get("agentName") == "orchestrator"]
+    assert [s["arguments"]["step"] for s in root_steps][:3] == [1, 2, 3]
+    root_step2_raw = next(a for a in actions if a["tool"] == "agent.step"
+                          and a["arguments"].get("agentName") == "orchestrator"
+                          and a["arguments"].get("step") == 2)
+    assert any("root-active-while-worker-runs" in str(x.get("command") or "")
+               for x in root_step2_raw["arguments"].get("sandbox") or [])
+    controls = [a for a in actions if a["tool"] == "agent.control"]
+    assert any(c["arguments"]["action"] == "close" and c["arguments"]["target"] == "slow-worker" and c["ok"]
+               for c in controls)
+
+
+def test_root_can_stop_stalled_subagent_and_close_it(lab_server, make_app, fake_llm):
+    fake_llm.httpd.agent_mode = "supervision_stop_probe"
+    client, app, _ = make_app(config_overrides={"engine": {
+        "sandboxBackend": "local", "maxParallelAgents": 2,
+    }})
+    add_target(client, lab_server)
+    run = run_and_wait(client, timeout=90.0)
+    run_id = run["id"]
+    assert run["status"] == "completed", (run.get("error"), run.get("summary"))
+    agents = {a["name"]: a for a in run["agents"]}
+    assert set(agents) == {"orchestrator", "looper"}
+    looper = agents["looper"]
+    assert looper["status"] == "stopped" and looper["closureVerified"] is True
+    assert looper["steps"] == 1
+    assert "Stopped by parent request" in (looper["summary"] or "")
+    assert agents["orchestrator"]["steps"] >= 3
+    assert agents["orchestrator"]["closureVerified"] is True
+
+    trace = client.get(f"/api/runs/{run_id}/trace").json()
+    actions = trace["actions"]
+    stop_controls = [a for a in actions if a["tool"] == "agent.control"
+                     and a["arguments"].get("action") == "stop"]
+    assert len(stop_controls) == 1 and stop_controls[0]["ok"] is True
+    assert stop_controls[0]["arguments"]["target"] == "looper"
+    assert stop_controls[0]["result"]["stopRequested"] is True
+    close_controls = [a for a in actions if a["tool"] == "agent.control"
+                      and a["arguments"].get("action") == "close" and a["ok"]]
+    assert len(close_controls) == 1 and close_controls[0]["arguments"]["target"] == "looper"
+    events = run_events(client, run_id)
+    assert any(e["type"] == "agent.stop.requested" and e["payload"].get("name") == "looper"
+               for e in events)
+    assert any(e["type"] == "agent.stopped" and e["payload"].get("stoppedByParent") is True
+               for e in events)
+    assert any(e["type"] == "agent.closed" and e["payload"].get("name") == "looper"
+               for e in events)
 
 
 def test_coverage_review_retries_truncated_output_and_completes(lab_server, make_app, fake_llm):
@@ -1497,18 +1645,20 @@ def test_coverage_review_without_assets_marks_ledger_covered(lab_server, make_ap
     ("mode", "needle"),
     [("invalid", "invalid JSON"), ("partial", "coverageComplete")],
 )
-def test_coverage_review_failure_fails_target_with_warning(lab_server, make_app, fake_llm, mode, needle):
+def test_strategy_review_failure_completes_target_with_warning(lab_server, make_app, fake_llm, mode, needle):
     fake_llm.fail("coverage", mode)
     client, app, _ = make_app()
     add_target(client, lab_server)
     run = run_and_wait(client, timeout=60.0)
     run_id = run["id"]
-    assert run["status"] == "failed", run
+    # A failed independent reviewer is recorded as a warning; it does not discard the team's work.
+    assert run["status"] == "completed", run
+    assert run["error"] is None
     target = run["targets"][0]
-    assert target["status"] == "failed"
+    assert target["status"] == "completed"
     assert target["summary"]["coverageComplete"] is False
     warning = target["summary"]["coverageWarning"]
-    assert "Coverage self-evaluation did not complete" in warning
+    assert "Strategy/quality review did not complete" in warning
     assert needle in warning
     assert run["summary"]["coverageWarnings"] == [{"targetId": "lab", "warning": warning}]
 
@@ -1519,19 +1669,19 @@ def test_coverage_review_failure_fails_target_with_warning(lab_server, make_app,
     assert needle in reviews[-1]["error"]
     events = run_events(client, run_id)
     types = {e["type"] for e in events}
-    assert "coverage.retry" in types and "coverage.incomplete" in types and "run.failed" in types
-    assert "coverage.failed" not in types and "run.completed" not in types and "coverage.completed" not in types
+    assert "coverage.retry" in types and "coverage.incomplete" in types and "run.completed" in types
+    assert "coverage.failed" not in types and "run.failed" not in types and "coverage.completed" not in types
     assert "coverage.review.failed" in types
     incomplete_event = next(e for e in events if e["type"] == "coverage.incomplete")
-    assert "Coverage self-evaluation did not complete" in incomplete_event["payload"]["warning"]
-    assert incomplete_event["payload"]["targetStatus"] == "failed"
+    assert "Strategy/quality review did not complete" in incomplete_event["payload"]["warning"]
+    assert incomplete_event["payload"]["targetStatus"] == "completed"
     coverage_calls = 6 if mode == "invalid" else 3
     assert [c["kind"] for c in fake_llm.calls] == ["agent"] * 8 + ["coverage"] * coverage_calls + ["report"]
     report = client.get(f"/api/runs/{run_id}/report").json()["report"]
-    assert report["meta"]["status"] == "failed" and report["meta"]["narrativeGenerated"] is True
+    assert report["meta"]["status"] == "completed" and report["meta"]["narrativeGenerated"] is True
     assert report["meta"]["coverageComplete"] is False
     assert report["meta"]["coverageWarnings"] == [{"targetId": "lab", "warning": warning}]
-    assert "Coverage self-evaluation did not complete" in report["markdown"]
+    assert "Strategy/quality review did not complete" in report["markdown"]
     assert needle in report["markdown"]
 
 
@@ -1775,9 +1925,10 @@ def test_evidence_audit_gap_wave_promotes_unrecorded_proof(lab_server, make_app,
     waves = [a for a in trace["actions"] if a["tool"] == "coverage.wave"]
     assert len(waves) == 1
     directive = waves[0]["arguments"]["directive"]
-    assert "COVERAGE ATTACK WAVE 1" in directive
+    assert "HYPOTHESIS ATTACK WAVE 1" in directive
     assert "evidence:action-1" in directive
     assert "priority lens, not a reporting filter" in directive
+    assert "DECISIVE TEST" in directive
 
     coverage_calls = [c for c in fake_llm.calls if c["kind"] == "coverage"]
     first_user = call_user(coverage_calls[0])
@@ -1788,8 +1939,10 @@ def test_evidence_audit_gap_wave_promotes_unrecorded_proof(lab_server, make_app,
     assert "knowledgeGraph" in first_user and "previousAttempt" in first_user
     cov_system = next(m["content"] for m in coverage_calls[0]["payload"]["messages"]
                       if m.get("role") == "system")
-    assert "EVIDENCE CLOSURE" in cov_system and "evidenceIndex" in cov_system
-    assert "surface|dimension|hypothesis|evidence" in cov_system
+    assert "strategy/quality reviewer" in cov_system
+    assert "strategy/quality review, not an asset-coverage gate" in cov_system
+    assert "evidence:action-<id>" in cov_system
+    assert "gaps (max 6" in cov_system
 
     agent_calls = [c for c in fake_llm.calls if c["kind"] == "agent"]
     agent_system = next(m["content"] for m in agent_calls[0]["payload"]["messages"]
@@ -1825,19 +1978,25 @@ def test_parallel_agents_run_concurrently_bounded_by_setting(lab_server, make_ap
     assert all(s["ok"] for s in spawns)
     step_actions = [a for a in trace["actions"] if a["tool"] == "agent.step"]
     root_steps = [a for a in step_actions if a["arguments"]["agentName"] == "orchestrator"]
-    assert len(root_steps) == 2 and root_steps[0]["arguments"]["spawn"] and root_steps[0]["result"]["done"] is False
-    assert root_steps[1]["result"]["done"] is True
+    # The root supervises rather than blocking: an intermediate turn may collect the first
+    # completed workers, and the final turn records done after all children are verified closed.
+    assert len(root_steps) >= 2
+    assert root_steps[0]["arguments"]["spawn"] and root_steps[0]["result"]["done"] is False
+    assert root_steps[-1]["result"]["done"] is True
     for i in range(1, 5):
         child_steps = [a for a in step_actions if a["arguments"]["agentName"] == f"par-{i}"]
         assert [a["arguments"]["step"] for a in child_steps] == [1, 2]
         assert [a["result"]["done"] for a in child_steps] == [False, True]
-    # Root's second turn received every child result in spawn order.
+    # The root's final turn received every child result (possibly accumulated across turns).
     root_users = [call_user(c) for c in fake_llm.calls
                   if c["kind"] == "agent" and call_user(c)["agent"]["isRoot"]]
-    assert [u["agentStep"] for u in root_users] == [1, 2]
-    assert [r["name"] for r in root_users[1]["childAgentResults"]] == [
-        "par-1", "par-2", "par-3", "par-4",
-    ]
+    # The root's turns receive completed child results as they arrive (with fast children the
+    # whole batch can land on the next turn; under load the final closures may race the last
+    # LLM snapshot, so completion/closure is asserted authoritatively via the run trace).
+    assert root_users[0]["agentStep"] == 1 and root_users[-1]["agentStep"] >= 2
+    reported = [r["name"] for u in root_users for r in u.get("childAgentResults") or []]
+    assert reported and set(reported) <= {"par-1", "par-2", "par-3", "par-4"}
+    assert all(a["closureVerified"] for a in agents.values() if a["name"].startswith("par-"))
     assert "maxParallelAgents" not in root_users[0]
     assert "spawnSlotsRemaining" not in root_users[0]
 

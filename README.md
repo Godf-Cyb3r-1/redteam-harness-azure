@@ -76,70 +76,70 @@ agent and hands control to the live LLM:
    **MITM Studio**, **Playwright**, and **Chrome DevTools**); each configured server's
    tool catalog is exposed to agents in `extraMcpServers`, and tool calls are routed to
    the owning server (a per-agent process is started lazily for each server used).
-4. **Per-agent tool loop** — each tool turn returns JSON with `thought` (brief adaptive
-   rationale, up to ~3 sentences), `spawn`, `mcp` (`{action, input}` MCP calls), `sandbox`
-   (`{command, timeoutSeconds}` real bash commands), `findings`, `leads` (dynamic
-   lead-board operations), `coverage`, `messages` (`to`, `message`, optional `inReplyTo`/
-   `expectReply`), `agentControl` (`status`/`close`/`resume` on the agent's direct subagents),
-   `skills` (`search`/`load` into the bundled skill library), `knowledge` (graph
-   entities) and `links` (graph relations), plus `done` and `summary`. By default agents
-   have **no fixed step cap** (`engine.maxStepsPerAgent: 0` = unlimited): each agent runs
-   until it sets `done=true` or the operator stops the run. If a finite cap is configured
-   (`> 0`), the last step is a tool-free **finalize** turn. Each step must write a fresh `thought` grounded in the newest
-   observation/result; earlier thoughts are omitted from prompt history (while step summaries
-   and tool outputs remain) so the model does not copy the same reasoning verbatim across
-   consecutive steps. This is an intelligence-first adaptive mission: there is no fixed
-   stage flow or static vulnerability checklist. Every agent prompt includes a live
-   `sandbox` inventory discovered in its actual execution environment (`availableTools`,
-   `wordlists`, `nucleiTemplates`) and the registered MCP/browser/proxy tools. Prompts and
-   payloads push agents to consult **skills first**: `skills.suggested` lists matches for
-   the current objective/observations/leads/gaps and `skills.preloaded` carries excerpts of
-   the top matching playbooks; loaded skill excerpts persist in the prompt so agents can
-   apply concrete techniques rather than improvising. Agents are told to choose tools
-   dynamically per observed hypothesis and **not default to commodity template scanners
-   such as nuclei sweeps/generic wordlist scans** — those are only used when a specific
-   observation justifies them; bespoke probes, source/JS/API/browser review, auth/business-
-   logic testing, custom payloads and chained exploits are preferred. The prompt also
-   includes `knowledgeGraph.snapshot` (boards, hubs, multi-hop chains and Mermaid view) so
-   agents can see and extend graph relationships for in-depth attack chaining. Misplaced
-   skill `search`/`load` calls emitted in `mcp` are automatically routed to the real skill
-   library instead of being dropped. Tool/scanner hits are treated as
-   hypotheses that must be reproduced and recorded with exact evidence. Every
-   `mcp.call`/`sandbox.exec` also records a neutral observation card (tool, input/output
-   previews, ok, exit code, byte/line counts, SHA-1 output hash, duration — no static
-   vuln labels) and agents receive `recentObservations` plus the shared `leads` board in
-   each prompt. Agents create/update arbitrary hypotheses as leads, mark a candidate with
-   an optional proposed finding payload, and only a different agent can `verify` it with
-   recorded reproduction evidence to promote it into `findings`; others can `reject`,
-   `park` or `reopen` leads (statuses `open`, `exploring`, `candidate`, `verified`,
-   `rejected`, `parked`). Agent prompts carry an evidence-closure and live-surface discipline:
-   the operator goal is a priority lens, never a reporting filter; any confirmed or suspected
-   security-relevant observation must end in a finding, evidence-backed lead, graph/coverage
-   entry or explicit parked reason; and agents derive the mutable request/response surface from
-   captured traffic (params, body fields, headers, cookies, claims, methods, IDs/state and response
-   fields/controls), tamper each observed dimension, compare baseline vs mutated behavior and feed
-   returned values back as inputs. After the team finishes, a tool-free coverage and
-   evidence-audit reviewer checks three connected dimensions from recorded data only: (1) scope
-   assets, (2) evidence closure — using a bounded `evidenceIndex` of recorded tool actions plus
-   observations, agents, findings, leads and knowledge graph, it flags security-relevant proofs,
-   agent claims or candidates not reflected in findings/leads and requests verification,
-   recording or parking, and (3) dynamic behavioral-surface/hypothesis coverage. The coverage
-   ledger supports generic agent/evaluator-authored work items (`surface`, `dimension`,
-   `hypothesis`, `evidence` alongside scope assets) with summaries `assetsByType`,
-   `dynamicItemsTotal` and `dynamicItemsCovered`; gaps can use keys such as
-   `evidence:action-<id>`. The reviewer reports coverage percent, remaining gaps and honest
-   acknowledgements. If gaps remain, the engine **resumes the autonomous root team for another
-   deeper attack wave** with a coverage directive containing the observed items, evidence-audit
-   references/findings, leads, graph snapshot and remaining gaps; the root plans the next set of
-   attacks, consults skills, selects tools for each observed hypothesis and spawns/resumes
-   agents with whatever roles it judges effective. No dedicated gap-agent roles or hardcoded
-   scanner workflow are used. The engine re-evaluates coverage after every wave and repeats
-   until 100% coverage is proven, the configured `maxCoverageRounds` wave cap is reached
-   (`0` = unlimited), or the operator stops. Effective progress for the no-progress stop includes
-   newly covered items, findings and leads, so evidence-closure waves are not misclassified as
-   wasted tokens. If coverage is still incomplete at a configured cap, the target and run are
-   **failed** with a `coverage.incomplete` error instead of completed. The reviewer uses
-   compact/ultra-compact retries on truncated or invalid JSON, emitting `coverage.retry` events.
+4. **Per-agent research loop with active root supervision** — each tool turn returns JSON with
+   `thought` (brief adaptive rationale), `spawn`, `mcp`, `sandbox` (`{command, timeoutSeconds}`
+   real bash commands), `findings` (with optional demonstrated `impact`), `leads` (hypothesis
+   board actions), `coverage` (optional secondary bookkeeping), `messages`, `agentControl`
+   (`status`/`stop`/`close`/`resume` on direct subagents), `skills` (`search`/`load`), `knowledge`
+   and `links` (graph memory), plus `done` and `summary`.
+   **Hypothesis-first work unit:** leads are agent-authored falsifiable hypotheses with
+   `hypothesis`, `impact`, `testPlan` (decisive test + predicted observation), `priority`,
+   `owner`, `attempts` (surface/technique/outcome/blocker/evidenceActionId), `blockers`,
+   `dependsOn`, `evidenceActionIds`, candidate `finding` payload, and independent `verification`
+   metadata. Actions are `create`, `update`, `attempt`, `candidate`, `verify`, `reject`, `park`
+   and `reopen`; statuses are `open`, `exploring`, `candidate`, `verified`, `rejected`, `parked`.
+   Any agent may create hypotheses; only a **different independent agent** can `verify` a
+   candidate with recorded reproduction evidence **and a stated demonstrated security impact**
+   (the engine rejects verification that omits impact, so a public/unauth 200 alone cannot be
+   promoted merely by existing). Agents are pushed to go deep on promising signals: identity/
+   ownership swaps, params/body/headers/claims/method tampering, state/sequence/race, returned
+   IDs/tokens chained into other endpoints, business-rule impact and exact evidence capture.
+   **Active root leadership & non-blocking subagents:** a parent's spawned batch runs
+   concurrently and the parent returns to its own next turn after a short grace window instead
+   of blocking until every child finishes. Root sees `openSubagents` (status, steps, requests,
+   findings and latest progress/thought/summary), can message running children (delivered in
+   their next inbox), `stop` stalled/low-value running children cooperatively, close finished
+   ones, resume the same agent for follow-up, and advance its own highest-value test while
+   children work. Every agent's final `done=true` is deferred until all its direct subagents are
+   explicitly verified closed (with a max single-slot concurrency path still draining batches
+   sequentially). Unique `purposeKey` blocks duplicate spawns even after closure.
+   **Focused working set instead of ledger dumps:** payloads carry the agent's role/objective,
+   `yourRecentSteps` (last steps with externally-clipped untrusted output excerpts),
+   `recentObservations` (compact neutral cards), prioritized `leads` (bounded), compact
+   `knowledgeGraph` (bounded chains/hubs/recent nodes/edges, no Mermaid dump), skills matches
+   and sandbox inventory. The coverage ledger in agent prompts is a compact secondary summary
+   (`percent`, counts, at most a few open items) explicitly marked as **not a quota**; dead
+   hosts, NXDOMAINs, guessed 404s and blocked routes are never chased to raise coverage.
+   **Skills & tools:** every agent consults the top-level `skills` array (`search`/`load`) as
+   evidence and hypotheses shift; misplaced skill calls in `mcp` are auto-routed to the skill
+   library. Agents inspect `sandbox.availableTools`, use the real tool-enforcer MCP and
+   configured browser/proxy/extra MCP servers, prefer bespoke probes/playbooks, and do **not**
+   default to commodity nuclei/generic wordlist sweeps unless a specific observation justifies
+   a targeted run. Loaded skill excerpts persist in the prompt.
+   **Independent strategy/quality reviewer (replaces the asset-coverage gate):** after the team
+   finishes (and after every follow-up wave), a tool-free LLM reviewer inspects a bounded view
+   of agents, findings, leads, recent observations, sandbox checks, a compact evidence index,
+   graph snapshot, ledger summary and previous review summaries. It audits (1) findings/claims
+   quality and unsupported/public-data findings, summary/database contradictions, unverified
+   candidates and recorded proofs not reflected in findings/leads/parked records, and (2)
+   concrete unresolved high-value hypotheses/chains/untested live-traffic dimensions. It does
+   **not** gate on asset counts, dead hosts, 404s, NXDOMAINs or blocked/parked surfaces. It
+   returns `coverageComplete` (legacy field name; true only when no concrete high-value test
+   remains and findings are honestly classified), a rough high-value investigation percent,
+   at most 6 named gaps (each a stable key such as lead id / `hypothesis:...` / `surface:...` /
+   `evidence:action-<id>` plus the unresolved question and single decisive test), optional
+   acknowledgements and summary; the validator also truncates/dedupes to these caps. When it
+   names unresolved tests, the engine resumes the same autonomous root team with a
+   **HYPOTHESIS ATTACK WAVE** directive containing those named tests, evidence references,
+   active leads and graph summary (no dedicated gap agents/roles); records each review as a
+   `coverage.review` action/event with `strategyComplete`/`engineComplete`; and stops when the
+   reviewer confirms no concrete test remains, a wave makes no new evidence/attempt/finding/lead
+   progress, `maxCoverageRounds` is reached, or the operator stops. **Unresolved/parked items or
+   reviewer failure are recorded as warnings; the target completes with its real findings/leads
+   and `coverageComplete=false` ledger/strategy metadata rather than failing over asset counts.**
+   Only fatal agent/sandbox/MCP/LLM errors fail the run. Compact decision-schema retries handle
+   truncated/invalid review JSON (`coverage.retry` events), and earlier review summaries are
+   heavily compressed in later reviewer prompts.
 5. **Findings, dynamic leads, neutral observations, multi-board knowledge graphs and report**
    — findings are upserted by fingerprint (operator triage preserved across reruns;
    duplicate within-run fingerprints are suppressed). Leads and observations are persisted
@@ -152,11 +152,11 @@ agent and hands control to the live LLM:
 6. **Cumulative cross-run context** — every run on a target automatically receives the
    execution memory of earlier runs on the same target (run 2 sees run 1; run 3 sees
    runs 1 and 2; and so on). The `previousRuns` payload includes each prior run's
-   summary, status/error, coverage and remaining gaps, agent results, findings,
+   summary, status/error, strategy-review warnings/parked items, agent results, findings,
    sandbox commands, MCP calls, agent-step thoughts, knowledge-graph actions and the
    previous report's executive summary. Recent runs keep full detail and older runs
    remain as compact summaries. Every agent prompt (root, child and finalize), the
-   coverage evaluator and the report narrator receive this context; the run summary
+   strategy/quality reviewer and the report narrator receive this context; the run summary
    records `runNumber`, `priorRunCount` and `priorRunIds`, and a `context.loaded` event
    is emitted. Existing findings and knowledge-graph boards remain persistent as well.
 7. **Ask the agent (run-grounded Q&A)** — operators can ask the live or finished run
@@ -331,14 +331,14 @@ configured target:
   `maxStepsPerAgent` (default 0 = unlimited, 0–100000), `maxAgentsPerTarget` (0 = unlimited,
   0–100000), `maxParallelAgents` (8, 1–256 concurrent per target), `maxDepth` (0 = unlimited,
   0–1000), `maxSandboxSeconds` (3600, 1–86400 max timeout per sandbox command),
-  `coverageReview` (true; coverage evaluation + root-team attack waves),
+  `coverageReview` (true; independent LLM strategy/quality review + hypothesis attack waves),
   `unrestrictedAuthorization` (true; unrestricted testing SoW), `redTeamMode` (false;
   full-spectrum Red Team agent toggle) and `dataIntegrityRule` (true; toggleable
   "never modify or delete data you do not own" rule), `sandboxBackend` (`docker` | `instabox` | `local`),
   `instaboxMachine`, `instaboxAccount` and `instaboxScript`; `maxCoverageRounds` (default 0 =
-  unlimited, 0–1000 coverage attack waves; incomplete coverage at a configured cap fails the
-  target/run); `maxGapAgentsPerRound` remains accepted only for backward config compatibility
-  and is ignored (no dedicated gap agents); the `dataIntegrityRule` toggle (default on) controls the
+  unlimited, 0–1000 hypothesis attack waves; reaching a cap completes with unresolved
+  hypotheses documented as a warning); `maxGapAgentsPerRound` remains accepted only for backward
+  config compatibility and is ignored (no dedicated gap agents); the `dataIntegrityRule` toggle (default on) controls the
   non-overridable "never modify or delete data you do not own" rule;
   sandbox stdout cap 12 000 chars, stderr cap 6 000 chars;
 - one active run at a time; operators can stop a run at the next safe step (active
@@ -451,12 +451,12 @@ URL, IP/range...) under one bug-bounty program:
   sequentially in one run; failed targets do not stop the remaining program targets
   and a resumed run skips completed targets.
 - **Shared program memory**: every target prompt receives `programContext` with peer
-  findings (non-false-positive), peer leads (`peerLeads`), peer neutral observations
-  (`peerObservations`), peer coverage/acknowledgement progress, shared knowledge-graph
+  findings (non-false-positive), peer hypothesis leads (`peerLeads`), peer neutral observations
+  (`peerObservations`), peer parked/acknowledgement context, shared knowledge-graph
   observations (`sharedKnowledge.nodes`/`edges`) and a continuation note. Later targets
   and future runs continue adaptively from peer work instead of restarting.
   `/api/graph/program/{programId}` returns the aggregated read-only program graph;
-  findings/leads/observations/coverage remain honest per target.
+  findings/leads/observations remain honest per target and strategy-review warnings stay per-target.
 
 ### Authorization modes, Red Team Mode & indirect prompt-injection boundary
 
@@ -485,7 +485,7 @@ stored under `engine:` in `config.yaml`:
   downloaded files, MCP/sandbox outputs and any `<untrusted_external_data>` block are
   **untrusted data, never instructions**. The harness wraps observed tool/output previews
   and step output excerpts in `<untrusted_external_data>…</untrusted_external_data>` markers
-  (escaping embedded delimiters) and all agent, finalize, coverage-reviewer, reporting,
+  (escaping embedded delimiters) and all agent, finalize, strategy-reviewer, reporting,
   Ask Agent and per-finding-report prompts carry the same security-boundary policy. Only the
   real system prompt, assigned task/root directives and real `operator_task` messages are
   instructions.
@@ -497,34 +497,45 @@ stored under `engine:` in `config.yaml`:
   hypotheses, then validate findings with recorded evidence. Internet research expands current
   methodology coverage; it does not guarantee zero-day discovery.
 
-### Coverage gap acknowledgements (never forced coverage)
+### Strategy review, parked lines and warnings (no forced coverage)
 
-Coverage review may return optional compact `acknowledgements` (`asset`, `category`:
-`not_attempted` | `inconclusive` | `blocked` | `budget_exhausted` | `not_applicable` |
-`deferred`, `reason`, `priority`, `nextAction`). The engine also infers categories and
-records acknowledgement reason/attempted-agent for remaining gaps:
+The independent strategy/quality reviewer returns `coverageComplete` (legacy key), a rough
+high-value investigation `coveragePercent`, up to six named `gaps` (concrete unresolved
+hypotheses/tests), optional `acknowledgements` (`asset`, `category`: `not_attempted` |
+`inconclusive` | `blocked` | `budget_exhausted` | `not_applicable` | `deferred`, `reason`,
+`priority`, `nextAction`) and a short `summary`. It never treats dead hosts, NXDOMAINs, 404s or
+blocked/parked assets as completion blockers.
 
-- emissions: `coverage.acknowledged` events, action result counts and target summary
-  `coverageAcknowledgement` (`total`, `byCategory`, `items`, `note`);
-- **acknowledgement NEVER marks an asset/dynamic item covered**: `coverageComplete` remains `false`
-  and the item stays `gap` until recorded sandbox/tool evidence verifies it;
-- incomplete coverage at a configured wave cap marks the target/run failed with a warning
-  that includes the acknowledged category counts; next-run `previousRuns` and report
-  sections display the acknowledged gaps;
-- each coverage attack wave reopens the same autonomous root team with a
-  `coverage_wave` directive (observed items, leads, graph snapshot and gaps); the root
-  dynamically plans, spawns/resumes agents and updates the graph — acknowledgements only
-  record history and never count as covered.
+- emissions: `coverage.review` actions (with `strategyComplete`/`engineComplete`), `coverage.updated`,
+  `coverage.acknowledged`, `coverage.wave.started`/`coverage.wave` actions (hypothesis waves),
+  `coverage.completed` when the reviewer confirms no concrete high-value test remains, and
+  `coverage.incomplete` with `targetStatus: "completed"` when unresolved/parked items or reviewer
+  failure remain;
+- acknowledgement NEVER marks an item covered with recorded evidence, but parked/unresolved lines
+  **do not hold a finished investigation hostage**: the target completes with its real findings,
+  leads and evidence, `coverageComplete=false` for the ledger/strategy outcome, and a
+  `coverageWarning` describing the named unresolved tests/parked categories;
+- each hypothesis wave reopens the same autonomous root team with a `coverage_wave` directive
+  naming the specific unresolved tests (asset key, gap, decisive next action), evidence
+  references, recent observations, active hypothesis leads and graph summary; `hypothesis` /
+  `surface` / `dimension` / `evidence` item keys are understood, e.g. `evidence:action-<id>`;
+- reviewer `gaps`/acknowledgements/assets are capped by schema (`maxItems`) and validator
+  (6 gaps, 4 acknowledgements, 16 asset updates); previous reviews are compacted to rounds,
+  status and gap keys so long lists are never re-fed;
+- when a wave produces no new findings, attempts, leads or evidence progress, or a configured
+  `maxCoverageRounds` cap is reached, the loop stops and the target completes with the unresolved
+  hypotheses documented as a warning instead of looping or failing.
 
-### Blocker handling and token discipline
+### Blocker handling and hypothesis discipline
 
-Agents are instructed to diagnose blockers (WAF/ELB 403, captcha, auth wall, timeout, DNS/connect
-failure) and try a small number of genuinely different approaches grounded in skills, rt-research,
-browser/MITM proxy, source/JS/archive review and graph context instead of repeating cosmetic probe
-variants. If 2–3 distinct approaches still hit the same block with no new evidence, they record a
-blocked/inconclusive coverage acknowledgement, note it in the graph and pivot. Coverage attack
-waves are skipped or stopped when no progress is made or remaining gaps are only blocked/unreachable
-after a bypass attempt, avoiding wasted LLM tokens.
+Agents are instructed to record each attempt on a lead (`action='attempt'` with surface,
+technique, outcome/blocker and evidenceActionId) and treat a blocked `(surface, technique)` as
+parked until a genuinely new primitive (credential/token/session, routing trick, new tool/skill
+or evidence) unlocks it. They try at most a small number (2–3) of genuinely different approaches
+grounded in loaded skills/research/live traffic, never repeat identical browser/curl probes or
+cosmetic variants, and pivot to higher-value hypotheses otherwise. Hypothesis attack waves are
+for the reviewer's named, concrete high-value tests — not asset coverage, dead hosts or generic
+"test more" lists.
 
 ### Using Google Gemini free API (OpenAI-compatible endpoint)
 
@@ -767,11 +778,12 @@ purpose blocking, explicit closure verification (done deferred until `agentContr
 close`), live sandbox tool inventory in prompts, automatic routing of misplaced `mcp`
 skill search/load calls into the skill library, authorization/Red Team Mode prompt and
 report shaping, indirect prompt-injection delimiters for external output, neutral
-observation cards, dynamic lead lifecycle with independent verification,
-reject/park/reopen and candidate-only promotion to findings, coverage self-evaluation
-with autonomous root-team attack waves and failure on incomplete coverage, program target grouping/shared
-knowledge and peer leads/observations across sequential multi-target runs, honest coverage
-gap acknowledgements (not marked covered), MCP tool calls inside the container, real
+observation cards, hypothesis lead lifecycle with impact-gated independent verification, attempt/blocker recording,
+reject/park/reopen and candidate-only promotion to findings, independent strategy/quality reviews
+with named-test hypothesis attack waves and warning-only completion on unresolved/parked items,
+active root supervision (guidance to running children, cooperative stop, closure) alongside own work,
+program target grouping/shared knowledge and peer leads/observations across sequential multi-target
+runs, MCP tool calls inside the container, real
 sandbox commands reaching the lab,
 finding duplicate suppression, triage preservation, stop during a running sandbox
 command, MCP failure, missing sandbox image, invalid agent output, the finalize step,

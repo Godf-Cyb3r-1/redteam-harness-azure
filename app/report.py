@@ -233,9 +233,10 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
             coverage_reviews.append({
                 "targetId": action["targetId"], "round": args.get("round"),
                 "agentId": action.get("agentId"),
-                "agentName": args.get("agentName") or "coverage-evaluator",
+                "agentName": args.get("agentName") or "strategy-reviewer",
                 "scopeRoot": args.get("scopeRoot") or "",
                 "coverageComplete": args.get("coverageComplete"),
+                "strategyComplete": args.get("strategyComplete", res.get("strategyComplete")),
                 "reportedPercent": args.get("coveragePercent"),
                 "engineComplete": res.get("engineComplete"),
                 "percent": res.get("ledgerPercent"),
@@ -402,28 +403,34 @@ REPORT_SYSTEM = (
     "parent/root via messages and can be resumed by their parent with a follow-up message "
     "instead of being replaced, and duplicate-purpose agents are blocked. "
     "This is an intelligence-first adaptive mission: agents interpret neutral observation "
-    "cards from real tool outputs, form their own hypotheses with no fixed stage flow or "
-    "static vulnerability checklist, use a dynamic leads board (open/exploring/candidate/"
-    "verified/rejected/parked), and independently verify candidates before findings are "
-    "promoted. Coverage self-evaluation runs after the team and after every coverage attack wave; "
-    "when gaps remain, the engine resumes the autonomous root team for another deeper attack wave "
-    "over the observed items, findings, leads, graph and gaps, then re-evaluates until coverage is "
-    "proven 100% (or the configured wave limit/operator stop ends the run). No dedicated gap agents "
-    "or fixed roles are used. Incomplete coverage at a configured limit marks the target failed. "
+    "cards from real tool outputs, form falsifiable impact-weighted hypotheses with no fixed "
+    "stage flow or static vulnerability checklist, maintain a dynamic hypothesis/leads board "
+    "(open/exploring/candidate/verified/rejected/parked with impact, testPlan, priority, owner, "
+    "attempts/blockers and dependsOn), and independently verify candidates before findings are "
+    "promoted. A finding requires demonstrated security impact, not merely an unauthenticated 200. "
+    "An independent LLM strategy/quality review runs after the team and after every follow-up "
+    "hypothesis attack wave; it audits findings quality and names only concrete unresolved "
+    "high-value hypotheses/tests (never dead/NXDOMAIN/404/blocked assets or an asset-count quota). "
+    "When it names specific tests, the engine resumes the autonomous root team with those tests, "
+    "then re-reviews. Parked or unresolved items become warnings; a strategy review never fails a "
+    "target over untested assets (fatal agent/sandbox/LLM errors still fail). No dedicated gap agents "
+    "or fixed roles are used. "
     "The harness provides no built-in recon/scanner tools: each agent chooses tools through "
     "the cybersecurity-tool-enforcer MCP server and executes the chosen tools in its own "
     "per-agent execution sandbox (Docker container, Instabox remote shell via ibx.sh, or local "
     "host workspace as recorded in the run data). The supplied data lists the agents, spawns, "
-    "agent steps, MCP tool calls, sandbox commands, findings, dynamic leads (leads/leadSummary), "
-    "neutral observation cards (recentObservations), coverage ledger and coverage reviews.\n\n"
+    "agent steps, MCP tool calls, sandbox commands, findings, dynamic hypothesis leads "
+    "(leads/leadSummary/leadPrioritySummary), neutral observation cards (recentObservations), "
+    "bounded coverage ledger summary and strategy/quality review records.\n\n"
     "The report has exactly nine sections: Executive summary, Targets, Methodology, Coverage & probes, "
     "Findings, Investigation leads & observations, Security controls observed, Recommendations and "
     "Limitations. Write concise, operator-grade prose for each narrative field. The methodology must "
     "describe the agent spawning, the cybersecurity-tool-enforcer MCP selection step, the per-agent "
-    "sandbox tool execution, the dynamic leads board with independent verification and the "
-    "coverage self-evaluation and coverage attack waves. The coverage narrative must report the recorded "
-    "coverage results, attack waves and resumed root team, remaining gaps and acknowledgements "
-    "exactly as recorded. "
+    "sandbox tool execution, the hypothesis/leads board with independent impact-gated verification "
+    "and the independent strategy/quality reviews with hypothesis attack waves. The coverage "
+    "narrative must report the recorded strategy review outcomes, hypothesis waves and resumed root "
+    "team, any remaining named hypotheses/parked items and acknowledgements exactly as recorded "
+    "(never claim 100% asset coverage when only parked/closed lines remain). "
     "The findings narrative must refer to the recorded finding IDs and triage statuses; verified "
     "leads were independently reproduced and rejected candidates were not promoted. "
     "Recommendations must be concrete remediation or follow-up actions derived from the recorded "
@@ -541,6 +548,31 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
         "title": _short(l.get("title") or "", 180),
         "hypothesis": _short(l.get("hypothesis") or "", 300),
         "status": l.get("status"), "confidence": l.get("confidence"),
+        "priority": l.get("priority") or "medium",
+        "impact": _short(l.get("impact") or "", 240),
+        "testPlan": _short(l.get("testPlan") or "", 260),
+        "owner": l.get("owner") or l.get("agentName") or "",
+        "attempts": [{
+            "surface": _short(a.get("surface") or "", 120),
+            "technique": _short(a.get("technique") or "", 120),
+            "outcome": _short(a.get("outcome") or "", 160),
+            "blocker": _short(a.get("blocker") or "", 140),
+            "evidenceActionId": a.get("evidenceActionId"),
+        } for a in (l.get("attempts") or [])[:12] if isinstance(a, dict)],
+        "blockers": [{
+            "surface": _short(b.get("surface") or "", 120),
+            "technique": _short(b.get("technique") or "", 120),
+            "blocker": _short(b.get("blocker") or "", 160),
+            "evidenceActionId": b.get("evidenceActionId"),
+        } for b in (l.get("blockers") or [])[:12] if isinstance(b, dict)],
+        "dependsOn": list(l.get("dependsOn") or [])[:12],
+        "verification": {
+            "decision": (l.get("verification") or {}).get("decision"),
+            "verifier": _short((l.get("verification") or {}).get("verifier") or "", 160),
+            "evidence": _short((l.get("verification") or {}).get("evidence") or "", 400),
+            "impact": _short((l.get("verification") or {}).get("impact") or "", 240),
+            "at": (l.get("verification") or {}).get("at"),
+        } if isinstance(l.get("verification"), dict) and l.get("verification") else {},
         "evidence": _short(l.get("evidence") or "", 300),
         "nextStep": _short(l.get("nextStep") or "", 180),
         "agentName": l.get("agentName") or "",
@@ -550,6 +582,10 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
     lead_summary = {
         st: sum(1 for l in leads if l.get("status") == st)
         for st in ("open", "exploring", "candidate", "verified", "rejected", "parked")
+    }
+    lead_priority_summary = {
+        pr: sum(1 for l in leads if (l.get("priority") or "medium") == pr)
+        for pr in ("high", "medium", "low")
     }
     observation_rows = [{
         "id": o.get("id"), "targetId": o.get("targetId"), "actionId": o.get("actionId"),
@@ -564,7 +600,9 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
     cov = data["coverage"]
     review_rows = [{
         "targetId": r["targetId"], "round": r.get("round"), "agent": r.get("agentName") or "",
-        "coverageComplete": r.get("coverageComplete"), "reportedPercent": r.get("reportedPercent"),
+        "coverageComplete": r.get("coverageComplete"),
+        "strategyComplete": r.get("strategyComplete"),
+        "reportedPercent": r.get("reportedPercent"),
         "engineComplete": r.get("engineComplete"), "ledgerPercent": r.get("percent"),
         "assetsCovered": r.get("assetsCovered"), "assetsTotal": r.get("assetsTotal"),
         "gapCount": r.get("gapCount"),
@@ -605,6 +643,8 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
         "coverageReviews": review_rows,
         "leads": lead_rows,
         "leadSummary": lead_summary,
+        "leadPrioritySummary": lead_priority_summary,
+        "strategyReviews": review_rows,
         "recentObservations": observation_rows,
         "targets": targets,
         "agents": agent_rows,
@@ -812,9 +852,9 @@ def _coverage_tables(data: dict[str, Any]) -> str:
                   "Result"], summary_rows)
         + "\n\n**Coverage assets**\n\n"
         + _table(["Target", "Asset", "Type", "Status", "Source", "Checks / note"], asset_rows)
-        + "\n\n**Coverage self-evaluations**\n\n"
-        + _table(["Target", "Round", "Evaluator", "Evaluator result", "Reported %", "Ledger %",
-                  "Assets covered", "Gaps", "Outcome", "Summary / error"], review_rows)
+        + "\n\n**Strategy / quality reviews**\n\n"
+        + _table(["Target", "Round", "Reviewer", "Reviewer complete", "Reported %", "Ledger %",
+                  "Assets covered", "Named tests", "Outcome", "Summary / error"], review_rows)
         + ack_block
         + "\n\n**Per-target coverage**\n\n"
         + _table(["Target", "Status", "Tool executions", "Findings", "Graph nodes / edges", "Duration", "Error"], cov_rows)
@@ -838,11 +878,15 @@ def _leads_observations_tables(data: dict[str, Any]) -> str:
     lead_rows = [[
         l.get("id") or "—", l.get("targetId") or "—",
         _short(l.get("title") or "—", 120), l.get("status") or "—",
-        l.get("confidence") or "—",
+        l.get("priority") or "medium",
+        _short(l.get("impact") or "—", 140),
         _short(l.get("hypothesis") or "—", 160),
-        _short(l.get("evidence") or "—", 200),
+        _short(l.get("testPlan") or "—", 140),
+        f"{len(l.get('attempts') or [])} / {len(l.get('blockers') or [])}",
+        _short(l.get("evidence") or "—", 160),
         _short(l.get("nextStep") or "—", 120),
-        l.get("agentName") or "—", l.get("verifiedBy") or "—", l.get("findingId") or "—",
+        l.get("owner") or l.get("agentName") or "—",
+        _short(l.get("verifiedBy") or "—", 60), l.get("findingId") or "—",
     ] for l in leads[:100]]
     obs_rows = [[
         o.get("id"), o.get("targetId") or "—", o.get("tool") or "—",
@@ -854,10 +898,13 @@ def _leads_observations_tables(data: dict[str, Any]) -> str:
         o.get("createdAt") or "—",
     ] for o in observations[:60]]
     return (
-        f"**Dynamic leads board** — {len(leads)} lead(s) recorded; verified leads were independently "
-        "reproduced before promotion to findings and rejected/parked leads remain memory.\n\n"
-        + (_table(["Lead", "Target", "Title", "Status", "Confidence", "Hypothesis", "Evidence",
-                   "Next step", "Created by", "Verified by", "Finding"], lead_rows)
+        f"**Hypothesis leads board** — {len(leads)} lead(s) recorded; leads are falsifiable "
+        "hypotheses with impact/testPlan/priority/owner/attempts/blockers. Verified leads were "
+        "independently reproduced with demonstrated impact before promotion to findings; "
+        "rejected/parked leads remain memory.\n\n"
+        + (_table(["Lead", "Target", "Title", "Status", "Priority", "Impact", "Hypothesis",
+                   "Test plan", "Attempts / blockers", "Evidence", "Next step", "Owner / created by",
+                   "Verified by", "Finding"], lead_rows)
            if lead_rows else "_No dynamic leads were recorded in this run._")
         + f"\n\n**Neutral observation cards** — {len(observations)} observation(s) recorded from "
           "real MCP/sandbox outputs (previews, status, counts, hashes; no static vuln labels).\n\n"
@@ -1018,9 +1065,9 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         "3. **MCP tool selection** — there are no built-in recon/scanner tools in the harness. Agents call the `cybersecurity-tool-enforcer` MCP server (`recommend_tool`, `search_tools`, `list_tools`, `get_tool`, `compare_tools`, `environment_info`, `check_installed`, `install_plan`, `verify_install`, `list_categories`, `catalogue_stats`) to choose/inspect/plan/verify the best security tool before running it. Each call and its result are recorded as `mcp.call` / `mcp.tool`.",
         "4. **Per-agent execution sandbox** — every agent has its own persistent execution environment (Docker container, Instabox remote shell via `ibx.sh`, or local host workspace, depending on `engine.sandboxBackend`) and runs shell commands inside it. Each command, exit code, stdout/stderr and timing is recorded as `sandbox.exec` / `sandbox.exec` events.",
         "5. **Findings, graph and report** — agents record evidence-backed findings via the `findings` tool; the engine upserts them by fingerprint (preserving operator triage), rebuilds the attack-surface graph and assembles this report from the factual agent/tool trace.",
-        "6. **Coverage ledger, self-evaluation and attack waves** — a per-target coverage ledger tracks in-scope assets declared by agents and auto-extracted from recorded output. After the team finishes, a tool-free LLM coverage self-evaluation reports coverage percent, gaps and honest acknowledgements (`not_attempted`, `inconclusive`, `blocked`, `budget_exhausted`, `not_applicable`, `deferred`). When gaps remain, the engine resumes the autonomous root team with a coverage-wave directive (observed items, leads, graph snapshot and gaps); the root plans and spawns/resumes its own agents with dynamic roles and deep-attack skills/tools, then the engine re-evaluates in another wave until 100% coverage is proven (or configured `maxCoverageRounds` is reached / the operator stops). No dedicated gap-agent roles are used. Acknowledgement NEVER marks an asset covered; incomplete coverage at a configured limit marks the target failed instead of completed.",
-        "7. **Program grouping and shared memory** — targets sharing a `program` key run sequentially in a program run and share peer findings, dynamic leads, neutral observation cards, coverage/acknowledgements and knowledge-graph memory so later targets continue intelligently from prior work. Program reports/graphs aggregate targets while per-target findings/coverage stay honest.",
-        "8. **Dynamic leads and independent verification** — agents create/update arbitrary hypotheses from live evidence on the leads board, submit candidates with proposed findings, and a separate verifier reproduces or rejects them using recorded evidence. Only verified candidates promote into confirmed findings and reports; rejected/parked leads remain useful memory. No fixed vulnerability-class checklist or stage pipeline is imposed.",
+        "6. **Hypothesis workboard, strategy review and attack waves** — leads are falsifiable, impact-weighted hypotheses with impact, testPlan, priority, owner, attempts/blockers, dependsOn and independent verification metadata. A per-target ledger tracks assets/observed work items as secondary bookkeeping context. After the team finishes, a tool-free LLM strategy/quality reviewer audits evidence, findings quality (requiring demonstrated impact, not just an unauthenticated 200) and unresolved high-value hypotheses, naming at most 6 concrete decisive tests — never treating dead/NXDOMAIN/404/blocked/parked assets as reasons to continue. When it names tests, the engine resumes the autonomous root team with a hypothesis-wave directive and the specific tests, then re-reviews. Parked/unresolved items or a failed reviewer are recorded as warnings and never fail a target by asset count; only fatal agent/sandbox/LLM errors fail the run.",
+        "7. **Program grouping and shared memory** — targets sharing a `program` key run sequentially in a program run and share peer findings, hypothesis leads, neutral observation cards, parked/acknowledgement context and knowledge-graph memory so later targets continue intelligently from prior work. Program reports/graphs aggregate targets while per-target findings/coverage stay honest.",
+        "8. **Independent impact-gated verification** — agents create/update arbitrary falsifiable hypotheses from live evidence, record each attempt/blocker (with action ids), submit candidates with proposed findings once evidence is promising, and a separate independent verifier must reproduce the result and state the demonstrated security impact before promotion; lack of stated impact is rejected by the engine. Rejected/parked leads remain useful memory. No fixed vulnerability-class checklist or stage pipeline is imposed.",
         "", "**Technical handling**", "",
         "- The live LLM agents select every MCP call, sandbox command, tool, target URL, request method/body inside that command, and pacing; the harness imposes no request budget or rate limit.",
         "- The MCP server runs inside each agent's Docker container for the Docker backend, or as a local stdio process on the harness host for the Instabox and local backends; targets configured on `127.0.0.1` are reachable from the Docker (host-network) and local backends.",
@@ -1102,11 +1149,15 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         + (f"{eng.maxStepsPerAgent} steps per agent ({eng.maxStepsPerAgent - 1} tool turns + 1 finalize turn)"
            if eng.maxStepsPerAgent > 0 else "no fixed step cap (agents decide when done)")
         + "; every agent's direct subagents are explicitly verified and closed before it completes. "
-        "Coverage self-evaluation resumes the autonomous root team for deeper attack waves on "
-        "remaining gaps until 100% coverage is proven; acknowledged gaps are never marked covered "
-        "without evidence, and incomplete coverage at a configured limit marks the target and run failed.",
-        "- Coverage percentages reflect the assets tracked in the coverage ledger and confirmed by the coverage self-evaluation step from recorded evidence; they do not guarantee that every possible asset or vulnerability class was discovered.",
-        "- Coverage gap acknowledgements record why assets are untouched or remain gaps; they never count as covered and never change coverageComplete from false to true without recorded evidence.",
+        "The independent strategy/quality review resumes the autonomous root team only with "
+        "concrete unresolved high-value hypotheses/tests; parked/unresolved lines or reviewer "
+        "failure produce warnings, never a failed target over asset counts.",
+        "- Coverage percentages reflect the secondary coverage ledger and are distinct from "
+        "strategy completeness (whether the reviewer confirmed no concrete high-value test remains); "
+        "they do not guarantee that every possible asset or vulnerability class was discovered.",
+        "- Parked/unresolved acknowledgements record why lines were not pursued; they never count "
+        "as covered evidence, and reviewers may only reopen a parked blocker when a new primitive "
+        "is supplied.",
         "- Impact and exploitation are limited only by what the agents actually executed and recorded; the harness does not add deterministic checks or synthetic observations beyond live agent-chosen tools and sandbox commands.",
     ])
     add_section("limitations", "Limitations", lim_intro + "\n\n" + lim_facts)
