@@ -112,18 +112,34 @@ agent and hands control to the live LLM:
    an optional proposed finding payload, and only a different agent can `verify` it with
    recorded reproduction evidence to promote it into `findings`; others can `reject`,
    `park` or `reopen` leads (statuses `open`, `exploring`, `candidate`, `verified`,
-   `rejected`, `parked`). After the team finishes, a tool-free coverage self-evaluation reviewer
-   reports coverage percent, remaining gaps and honest acknowledgements. If gaps remain, the
-   engine **resumes the autonomous root team for another deeper attack wave** with a coverage
-   directive containing the observed items, findings, leads, graph snapshot and remaining gaps;
-   the root plans the next set of attacks, consults skills, selects tools for each observed
-   hypothesis and spawns/resumes agents with whatever roles it judges effective. No dedicated
-   gap-agent roles or hardcoded scanner workflow are used. The engine re-evaluates coverage
-   after every wave and repeats until 100% coverage is proven, the configured
-   `maxCoverageRounds` wave cap is reached (`0` = unlimited), or the operator stops. If
-   coverage is still incomplete at a configured cap, the target and run are **failed** with a
-   `coverage.incomplete` error instead of completed. The reviewer uses compact/ultra-compact
-   retries on truncated or invalid JSON, emitting `coverage.retry` events.
+   `rejected`, `parked`). Agent prompts carry an evidence-closure and live-surface discipline:
+   the operator goal is a priority lens, never a reporting filter; any confirmed or suspected
+   security-relevant observation must end in a finding, evidence-backed lead, graph/coverage
+   entry or explicit parked reason; and agents derive the mutable request/response surface from
+   captured traffic (params, body fields, headers, cookies, claims, methods, IDs/state and response
+   fields/controls), tamper each observed dimension, compare baseline vs mutated behavior and feed
+   returned values back as inputs. After the team finishes, a tool-free coverage and
+   evidence-audit reviewer checks three connected dimensions from recorded data only: (1) scope
+   assets, (2) evidence closure — using a bounded `evidenceIndex` of recorded tool actions plus
+   observations, agents, findings, leads and knowledge graph, it flags security-relevant proofs,
+   agent claims or candidates not reflected in findings/leads and requests verification,
+   recording or parking, and (3) dynamic behavioral-surface/hypothesis coverage. The coverage
+   ledger supports generic agent/evaluator-authored work items (`surface`, `dimension`,
+   `hypothesis`, `evidence` alongside scope assets) with summaries `assetsByType`,
+   `dynamicItemsTotal` and `dynamicItemsCovered`; gaps can use keys such as
+   `evidence:action-<id>`. The reviewer reports coverage percent, remaining gaps and honest
+   acknowledgements. If gaps remain, the engine **resumes the autonomous root team for another
+   deeper attack wave** with a coverage directive containing the observed items, evidence-audit
+   references/findings, leads, graph snapshot and remaining gaps; the root plans the next set of
+   attacks, consults skills, selects tools for each observed hypothesis and spawns/resumes
+   agents with whatever roles it judges effective. No dedicated gap-agent roles or hardcoded
+   scanner workflow are used. The engine re-evaluates coverage after every wave and repeats
+   until 100% coverage is proven, the configured `maxCoverageRounds` wave cap is reached
+   (`0` = unlimited), or the operator stops. Effective progress for the no-progress stop includes
+   newly covered items, findings and leads, so evidence-closure waves are not misclassified as
+   wasted tokens. If coverage is still incomplete at a configured cap, the target and run are
+   **failed** with a `coverage.incomplete` error instead of completed. The reviewer uses
+   compact/ultra-compact retries on truncated or invalid JSON, emitting `coverage.retry` events.
 5. **Findings, dynamic leads, neutral observations, multi-board knowledge graphs and report**
    — findings are upserted by fingerprint (operator triage preserved across reruns;
    duplicate within-run fingerprints are suppressed). Leads and observations are persisted
@@ -174,8 +190,15 @@ agent and hands control to the live LLM:
    run** button on the run page. The same run id is reopened: earlier agents, actions,
    events, findings and report stay in the trace, completed targets are skipped, failed
    targets run a new attempt with `attempt`/`resumeContext` (including the previous
-   attempt's error, agent summaries and existing findings), and counters/coverage are
-   carried forward cumulatively.
+   attempt's error, agent summaries, prior working-state checkpoints and existing findings),
+   and counters/coverage are carried forward cumulatively. Each agent persists a bounded
+   working checkpoint (`workingState`: latest step thought/summary, findings/leads touched and
+   tool plan) in `agents.working_json` after every step and at finalize, so interrupted or
+   resumed agents retain more than an empty summary; the live coverage ledger (assets, dynamic
+   work items, evaluations, gap-round count and acknowledgements) is persisted per target in
+   `run_targets.coverage_json` on every change and restored on a new attempt, so a restart does
+   not lose the coverage frontier. `mark_interrupted_runs` still marks active runs/agents failed
+   on harness restart; resume preserves the checkpoints and coverage ledger.
 11. **Assign live tasks through Ask Agent** — the Ask Agent panel has an **Assign task**
    mode for giving the focused agent (or root) an instruction to execute between steps,
    not only asking status questions. Tasks are persisted in `run_tasks`, delivered into
@@ -457,8 +480,8 @@ records acknowledgement reason/attempted-agent for remaining gaps:
 
 - emissions: `coverage.acknowledged` events, action result counts and target summary
   `coverageAcknowledgement` (`total`, `byCategory`, `items`, `note`);
-- **acknowledgement NEVER marks an asset covered**: `coverageComplete` remains `false`
-  and assets stay `gap` until recorded sandbox/tool evidence verifies them;
+- **acknowledgement NEVER marks an asset/dynamic item covered**: `coverageComplete` remains `false`
+  and the item stays `gap` until recorded sandbox/tool evidence verifies it;
 - incomplete coverage at a configured wave cap marks the target/run failed with a warning
   that includes the acknowledged category counts; next-run `previousRuns` and report
   sections display the acknowledged gaps;

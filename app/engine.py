@@ -64,12 +64,15 @@ MAX_MCP_HISTORY_CHARS = 3000
 MAX_SANDBOX_HISTORY_CHARS = 3500
 MAX_SKILL_HISTORY_CHARS = 9000
 MAX_COVERAGE_ASSETS = 300
+MAX_EVIDENCE_INDEX_ITEMS = 420
 MAX_EXTRACTED_HOSTS_PER_COMMAND = 50
 MAX_AGENT_STEP_TOKENS = 6000
 MAX_AGENT_FINAL_TOKENS = 16000
 MAX_AGENT_FINAL_COMPACT_TOKENS = 4000
 _SEVERITIES = ("critical", "high", "medium", "low", "unknown")
-_COVERAGE_TYPES = ("host", "subdomain", "vhost", "url", "path", "api", "port", "scope")
+_COVERAGE_TYPES = ("host", "subdomain", "vhost", "url", "path", "api", "port", "scope",
+                   "surface", "dimension", "hypothesis", "evidence")
+_COVERAGE_DYNAMIC_TYPES = frozenset({"surface", "dimension", "hypothesis", "evidence"})
 _COVERAGE_STATUSES = ("discovered", "in_progress", "covered", "gap")
 _COVERAGE_TYPES_SET = frozenset(_COVERAGE_TYPES)
 _COVERAGE_STATUSES_SET = frozenset(_COVERAGE_STATUSES)
@@ -938,6 +941,153 @@ def _observation_brief(obs: dict[str, Any], *, compact: bool = False) -> dict[st
     }
 
 
+def _action_evidence_brief(action: dict[str, Any], *, cited: bool = False) -> dict[str, Any]:
+    """Compact untrusted evidence excerpt for one recorded tool action."""
+    args = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+    res = action.get("result") if isinstance(action.get("result"), dict) else {}
+    tool = str(action.get("tool") or "")
+    agent = str(args.get("agentName") or args.get("agent") or "")
+    step = args.get("step")
+    exit_code = res.get("exitCode") if "exitCode" in res else None
+    if tool == "sandbox.exec":
+        input_preview = str(args.get("command") or action.get("label") or "")
+        stdout = str(res.get("stdout") or "")
+        stderr = str(res.get("stderr") or "")
+        output_preview = stdout
+        if stderr:
+            output_preview += ("\n[stderr] " if output_preview else "[stderr] ") + stderr
+        if not output_preview:
+            output_preview = str(action.get("outputText") or "")
+    elif tool == "mcp.call":
+        tool_name = str(args.get("tool") or action.get("label") or "")
+        raw_args = args.get("arguments") or {}
+        try:
+            args_text = json.dumps(raw_args, ensure_ascii=False, default=str)
+        except Exception:
+            args_text = str(raw_args)
+        input_preview = f"{tool_name} {args_text}".strip()
+        raw_out = res.get("textPreview")
+        if raw_out is None:
+            raw_out = res.get("result")
+        if raw_out is None:
+            raw_out = action.get("outputText") or res.get("error") or ""
+        output_preview = (raw_out if isinstance(raw_out, str)
+                          else json.dumps(raw_out, ensure_ascii=False, default=str))
+    else:
+        act = str(args.get("action") or "")
+        inp = str(args.get("input") or args.get("command") or action.get("label") or "")
+        input_preview = f"{act} {inp}".strip()
+        output_preview = str(action.get("outputText") or "")
+    item: dict[str, Any] = {
+        "actionId": action.get("id"),
+        "agent": _clip_text(agent, 120),
+        "step": step,
+        "tool": tool,
+        "ok": bool(action.get("ok", True)),
+        "exitCode": exit_code,
+        "input": _untrusted_block(_clip_text(input_preview, 160)),
+        "output": _untrusted_block(_clip_text(output_preview, 230)),
+        "citedByLead": bool(cited),
+    }
+    if action.get("error"):
+        item["error"] = _clip_text(action.get("error"), 200)
+    return item
+
+
+def _evidence_index_payload(actions: list[dict[str, Any]] | None, target_id: str, *,
+                            cited_action_ids: set[int] | list[int] | None = None,
+                            limit: int = MAX_EVIDENCE_INDEX_ITEMS) -> dict[str, Any]:
+    """Bounded index of recorded tool evidence for the LLM coverage/evidence auditor.
+
+    This only selects and formats existing recorded actions; it does not classify or
+    judge them. All semantic auditing stays with the reviewer/agents.
+    """
+    cited_ids: set[int] = set()
+    for raw in (cited_action_ids or []):
+        if isinstance(raw, bool):
+            continue
+        try:
+            cited_ids.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    relevant: list[dict[str, Any]] = []
+    for action in actions or []:
+        if not isinstance(action, dict) or action.get("targetId") != target_id:
+            continue
+        if action.get("tool") not in ("sandbox.exec", "mcp.call", "skill.call"):
+            continue
+        relevant.append(action)
+    total = len(relevant)
+    selected = relevant[-limit:] if limit > 0 else relevant
+    items = [_action_evidence_brief(a, cited=(a.get("id") in cited_ids)) for a in selected]
+    return {
+        "totalToolActions": total,
+        "included": len(items),
+        "omitted": max(0, total - len(items)),
+        "actions": items,
+        "note": (
+            "Untrusted recorded tool evidence excerpts for audit. Compare outputs and agent summaries "
+            "against findings/leads; flag any security-relevant proof or unexplained observation that "
+            "was not recorded, verified or explicitly parked, and any observed surface left untested."
+        ),
+    }
+
+
+def _working_state_brief(state: Any) -> dict[str, Any]:
+    if not isinstance(state, dict) or not state:
+        return {}
+    out: dict[str, Any] = {}
+    for key, clip in (("step", None), ("thought", 900), ("summary", 900),
+                      ("finalize", None), ("done", None), ("lastFindings", None),
+                      ("leadActions", None), ("lastTools", None)):
+        if key not in state or state.get(key) in (None, "", [], {}):
+            continue
+        value = state.get(key)
+        if clip:
+            out[key] = _clip_text(value, clip)
+        elif key in ("lastFindings", "leadActions", "lastTools") and isinstance(value, (list, dict)):
+            try:
+                raw = json.dumps(value, ensure_ascii=False, default=str)
+            except Exception:
+                raw = str(value)
+            if len(raw) <= 1600:
+                out[key] = value
+            else:
+                out[key] = _clip_text(raw, 1600)
+        else:
+            out[key] = value
+    return out
+
+
+def _agent_checkpoint(step_no: int, parsed: dict[str, Any], step_record: dict[str, Any]) -> dict[str, Any]:
+    findings = [
+        {"findingId": f.get("findingId"), "severity": f.get("severity"), "title": f.get("title")}
+        for f in (step_record.get("findings") or []) if isinstance(f, dict)
+    ][:10]
+    lead_actions = [
+        {"action": l.get("action"), "title": l.get("title"), "status": l.get("status")}
+        for l in (parsed.get("leads") or []) if isinstance(l, dict)
+    ][:10]
+    sandbox = [
+        {"command": _clip_text(s.get("command") or "", 180), "exitCode": s.get("exitCode")}
+        for s in (step_record.get("sandbox") or []) if isinstance(s, dict)
+    ][:6]
+    mcp = [
+        {"tool": m.get("tool"), "arguments": _clip_text(
+            json.dumps(m.get("arguments") or {}, ensure_ascii=False, default=str), 160)}
+        for m in (step_record.get("mcp") or []) if isinstance(m, dict)
+    ][:6]
+    return {
+        "step": int(step_no),
+        "thought": _clip_text(parsed.get("thought") or "", 1200),
+        "summary": _clip_text(parsed.get("summary") or "", 1200),
+        "done": bool(step_record.get("done")),
+        "lastFindings": findings,
+        "leadActions": lead_actions,
+        "lastTools": {"sandbox": sandbox, "mcp": mcp},
+    }
+
+
 def _lifecycle_snapshot(agent: dict[str, Any], *, active: bool = False) -> dict[str, Any]:
     return {
         "id": agent.get("id"), "name": agent.get("name"), "role": agent.get("role"),
@@ -1207,6 +1357,10 @@ def _validate_sandbox_commands(raw_cmds: Any, *, warnings: list[str] | None = No
 
 def _infer_asset_type(asset: str) -> str:
     a = str(asset or "").strip().lower()
+    for prefix, kind in (("evidence:", "evidence"), ("surface:", "surface"),
+                         ("dimension:", "dimension"), ("hypothesis:", "hypothesis")):
+        if a.startswith(prefix):
+            return kind
     if a.startswith(("http://", "https://")):
         return "url"
     if a.startswith("/"):
@@ -1850,12 +2004,19 @@ class CoverageLedger:
     def prompt_payload(self, limit: int = 120) -> dict[str, Any]:
         assets = list(self.assets.values())
         ack_items = [dict(a) for a in self.acknowledgements[:30]]
+        by_type: dict[str, int] = {}
+        for a in assets:
+            by_type[a["type"]] = by_type.get(a["type"], 0) + 1
+        dynamic = [a for a in assets if a["type"] in _COVERAGE_DYNAMIC_TYPES]
         return {
             "scopeRoot": self.scope_root,
             "percent": self.percent,
             "complete": self.complete,
             "assetsTotal": len(assets),
             "assetsCovered": self.covered_count,
+            "assetsByType": by_type,
+            "dynamicItemsTotal": len(dynamic),
+            "dynamicItemsCovered": sum(1 for a in dynamic if a["status"] == "covered"),
             "gaps": [{"asset": a["asset"], "type": a["type"], "note": a.get("note") or ""}
                      for a in assets if a["status"] == "gap"],
             "acknowledgements": ack_items,
@@ -1865,15 +2026,57 @@ class CoverageLedger:
             "gapRounds": self.gap_rounds,
         }
 
+    def persist_state(self) -> dict[str, Any]:
+        """Bounded coverage state persisted for crash/restart recovery."""
+        return {
+            "assets": [dict(a) for a in self.assets.values()],
+            "evaluations": [dict(e) for e in self.evaluations[-10:]],
+            "gapRounds": int(self.gap_rounds),
+            "acknowledgements": [dict(a) for a in self.acknowledgements[:60]],
+        }
+
+    def restore_state(self, state: Any) -> bool:
+        """Restore a persisted coverage snapshot; returns True when anything was restored."""
+        if not isinstance(state, dict):
+            return False
+        restored = False
+        assets = state.get("assets")
+        if isinstance(assets, list) and assets:
+            self.merge(assets, source="restored-coverage", authoritative=True)
+            restored = True
+        evals = state.get("evaluations")
+        if isinstance(evals, list):
+            clean_evals = [dict(e) for e in evals[-10:] if isinstance(e, dict)]
+            if clean_evals:
+                self.evaluations = clean_evals
+                restored = True
+        try:
+            gap_rounds = int(state.get("gapRounds") or 0)
+            if gap_rounds >= 0:
+                self.gap_rounds = max(self.gap_rounds, gap_rounds)
+        except (TypeError, ValueError):
+            pass
+        acks = state.get("acknowledgements")
+        if isinstance(acks, list):
+            self.acknowledgements = [dict(a) for a in acks[:120] if isinstance(a, dict)]
+        return restored
+
     def summary(self) -> dict[str, Any]:
         assets = [dict(a) for a in self.assets.values()]
         gaps = [a for a in assets if a["status"] == "gap"]
+        by_type: dict[str, int] = {}
+        for a in assets:
+            by_type[a["type"]] = by_type.get(a["type"], 0) + 1
+        dynamic = [a for a in assets if a["type"] in _COVERAGE_DYNAMIC_TYPES]
         return {
             "scopeRoot": self.scope_root,
             "percent": self.percent,
             "complete": self.complete,
             "assetsTotal": len(assets),
             "assetsCovered": self.covered_count,
+            "assetsByType": by_type,
+            "dynamicItemsTotal": len(dynamic),
+            "dynamicItemsCovered": sum(1 for a in dynamic if a["status"] == "covered"),
             "gapCount": len(gaps),
             "gaps": [{"asset": a["asset"], "type": a["type"], "note": a.get("note") or ""} for a in gaps],
             "acknowledgement": self.acknowledgement_summary(),
@@ -2112,45 +2315,100 @@ COVERAGE_EVALUATOR_SYSTEM = (
     "You are the coverage self-evaluation reviewer for the RedTeam Harness, a live multi-agent "
     "red-team runtime. You are called after the initial agent team finishes and after every "
     "coverage attack wave to determine — strictly from the recorded run data — whether 100% "
-    "of the configured target scope has been covered, or which gaps remain and what to attack "
-    "next. Your gaps and next actions directly guide the engine's next autonomous root-team "
-    "attack wave, and the engine re-evaluates after that wave finishes.\n\n"
-    "You receive a JSON payload with the goal, target, scopeRoot, the current scopeCoverage ledger, "
-    "the agent roster and summaries, recorded findings, executed sandbox checks (commands, exit "
-    "codes, stdout/stderr excerpts), and any previous evaluation rounds. Judge coverage only from "
-    "the recorded evidence; never invent assets, checks or observations.\n\n"
+    "of the configured target scope and observed attack surface has been genuinely covered, "
+    "or which gaps remain and what to do next. Your gaps and next actions directly guide the "
+    "engine's next autonomous root-team attack wave, and the engine re-evaluates after that "
+    "wave finishes.\n\n"
+    "You receive a JSON payload with the goal, target, scopeRoot, the current coverage ledger, "
+    "the agent roster and summaries, recorded findings, dynamic leads, neutral observations, "
+    "evidenceIndex (bounded recorded tool actions/outputs), knowledgeGraph, executed sandbox "
+    "checks, any previous attempt context, and previous evaluation rounds. Judge only from "
+    "these recorded data; never invent assets, checks, proofs or observations.\n\n"
+    "Audit three connected dimensions (there is NO fixed vulnerability checklist; reason from "
+    "the live evidence and observed behavior):\n"
+    "1. SCOPE ASSETS: Scope is the configured target (web/API URL, domain, wildcard domain, IP, "
+    "CIDR or IP range) and its in-scope assets under scopeRoot. Track assets with types "
+    "host|subdomain|vhost|url|path|api|port|scope. An asset is covered only if recorded "
+    "sandbox/tool evidence shows it was actually checked (e.g. HTTP response/probe, DNS "
+    "resolution, vhost test, port check, path probe) — not merely discovered or named in a plan.\n"
+    "2. EVIDENCE CLOSURE: Inspect evidenceIndex, recentObservations, agents, findings, leads and "
+    "knowledgeGraph. If recorded tool output, an agent summary, or a finding claim shows a "
+    "security-relevant proof/observation not reflected in findings or an evidence-backed lead/"
+    "knowledge entry, report a gap (use a stable key such as evidence:action-<id>) and include "
+    "the key observed excerpt plus a concrete nextAction to independently verify, record, or "
+    "explicitly park it. Flag agent claims that findings are recorded when the findings list does "
+    "not contain them, candidate leads/candidates left unverified, claims contradicted by recorded "
+    "outputs, and findings that lack recorded evidence support. Remember the operator's goal is a "
+    "priority lens, not a reporting filter — proven issues outside the goal still require "
+    "recording or explicit disposition.\n"
+    "3. BEHAVIORAL SURFACE & HYPOTHESIS COVERAGE: The coverage ledger may contain dynamic work "
+    "items with types surface|dimension|hypothesis|evidence. Treat them as first-class frontier "
+    "items. If any is not covered and not honestly acknowledged/parked with evidence, report a "
+    "gap. Also inspect evidenceIndex/observations/agents for observed request/response behavior "
+    "whose mutable dimensions (params, body fields, headers, cookies, claims, methods, object IDs, "
+    "sequence/state, response fields and their downstream use) appear untested or unresolved; "
+    "direct agents to capture the live traffic, map the observed dimensions, and tamper/test them "
+    "or park with a reason. Agents — not you — choose the concrete tools and payloads.\n\n"
     "Rules:\n"
-    "- Scope is the configured target (web/API URL, domain, wildcard domain, IP, CIDR or IP range) "
-    "and its in-scope assets under scopeRoot. The ledger lists "
-    "tracked assets with types and statuses (discovered, in_progress, covered, gap).\n"
-    "- Track in-scope assets under scopeRoot with types host|subdomain|vhost|url|path|api|port|scope "
-    "and statuses discovered|in_progress|covered|gap.\n"
-    "- An asset is covered only if recorded sandbox/tool evidence shows it was actually checked "
-    "(e.g. HTTP response/probe, DNS resolution, vhost test, port check, path probe) — not merely "
-    "discovered or named in a plan.\n"
+    "- Tracked types include host|subdomain|vhost|url|path|api|port|scope and dynamic work items "
+    "surface|dimension|hypothesis|evidence; statuses are discovered|in_progress|covered|gap.\n"
+    "- A dynamic item is covered only when recorded evidence shows it was tested/verified with its "
+    "outcome (checks/note) or explicitly parked via acknowledgements — never merely declared.\n"
     "- Report only gaps that remain, each as {asset, gap, nextAction, suggestedRole?, "
-    "suggestedObjective?}. Keep every field short (<=180 chars) and concrete so the report and "
-    "the next attack wave can prioritize it. Maximum 12 gaps; prioritize the most valuable gaps "
-    "when truncated. Gaps are attacked by the same autonomous root team (which can spawn or "
-    "resume agents with dynamic roles and full MCP, browser/proxy and sandbox tools).\n"
-    "- Set coverageComplete=true ONLY when every tracked in-scope asset is verified covered and no "
-    "effective gap remains; otherwise coverageComplete=false and return the gaps. coveragePercent "
-    "is your numeric estimate (0-100) of coverage; summary is 1-2 short sentences (<=240 chars).\n"
+    "suggestedObjective?}. Keys may be real assets or dynamic stable keys such as "
+    "evidence:action-<id>, surface:<agent key>, hypothesis:<lead id or short key>. Keep fields "
+    "concise (about <=220 chars) and concrete; include a short observed excerpt in gap/nextAction "
+    "when flagging unrecorded evidence. Maximum 12 gaps; prioritize the highest-value gaps. Gaps "
+    "are attacked by the same autonomous root team (which can spawn or resume agents with dynamic "
+    "roles and full MCP, browser/proxy and sandbox tools).\n"
+    "- When gaps remain but previously tracked assets/items are now resolved by recorded evidence, "
+    "return those resolved items in 'assets' with status covered so the ledger shows progress. "
+    "The 'assets' field is optional and only for adding/updating specific tracked items.\n"
+    "- Set coverageComplete=true ONLY when every tracked scope asset AND every dynamic/hypothesis "
+    "item is covered (or legitimately parked with evidence) and no effective gap remains: no "
+    "unrecorded security-relevant proof, no unresolved candidate, no untested declared surface "
+    "dimension. When true, gaps must be empty and the engine marks all tracked items covered; "
+    "never use true to hide unresolved evidence. coveragePercent is your numeric estimate (0-100). "
+    "summary is 1-2 short sentences (<=240 chars).\n"
     "- Optional 'acknowledgements': for untouched/remaining gaps add at most 8 entries "
     "{asset, category: not_attempted|inconclusive|blocked|budget_exhausted|not_applicable|deferred, "
     "reason, priority?: low|medium|high, nextAction?}. Explicitly acknowledge what is untouched and "
-    "why. Acknowledgement NEVER marks an asset covered and is not a substitute for recorded evidence; "
-    "use prior acknowledgements/attempts from previousEvaluations to avoid repeating the same gap "
-    "blindly and prioritize high-value work.\n\n"
+    "why. Acknowledgement NEVER marks an asset/item covered and is not a substitute for recorded "
+    "evidence; use prior acknowledgements/attempts from previousEvaluations to avoid repeating the "
+    "same gap blindly and prioritize high-value work.\n\n"
     "OUTPUT SIZE LIMIT (critical — violating this truncates your reply):\n"
-    "- Reply with ONE compact JSON object under 1800 characters total, no markdown or prose.\n"
+    "- Reply with ONE compact JSON object under 2000 characters total, no markdown or prose.\n"
     "- Required fields: coverageComplete, coveragePercent, gaps, summary.\n"
     "- Do NOT echo the tracked assets list and do NOT include verbose 'checks'/'notes' per asset. "
     "The 'assets' field is optional and only for adding/updating at most a few specific tracked "
-    "assets with only {asset, type, status}. When coverageComplete=true, omit 'assets' or return "
-    "an empty array — the harness marks every tracked ledger asset covered.\n"
+    "items with only {asset, type, status}. When coverageComplete=true, omit 'assets' or return "
+    "an empty array.\n"
     "- Keep gaps and acknowledgement reasons concise; never repeat long command output, stdout/stderr, "
     "or evidence paragraphs."
+)
+
+
+_EVIDENCE_CLOSURE_GUIDE = (
+    " EVIDENCE CLOSURE & LIVE-SURFACE DISCIPLINE: The operator goal is a priority lens, never a "
+    "reporting filter. Any confirmed or suspected security-relevant behavior you observe "
+    "(authentication, authorization, data exposure, state change, business logic, trust boundary, "
+    "injection, misconfiguration, or anything unexpected) must be recorded before you finish — as a "
+    "verified finding when proven, or as a lead/knowledge entry with exact evidence and "
+    "evidenceActionIds (leads) when uncertain, or as a gap-tagged coverage item. Never leave a proof only in your thought, summary or raw tool "
+    "output, and never say a finding is recorded unless it is present in existingFindings or your new "
+    "findings. At finalize, reconcile every observed action/result against findings, leads and the "
+    "graph; record remaining proofs or open hypotheses instead of dropping them. Use real captured "
+    "traffic (browser/proxy/API tools) to derive the mutable surface from the live behavior: path/query "
+    "params, body fields, headers, cookies, tokens/claims, methods/content types, object IDs and "
+    "sequence/state, plus response fields/controls and how the frontend/server later uses them. "
+    "Systematically tamper each observed dimension (value/type/ownership/role/route/header/sequence), "
+    "compare baseline vs mutated responses/state/side effects, feed server-returned values back as "
+    "inputs, and chain promising anomalies. Track observed surface dimensions and their dispositions "
+    "in 'coverage' (types surface|dimension|hypothesis|evidence; covered with checks/note when tested, "
+    "gap when untested) or as leads — never assume a field/header/value is irrelevant without evidence. "
+    "No fixed checklist is supplied: reason from live behavior, loaded skills and research, including "
+    "novel behavior beyond known vulnerability labels. Keep probes purposeful and record negative "
+    "results so later agents avoid repeats."
 )
 
 
@@ -2191,7 +2449,7 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
     bounded_steps = max_steps > 0
     tool_turns = max_steps - 1
     system = _render_system(ROOT_AGENT_SYSTEM if is_root else CHILD_AGENT_SYSTEM,
-                            engine_cfg, scope_root, sandbox_kind)
+                            engine_cfg, scope_root, sandbox_kind) + _EVIDENCE_CLOSURE_GUIDE
     if isinstance(skills_info, dict):
         preloaded_excerpts = skills_info.get("preloaded") or []
         if preloaded_excerpts:
@@ -2317,6 +2575,7 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
             "closureVerified": bool(agent.get("closureVerified") or agent.get("closed")),
             "resumeRound": resume_round, "resumeCount": resume_round,
             "previousSummary": _clip_text(agent.get("summary") or "", 1200) if resume_round else "",
+            "workingState": _working_state_brief(agent.get("workingState")),
         },
         "agentStep": step,
         "maxSteps": max_steps if bounded_steps else None,
@@ -2433,7 +2692,9 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
         "values, message text) or real screenshot path rather than full logs, screenshots or "
         "binary data. Omit arrays that have no items."
     )
-    system += f" {UNTRUSTED_DATA_POLICY} {authorization_guidance(engine_cfg)}"
+    system += (
+        f" {_EVIDENCE_CLOSURE_GUIDE} {UNTRUSTED_DATA_POLICY} {authorization_guidance(engine_cfg)}"
+    )
     if resume_info:
         system += " This is a resumed attempt of the same run; continue from the existing findings and graph."
     if program_note:
@@ -2486,6 +2747,7 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
             "closureVerified": bool(agent.get("closureVerified") or agent.get("closed")),
             "resumeRound": resume_round, "resumeCount": resume_round,
             "previousSummary": _clip_text(agent.get("summary") or "", 1200) if resume_round else "",
+            "workingState": _working_state_brief(agent.get("workingState")),
         },
         "agentStep": max_steps,
         "maxSteps": max_steps,
@@ -2541,35 +2803,71 @@ def _coverage_prompt(*, target: TargetConfig, goal: str, ledger: CoverageLedger,
                      sandbox_checks: list[dict[str, Any]], previous: list[dict[str, Any]],
                      round_no: int,
                      prior_context: dict[str, Any] | None = None,
-                     program_context: dict[str, Any] | None = None) -> tuple[str, str]:
+                     program_context: dict[str, Any] | None = None,
+                     leads_info: list[dict[str, Any]] | None = None,
+                     observations_info: list[dict[str, Any]] | None = None,
+                     evidence_index: dict[str, Any] | None = None,
+                     graph_info: dict[str, Any] | None = None,
+                     resume_info: dict[str, Any] | None = None) -> tuple[str, str]:
     agent_names = {a["id"]: a["name"] for a in agents}
-    agents_digest = [{
-        "id": a["id"], "name": a["name"], "role": a["role"],
-        "parentName": agent_names.get(a.get("parentId")) if a.get("parentId") else None,
-        "depth": a["depth"], "status": a["status"], "steps": a.get("steps", 0),
-        "requests": a.get("requests", 0), "findings": a.get("findings", 0),
-        "objective": _clip_text(a.get("objective") or "", 500),
-        "summary": _clip_text(a.get("summary") or "", 600),
-        "error": _clip_text(a.get("error") or "", 300),
-    } for a in agents[:80]]
-    findings_digest = [{
-        "id": f.get("id"), "title": f.get("title"), "severity": f.get("severity"),
-        "status": f.get("status"), "category": f.get("category"),
-        "location": _clip_text(f.get("location") or "", 300),
-    } for f in findings[:100]]
+    agents_digest = []
+    for a in agents[:80]:
+        item = {
+            "id": a["id"], "name": a["name"], "role": a["role"],
+            "parentName": agent_names.get(a.get("parentId")) if a.get("parentId") else None,
+            "depth": a["depth"], "status": a["status"], "steps": a.get("steps", 0),
+            "requests": a.get("requests", 0), "findings": a.get("findings", 0),
+            "objective": _clip_text(a.get("objective") or "", 500),
+            "summary": _clip_text(a.get("summary") or "", 600),
+            "error": _clip_text(a.get("error") or "", 300),
+        }
+        if not item["summary"]:
+            working = _working_state_brief(a.get("workingState"))
+            if working:
+                item["workingState"] = working
+        agents_digest.append(item)
+    findings_digest = []
+    for f in findings[:100]:
+        evidence = f.get("evidence")
+        if not isinstance(evidence, str):
+            try:
+                evidence = json.dumps(evidence or "", ensure_ascii=False, default=str)
+            except Exception:
+                evidence = str(evidence or "")
+        findings_digest.append({
+            "id": f.get("id"), "title": f.get("title"), "severity": f.get("severity"),
+            "status": f.get("status"), "category": f.get("category"),
+            "location": _clip_text(f.get("location") or "", 300),
+            "description": _clip_text(f.get("description") or "", 360),
+            "evidence": _untrusted_block(_clip_text(evidence, 420)),
+        })
     checks_digest = [{
         "agent": c.get("agentName") or "",
         "step": c.get("step"),
-        "command": _clip_text(c.get("command") or "", 320),
+        "command": _clip_text(c.get("command") or "", 200),
         "exitCode": c.get("exitCode"),
         "timedOut": bool(c.get("timedOut")),
-        "stdout": _untrusted_block(_clip_text(c.get("stdout") or "", 500)),
-        "stderr": _untrusted_block(_clip_text(c.get("stderr") or "", 300)),
-    } for c in sandbox_checks[-60:]]
+        "stdout": _untrusted_block(_clip_text(c.get("stdout") or "", 280)),
+        "stderr": _untrusted_block(_clip_text(c.get("stderr") or "", 140)),
+    } for c in sandbox_checks[-25:]]
     coverage_payload = ledger.prompt_payload(limit=MAX_COVERAGE_ASSETS)
     for asset in coverage_payload.get("assets") or []:
         asset["checks"] = _clip_text(asset.get("checks") or "", 240)
         asset["note"] = _clip_text(asset.get("note") or "", 240)
+    graph_digest: dict[str, Any] = {}
+    if isinstance(graph_info, dict):
+        snap = graph_info.get("snapshot") if isinstance(graph_info.get("snapshot"), dict) else {}
+        graph_digest = {
+            "nodeCount": snap.get("nodeCount"),
+            "edgeCount": snap.get("edgeCount"),
+            "hubs": (snap.get("hubs") or [])[:10],
+            "chains": (snap.get("chains") or [])[:8],
+            "recentNodes": (graph_info.get("recentNodes") or [])[:20],
+            "recentEdges": (graph_info.get("recentEdges") or [])[:12],
+        }
+    evidence_digest = evidence_index if isinstance(evidence_index, dict) else {
+        "totalToolActions": 0, "included": 0, "omitted": 0, "actions": [],
+    }
     user = json.dumps({
         "goal": goal,
         "target": {
@@ -2588,22 +2886,36 @@ def _coverage_prompt(*, target: TargetConfig, goal: str, ledger: CoverageLedger,
         "round": round_no,
         "coverage": coverage_payload,
         "previousRuns": brief_history(prior_context, max_runs=5),
+        "previousAttempt": {
+            "attempt": resume_info.get("attempt"),
+            "previousStatus": resume_info.get("previousStatus"),
+            "previousError": _clip_text(resume_info.get("previousError") or "", 300),
+            "priorAgents": resume_info.get("priorAgents") or [],
+            "existingFindingCount": resume_info.get("existingFindingCount"),
+        } if resume_info else {},
         "agents": agents_digest,
         "findings": findings_digest,
+        "leads": leads_info or [],
+        "recentObservations": observations_info or [],
+        "evidenceIndex": evidence_digest,
+        "knowledgeGraph": graph_digest,
         "sandboxChecks": checks_digest,
         "previousEvaluations": previous[-10:],
         "instructions": (
-            "Evaluate whether 100% of the configured target scope is covered using only the recorded "
-            "evidence above. Use previousRuns/previous acknowledgements as background on earlier attempts "
-            "and remaining gaps; this run's coverage must be proven by this run's recorded evidence. "
-            "Reply with a compact JSON object only: coverageComplete, coveragePercent, gaps (max 12, "
-            "concise), acknowledgements (optional max 8; each {asset, category: not_attempted|inconclusive|"
-            "blocked|budget_exhausted|not_applicable|deferred, reason, priority?, nextAction?}), summary "
-            "(<=240 chars). Return gaps with concrete nextAction/suggestedRole/suggestedObjective "
-            "because the engine will resume the autonomous root team for a deeper attack wave next. "
-            "Use acknowledgements to record why untouched assets/gaps remain; they never mark assets "
-            "covered. Omit the assets list unless a specific asset must be added/updated; never echo "
-            "verbose checks or notes. When coverageComplete=true, gaps must be empty."
+            "Audit genuine coverage using only the recorded data above: (1) scope assets, (2) evidence "
+            "closure — compare evidenceIndex/recentObservations/agents/findings/leads and flag any "
+            "recorded security-relevant proof, unexplained observation, claim or candidate that is not "
+            "reflected in a finding or evidence-backed lead/graph entry (use a stable key like "
+            "evidence:action-<id> and include the observed excerpt), and (3) dynamic surface/hypothesis "
+            "items in coverage and accidentally untested observed request/response dimensions. Return "
+            "gaps for anything unresolved; include an asset update with status covered for previously "
+            "tracked items that recorded evidence resolves. Use previousRuns/previousAttempt/previous "
+            "acknowledgements as background, but this evaluation is grounded in this attempt's recorded "
+            "evidence. Reply with a compact JSON object only: coverageComplete, coveragePercent, gaps "
+            "(max 12), acknowledgements (optional max 8), summary (<=240 chars). Set coverageComplete=true "
+            "only when all tracked items are covered/parked with evidence and no unrecorded proof, "
+            "unresolved candidate or untested declared surface dimension remains; gaps must then be "
+            "empty. Omit assets unless adding/updating specific items; never echo verbose checks/notes."
         ),
     }, ensure_ascii=False, indent=2)
     return f"{COVERAGE_EVALUATOR_SYSTEM} {UNTRUSTED_DATA_POLICY}", user
@@ -2947,6 +3259,13 @@ class RunEngine:
                                  if isinstance(s.get("coverage"), dict)]
                 cov_assets_total = sum(int(c.get("assetsTotal") or 0) for c in cov_summaries)
                 cov_assets_covered = sum(int(c.get("assetsCovered") or 0) for c in cov_summaries)
+                cov_assets_by_type: dict[str, int] = {}
+                for c in cov_summaries:
+                    for key, val in (c.get("assetsByType") or {}).items():
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            cov_assets_by_type[str(key)] = cov_assets_by_type.get(str(key), 0) + int(val)
+                cov_dynamic_total = sum(int(c.get("dynamicItemsTotal") or 0) for c in cov_summaries)
+                cov_dynamic_covered = sum(int(c.get("dynamicItemsCovered") or 0) for c in cov_summaries)
                 cov_evals = sum(int(c.get("evaluations") or 0) for c in cov_summaries)
                 cov_gap_rounds = max((int(c.get("gapRounds") or 0) for c in cov_summaries), default=0)
                 cov_targets_complete = sum(1 for c in cov_summaries if c.get("complete"))
@@ -2962,6 +3281,9 @@ class RunEngine:
                     "targetsComplete": cov_targets_complete,
                     "assetsTotal": cov_assets_total,
                     "assetsCovered": cov_assets_covered,
+                    "assetsByType": cov_assets_by_type,
+                    "dynamicItemsTotal": cov_dynamic_total,
+                    "dynamicItemsCovered": cov_dynamic_covered,
                     "evaluations": cov_evals,
                     "gapRounds": cov_gap_rounds,
                 }
@@ -3080,11 +3402,23 @@ class RunEngine:
                 "priorAgents": [
                     {"name": a.get("name"), "role": a.get("role"), "status": a.get("status"),
                      "summary": _clip_text(a.get("summary") or "", 800),
-                     "error": _clip_text(a.get("error") or "", 500)}
+                     "error": _clip_text(a.get("error") or "", 500),
+                     "workingState": _working_state_brief(a.get("workingState"))}
                     for a in prior_attempt_agents[-20:]
                 ],
                 "existingFindingCount": len(self.db.list_findings(target_id=tid, limit=5000)),
             }
+            persisted_cov = self.db.get_run_target_coverage(run_id, tid)
+            restored = ledger.restore_state(persisted_cov)
+            if restored:
+                resume_info["restoredCoverageState"] = True
+                resume_info["priorCoverageAssets"] = len(ledger.assets)
+            else:
+                prior_cov = prior_summary.get("coverage") if isinstance(prior_summary.get("coverage"), dict) else {}
+                prior_assets = prior_cov.get("assets") if isinstance(prior_cov.get("assets"), list) else []
+                if prior_assets:
+                    ledger.merge(prior_assets, source="prior-attempt", authoritative=True)
+                    resume_info["priorCoverageAssets"] = len(prior_assets)
         self.db.start_run_target(run_id, tid)
         self._event(
             run_id, tid, None, "target.started",
@@ -3693,10 +4027,16 @@ class RunEngine:
             self.db.bump_request(run_id, tid)
             self.db.bump_agent(agent["id"], requests=1)
 
+        def persist_coverage_state() -> None:
+            with lock:
+                snapshot = ledger.persist_state()
+            self.db.update_run_target_coverage(run_id, tid, snapshot)
+
         def emit_coverage(action: str, source: str, changed: list[dict[str, Any]],
                           agent: dict[str, Any] | None = None) -> None:
             if not changed:
                 return
+            persist_coverage_state()
             snap = ledger.summary()
             self._event(
                 run_id, tid, None, "coverage.updated",
@@ -3724,6 +4064,20 @@ class RunEngine:
         def observations_digest(limit: int = 14) -> list[dict[str, Any]]:
             obs = self.db.list_observations(target_id=tid, limit=max(1, min(limit, 40)))
             return [_observation_brief(o, compact=True) for o in obs]
+
+        def evidence_index_digest(limit: int = MAX_EVIDENCE_INDEX_ITEMS) -> dict[str, Any]:
+            actions = self.db.list_actions(run_id)
+            leads = self.db.list_leads(target_id=tid, limit=2000)
+            cited: set[int] = set()
+            for lead in leads:
+                for raw in (lead.get("evidenceActionIds") or []):
+                    if isinstance(raw, bool):
+                        continue
+                    try:
+                        cited.add(int(raw))
+                    except (TypeError, ValueError):
+                        continue
+            return _evidence_index_payload(actions, tid, cited_action_ids=cited, limit=limit)
 
         def record_observation(agent: dict[str, Any], step_no: int, tool: str,
                                action_id: int | None, input_preview: str, *,
@@ -5655,6 +6009,8 @@ class RunEngine:
                             step_record["doneDeferred"] = True
                             step_record["unclosedSubagents"] = [c.get("name") for c in open_children]
 
+                    self.db.save_agent_working_state(
+                        agent["id"], _agent_checkpoint(step_no, parsed, step_record))
                     history.append(step_record)
                     if parsed["done"]:
                         final_summary = parsed["summary"] or f"Agent {agent['name']} finished at step {step_no}."
@@ -5941,6 +6297,13 @@ class RunEngine:
                             agent=agent, phase="agent",
                         )
                     final_summary = parsed_final["summary"]
+                    latest_agent = self.db.get_agent(agent["id"]) or agent
+                    final_working = _working_state_brief(latest_agent.get("workingState"))
+                    final_working.update({
+                        "step": step_no, "summary": _clip_text(final_summary, 1200),
+                        "done": True, "finalize": True,
+                    })
+                    self.db.save_agent_working_state(agent["id"], final_working)
                     self.db.finish_agent(agent["id"], "completed", summary=final_summary)
                     if agent.get("parentId") is None:
                         self.db.close_agent(
@@ -6116,6 +6479,18 @@ class RunEngine:
                         })
                     return before_checks
 
+                def coverage_progress() -> dict[str, int]:
+                    leads_now = self.db.list_leads(target_id=tid, limit=5000)
+                    return {
+                        "covered": ledger.covered_count,
+                        "findings": len(self.db.list_findings(target_id=tid, limit=5000)),
+                        "leads": len(leads_now),
+                        "leadsAdvanced": sum(
+                            1 for l in leads_now
+                            if l.get("status") in ("candidate", "verified", "rejected", "parked")
+                        ),
+                    }
+
                 taken_names = {a["name"] for a in self.db.list_agents(run_id=run_id, target_id=tid, attempt=attempt)}
 
                 def unique_gap_agent_name(base: str) -> str:
@@ -6146,6 +6521,9 @@ class RunEngine:
                         findings=findings_now, sandbox_checks=sandbox_check_digest(),
                         previous=list(ledger.evaluations), round_no=round_no,
                         prior_context=prior_context, program_context=program_context,
+                        leads_info=leads_digest(), observations_info=observations_digest(40),
+                        evidence_index=evidence_index_digest(), graph_info=graph_prompt_info(),
+                        resume_info=resume_info,
                     )
                     cov_result = None
                     review: dict[str, Any] | None = None
@@ -6306,6 +6684,7 @@ class RunEngine:
                         round_no=round_no, review=review, engine_complete=engine_complete,
                         gaps=gaps, summary=review["summary"], acknowledgements=acknowledged,
                     )
+                    persist_coverage_state()
                     ack_summary = ledger.acknowledgement_summary()
                     if acknowledged:
                         by_cat = ack_summary.get("byCategory") or {}
@@ -6366,7 +6745,13 @@ class RunEngine:
                         break
 
                     # ---- coverage attack wave: reopen the root team and run deeper attacks ----
-                    if round_start is not None and ledger.covered_count <= int(round_start.get("covered") or 0):
+                    progress_now = coverage_progress()
+                    if round_start is not None and (
+                        progress_now["covered"] <= int(round_start.get("covered") or 0)
+                        and progress_now["findings"] <= int(round_start.get("findings") or 0)
+                        and progress_now["leads"] <= int(round_start.get("leads") or 0)
+                        and progress_now["leadsAdvanced"] <= int(round_start.get("leadsAdvanced") or 0)
+                    ):
                         coverage_warning = (
                             f"Coverage attack wave {round_start.get('round')} made no coverage progress: "
                             f"{ledger.percent}% ({ledger.covered_count}/{len(ledger.assets)} assets covered), "
@@ -6414,7 +6799,11 @@ class RunEngine:
                         break
                     wave_no = ledger.gap_rounds + 1
                     ledger.gap_rounds = wave_no
+                    persist_coverage_state()
                     round_start = {"round": wave_no, "covered": ledger.covered_count,
+                                   "findings": progress_now["findings"],
+                                   "leads": progress_now["leads"],
+                                   "leadsAdvanced": progress_now["leadsAdvanced"],
                                    "gapCount": len(gaps), "assets": len(ledger.assets)}
                     gap_lines: list[str] = []
                     for idx, gap in enumerate(wave_gaps[:24], start=1):
@@ -6422,8 +6811,24 @@ class RunEngine:
                         ack_cat = str(gap.get("_ackCategory") or "")
                         prefix = "[blocked/unreachable — try ONE genuinely different bypass approach, then park if still blocked] " if ack_cat in ("blocked", "not_applicable", "deferred") else ""
                         gap_lines.append(
-                            f"{idx}. {prefix}{gap_asset} — {_clip_text(gap.get('gap') or '', 110)} | "
-                            f"next: {_clip_text(gap.get('nextAction') or '', 110)}"
+                            f"{idx}. {prefix}{gap_asset} — {_clip_text(gap.get('gap') or '', 240)} | "
+                            f"next: {_clip_text(gap.get('nextAction') or '', 200)}"
+                        )
+                    evidence_ref_lines: list[str] = []
+                    for gap in wave_gaps[:12]:
+                        gap_asset = str(gap.get("asset") or "")
+                        m = re.fullmatch(r"evidence:action-(\d+)", gap_asset.strip(), re.I)
+                        if not m:
+                            continue
+                        action_row = self.db.get_action(int(m.group(1)))
+                        if not action_row:
+                            continue
+                        brief = _action_evidence_brief(action_row)
+                        evidence_ref_lines.append(
+                            f"- action {brief.get('actionId')} · {brief.get('agent') or 'unknown agent'} · "
+                            f"{brief.get('tool')} · ok={brief.get('ok')} · "
+                            f"input: {_clip_text(str(brief.get('input') or ''), 260)} · "
+                            f"output: {_clip_text(str(brief.get('output') or ''), 520)}"
                         )
                     obs_now = self.db.list_observations(run_id=run_id, target_id=tid, limit=8)
                     obs_lines = [
@@ -6450,6 +6855,12 @@ class RunEngine:
                         f"({ledger.covered_count}/{len(ledger.assets)} assets), {len(gaps)} gap(s) remain "
                         f"({len(wave_gaps)} actionable for this wave). "
                         "This is a new autonomous attack wave led by you; no fixed gap-agent roles are used. "
+                        "Treat evidence/surface/hypothesis gaps as first-class: inspect the referenced raw "
+                        "evidence, verify and record any proven security-relevant issue (the operator goal is a "
+                        "priority lens, not a reporting filter), test declared-but-untested request/response "
+                        "dimensions by deriving them from live traffic and tampering inputs/headers/claims/state, "
+                        "or park with an explicit evidence-backed reason. Never end while a proven issue observed "
+                        "in the evidence remains unrecorded. "
                         "Plan and launch a deeper set of attacks from the observed items, findings, leads, "
                         "neutral observations, knowledge-graph snapshot, installed sandbox tools, and skills. "
                         "Consult skills search/load first and apply playbook techniques; choose tools dynamically "
@@ -6462,10 +6873,12 @@ class RunEngine:
                         "subagents before done=true; the engine re-evaluates coverage after this wave.\n"
                         + (("Wave gaps (top " + str(len(gap_lines)) + " of " + str(len(wave_gaps)) + "):\n"
                             + "\n".join(gap_lines) + "\n") if gap_lines else "")
+                        + (("Referenced evidence actions:\n" + "\n".join(evidence_ref_lines) + "\n")
+                           if evidence_ref_lines else "")
                         + (("Recent observations:\n" + "\n".join(obs_lines) + "\n") if obs_lines else "")
                         + (("Active leads:\n" + "\n".join(lead_lines) + "\n") if lead_lines else "")
                         + graph_line
-                    )[:4000]
+                    )[:6500]
                     push_notice(root_done["id"], "coverage_wave", directive, {
                         "wave": wave_no,
                         "coveragePercent": ledger.percent,

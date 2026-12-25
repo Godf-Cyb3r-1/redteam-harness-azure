@@ -1602,6 +1602,202 @@ def test_coverage_ledger_scope_extraction_and_merge_rules():
     assert rng.in_scope("192.168.1.20") and not rng.in_scope("192.168.1.99")
 
 
+def test_dynamic_coverage_frontier_and_evidence_index_helpers():
+    from app.engine import (
+        CoverageLedger,
+        _evidence_index_payload,
+        _infer_asset_type,
+        _working_state_brief,
+    )
+
+    assert _infer_asset_type("evidence:action-12") == "evidence"
+    assert _infer_asset_type("surface:POST /login") == "surface"
+    assert _infer_asset_type("dimension:login.header.cookie") == "dimension"
+    assert _infer_asset_type("hypothesis:lead-1") == "hypothesis"
+
+    ledger = CoverageLedger("app.example.com")
+    changed = ledger.merge([
+        {"asset": "surface:POST /login", "type": "surface", "status": "gap",
+         "note": "Observed login request; headers and body fields not yet tested."},
+        {"asset": "dimension:login.header.cookie", "type": "dimension", "status": "covered",
+         "checks": "Tampered cookie and compared response."},
+        {"asset": "evidence:action-7", "type": "evidence", "status": "gap",
+         "note": "Recorded output may show unrecorded proof."},
+        {"asset": "hypothesis:lead-1", "type": "hypothesis", "status": "discovered"},
+    ], source="agent:test")
+    assert len(changed) == 4
+    assert ledger.assets["surface:post /login"]["type"] == "surface"
+    assert ledger.complete is False
+    summary = ledger.summary()
+    assert summary["assetsByType"]["surface"] == 1
+    assert summary["assetsByType"]["dimension"] == 1
+    assert summary["assetsByType"]["evidence"] == 1
+    assert summary["dynamicItemsTotal"] == 4
+    assert summary["dynamicItemsCovered"] == 1
+    assert summary["complete"] is False
+
+    # Only the authoritative evaluator/coverage completion can close dynamic items.
+    ledger.merge([
+        {"asset": "app.example.com", "type": "host", "status": "covered",
+         "checks": "Scoped probe."},
+        {"asset": "surface:POST /login", "type": "surface", "status": "covered",
+         "checks": "Recorded tampering disposition."},
+        {"asset": "evidence:action-7", "type": "evidence", "status": "covered",
+         "checks": "Reviewed and parked with reason."},
+        {"asset": "hypothesis:lead-1", "type": "hypothesis", "status": "covered",
+         "checks": "Verified or rejected with evidence."},
+    ], source="coverage-evaluator", authoritative=True)
+    assert ledger.complete is True
+    ledger.record_evaluation(
+        round_no=1, review={"coverageComplete": True, "coveragePercent": 100.0},
+        engine_complete=True, gaps=[], summary="All covered.",
+        acknowledgements=[{"asset": "surface:POST /login", "category": "inconclusive",
+                           "reason": "test ack", "priority": "low"}],
+    )
+    snapshot = ledger.persist_state()
+    restored = CoverageLedger("app.example.com")
+    assert restored.restore_state(snapshot) is True
+    assert restored.complete is True
+    assert restored.assets["surface:post /login"]["type"] == "surface"
+    assert restored.assets["evidence:action-7"]["status"] == "covered"
+    assert len(restored.evaluations) == 1
+    assert restored.acknowledgements[0]["asset"] == "surface:POST /login"
+
+    actions = [
+        {"id": 11, "targetId": "t", "tool": "sandbox.exec", "ok": True,
+         "arguments": {"agentName": "a1", "step": 1, "command": "curl http://x/"},
+         "result": {"exitCode": 0, "stdout": "HTTP 200 ok"}, "outputText": "exit 0"},
+        {"id": 12, "targetId": "t", "tool": "mcp.call", "ok": True,
+         "arguments": {"agentName": "a2", "step": 2, "tool": "mitm_studio",
+                       "arguments": {"action": "status"}},
+         "result": {"textPreview": "proxy running"}},
+        {"id": 13, "targetId": "t", "tool": "agent.spawn", "ok": True,
+         "arguments": {"agentName": "a1", "step": 1}, "result": {}},
+        {"id": 14, "targetId": "other", "tool": "sandbox.exec", "ok": True,
+         "arguments": {"command": "id"}, "result": {"stdout": "uid=0"}},
+    ]
+    index = _evidence_index_payload(actions, "t", cited_action_ids=[11], limit=10)
+    assert index["totalToolActions"] == 2 and index["included"] == 2 and index["omitted"] == 0
+    by_id = {a["actionId"]: a for a in index["actions"]}
+    assert set(by_id) == {11, 12}
+    assert by_id[11]["citedByLead"] is True and by_id[11]["exitCode"] == 0
+    assert "HTTP 200 ok" in by_id[11]["output"]
+    assert by_id[11]["output"].startswith("<untrusted_external_data>")
+    assert by_id[12]["citedByLead"] is False
+    bounded = _evidence_index_payload(actions, "t", limit=1)
+    assert bounded["totalToolActions"] == 2 and bounded["included"] == 1 and bounded["omitted"] == 1
+    assert bounded["actions"][0]["actionId"] == 12
+
+    working = _working_state_brief({
+        "step": 3, "thought": "Ran the header tamper test.", "summary": "Found changed auth behavior.",
+        "done": False, "lastFindings": [], "leadActions": [{"action": "candidate", "title": "Header issue"}],
+    })
+    assert working["step"] == 3 and "header" in working["thought"].lower()
+    assert working["leadActions"][0]["title"] == "Header issue"
+    assert "lastFindings" not in working
+
+
+def test_agent_working_state_checkpoint_persists_across_interrupt(tmp_path):
+    from app.db import Database
+
+    db = Database(tmp_path / "checkpoint.db")
+    db.create_run("run-checkpoint", goal="checkpoint test", target_ids=["lab"])
+    agent = db.create_agent(
+        run_id="run-checkpoint", target_id="lab", parent_id=None, name="orchestrator",
+        role="orchestrator", objective="checkpoint test", depth=0, spawn_order=0,
+    )
+    state = {
+        "step": 2, "thought": "Observed an authz change after tampering the role field.",
+        "summary": "Tamper test showed a changed response; candidate proof to record.",
+        "done": False,
+        "lastFindings": [{"findingId": "RT-X", "title": "Candidate", "severity": "high"}],
+        "leadActions": [{"action": "candidate", "title": "Role tamper", "status": "candidate"}],
+    }
+    db.save_agent_working_state(agent["id"], state)
+    stored = db.get_agent(agent["id"])
+    assert stored["workingState"]["step"] == 2
+    assert "authz change" in stored["workingState"]["thought"]
+    assert stored["workingState"]["leadActions"][0]["status"] == "candidate"
+
+    db.start_run_target("run-checkpoint", "lab")
+    coverage_state = {
+        "assets": [{"asset": "surface:POST /login", "type": "surface", "status": "gap"}],
+        "gapRounds": 2,
+    }
+    db.update_run_target_coverage("run-checkpoint", "lab", coverage_state)
+
+    interrupted = db.mark_interrupted_runs()
+    assert interrupted == 1
+    after = db.get_agent(agent["id"])
+    assert after["status"] == "failed" and "restarted" in str(after["error"])
+    assert after["workingState"]["step"] == 2
+    assert after["workingState"]["summary"] == state["summary"]
+    restored_cov = db.get_run_target_coverage("run-checkpoint", "lab")
+    assert restored_cov["gapRounds"] == 2
+    assert restored_cov["assets"][0]["asset"] == "surface:POST /login"
+
+
+def test_evidence_audit_gap_wave_promotes_unrecorded_proof(lab_server, make_app, fake_llm):
+    fake_llm.coverage_mode = "evidence_wave"
+    fake_llm.httpd.agent_mode = "evidence_wave"
+    client, app, _ = make_app(config_overrides={"engine": {"sandboxBackend": "local"}})
+    add_target(client, lab_server)
+    run = run_and_wait(client, timeout=90.0)
+    run_id = run["id"]
+    assert run["status"] == "completed", (run.get("error"), run.get("summary"))
+    assert fake_llm.coverage_call_count == 2
+
+    summary = run["summary"]
+    assert summary["coverageComplete"] is True
+    assert summary["coverage"]["gapRounds"] == 1
+    assert summary["coverage"]["assetsByType"].get("evidence") == 1
+    assert summary["coverage"]["assetsTotal"] == 2
+    assert summary["coverage"]["assetsCovered"] == 2
+    assert summary["coverage"]["dynamicItemsTotal"] == 1
+    assert summary["coverage"]["dynamicItemsCovered"] == 1
+
+    root = next(a for a in run["agents"] if a["name"] == "orchestrator")
+    assert root["resumeCount"] == 1
+    assert root["workingState"] and int(root["workingState"].get("step") or 0) >= 1
+    assert root["workingState"].get("summary")
+
+    trace = client.get(f"/api/runs/{run_id}/trace").json()
+    findings = [a for a in trace["actions"] if a["tool"] == "finding.record"
+                and "Unrecorded proof promoted" in
+                (str(a.get("label") or "") + str(a.get("arguments") or "") + str(a.get("result") or ""))]
+    assert findings, "evidence wave did not record the promoted proof as a finding"
+    reviews = [a for a in trace["actions"] if a["tool"] == "coverage.review"]
+    assert [r["arguments"]["round"] for r in reviews] == [1, 2]
+    assert reviews[0]["arguments"]["gaps"][0]["asset"] == "evidence:action-1"
+    assert reviews[0]["result"]["engineComplete"] is False
+    assert reviews[1]["result"]["engineComplete"] is True
+
+    waves = [a for a in trace["actions"] if a["tool"] == "coverage.wave"]
+    assert len(waves) == 1
+    directive = waves[0]["arguments"]["directive"]
+    assert "COVERAGE ATTACK WAVE 1" in directive
+    assert "evidence:action-1" in directive
+    assert "priority lens, not a reporting filter" in directive
+
+    coverage_calls = [c for c in fake_llm.calls if c["kind"] == "coverage"]
+    first_user = call_user(coverage_calls[0])
+    assert "evidenceIndex" in first_user and first_user["evidenceIndex"]["totalToolActions"] >= 1
+    assert any(a.get("tool") in ("sandbox.exec", "mcp.call")
+               for a in first_user["evidenceIndex"]["actions"])
+    assert "leads" in first_user and "recentObservations" in first_user
+    assert "knowledgeGraph" in first_user and "previousAttempt" in first_user
+    cov_system = next(m["content"] for m in coverage_calls[0]["payload"]["messages"]
+                      if m.get("role") == "system")
+    assert "EVIDENCE CLOSURE" in cov_system and "evidenceIndex" in cov_system
+    assert "surface|dimension|hypothesis|evidence" in cov_system
+
+    agent_calls = [c for c in fake_llm.calls if c["kind"] == "agent"]
+    agent_system = next(m["content"] for m in agent_calls[0]["payload"]["messages"]
+                        if m.get("role") == "system")
+    assert "EVIDENCE CLOSURE & LIVE-SURFACE DISCIPLINE" in agent_system
+    assert "never a reporting filter" in agent_system
+
+
 def test_parallel_agents_run_concurrently_bounded_by_setting(lab_server, make_app, fake_llm):
     fake_llm.httpd.agent_mode = "parallel_probe"
     client, app, _ = make_app(config_overrides={"engine": {"maxParallelAgents": 2}})

@@ -296,8 +296,27 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
     origin = f"{parts.scheme}://{parts.netloc}"
     wave_msgs = [m for m in (user.get("inboxMessages") or [])
                  if isinstance(m, dict) and m.get("kind") == "coverage_wave"]
-    if wave_msgs and is_root and mode == "default":
+    if wave_msgs and is_root and mode in ("default", "evidence_wave"):
         wave_no = int((user.get("coverageWave") or {}).get("wave") or 0)
+        if mode == "evidence_wave":
+            out = _empty_agent_step(
+                f"Coverage attack wave {wave_no}: evidence audit found a previously unrecorded proof; verify and record it."
+            )
+            out.update({
+                "done": True,
+                "summary": "Coverage attack wave promoted the unrecorded evidence into a recorded finding.",
+                "findings": [{
+                    "fingerprint": "llm:evidence-wave-proof",
+                    "title": "Unrecorded proof promoted after evidence audit",
+                    "severity": "high", "category": "access-control", "confidence": "high",
+                    "description": "A recorded tool output demonstrated a security-relevant behavior that was absent from findings; the wave independently verified and recorded it.",
+                    "location": base,
+                    "evidence": {"action": "recorded tool evidence", "observed": "unrecorded proof promoted"},
+                    "remediation": "Record and remediate the observed security issue.",
+                    "references": [],
+                }],
+            })
+            return out
         out = _empty_agent_step(
             f"Coverage attack wave {wave_no}: use observed items and run a deeper scoped probe."
         )
@@ -1181,6 +1200,28 @@ def _fake_coverage(server: Any, user: dict[str, Any]) -> dict[str, Any]:
             "coveragePercent": 100.0,
             "gaps": [],
             "summary": "All tracked assets are covered by recorded evidence.",
+        }
+    if mode == "evidence_wave":
+        findings = [f for f in (user.get("findings") or []) if isinstance(f, dict)]
+        promoted = any("Unrecorded proof promoted" in str(f.get("title") or "") for f in findings)
+        if promoted:
+            return {
+                "coverageComplete": True,
+                "coveragePercent": 100.0,
+                "gaps": [],
+                "summary": "Evidence audit gap resolved by a recorded finding and checks.",
+            }
+        return {
+            "coverageComplete": False,
+            "coveragePercent": 50.0,
+            "gaps": [{
+                "asset": "evidence:action-1",
+                "gap": "Recorded tool evidence shows a security-relevant proof not reflected in findings or leads.",
+                "nextAction": "Independently verify the referenced evidence action and record a finding or explicit parked lead.",
+                "suggestedRole": "evidence verifier",
+                "suggestedObjective": "Review recorded action evidence and promote or explicitly park the proof.",
+            }],
+            "summary": "Evidence closure gap remains: an observed proof is not recorded.",
         }
     tracked = [a for a in (coverage.get("assets") or [])
                if isinstance(a, dict) and a.get("asset")]

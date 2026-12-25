@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS run_targets (
   new_finding_count INTEGER NOT NULL DEFAULT 0,
   graph_nodes INTEGER NOT NULL DEFAULT 0,
   graph_edges INTEGER NOT NULL DEFAULT 0,
+  coverage_json TEXT NOT NULL DEFAULT '{}',
   summary_json TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (run_id, target_id)
 );
@@ -138,6 +139,7 @@ CREATE TABLE IF NOT EXISTS agents (
   finding_count INTEGER NOT NULL DEFAULT 0,
   child_count INTEGER NOT NULL DEFAULT 0,
   token_usage_json TEXT NOT NULL DEFAULT '{}',
+  working_json TEXT NOT NULL DEFAULT '{}',
   summary TEXT NOT NULL DEFAULT '',
   error TEXT,
   created_at TEXT NOT NULL
@@ -399,6 +401,10 @@ class Database:
             self._ensure_column(c, "agents", "closure_note", "closure_note TEXT NOT NULL DEFAULT ''")
             self._ensure_column(c, "agents", "resume_count",
                                 "resume_count INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(c, "agents", "working_json",
+                                "working_json TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(c, "run_targets", "coverage_json",
+                                "coverage_json TEXT NOT NULL DEFAULT '{}'")
             self._ensure_column(c, "kg_nodes", "graph", "graph TEXT NOT NULL DEFAULT 'attack-surface'")
             self._ensure_column(c, "kg_edges", "graph", "graph TEXT NOT NULL DEFAULT 'attack-surface'")
             c.execute("CREATE INDEX IF NOT EXISTS idx_kg_nodes_target_graph ON kg_nodes(target_id, graph)")
@@ -584,6 +590,27 @@ class Database:
                  run_id, target_id),
             )
 
+    def update_run_target_coverage(self, run_id: str, target_id: str,
+                                   state: dict[str, Any] | None) -> None:
+        """Persist the live coverage frontier for this target/run across restarts."""
+        payload = state if isinstance(state, dict) else {}
+        with self.session() as c:
+            c.execute(
+                "UPDATE run_targets SET coverage_json=? WHERE run_id=? AND target_id=?",
+                (_j(payload), run_id, target_id),
+            )
+
+    def get_run_target_coverage(self, run_id: str, target_id: str) -> dict[str, Any]:
+        with self.session() as c:
+            row = c.execute(
+                "SELECT coverage_json FROM run_targets WHERE run_id=? AND target_id=?",
+                (run_id, target_id),
+            ).fetchone()
+        if row is None:
+            return {}
+        state = _unjson(row["coverage_json"], {})
+        return state if isinstance(state, dict) else {}
+
     def bump_request(self, run_id: str, target_id: str) -> None:
         with self.session() as c:
             c.execute("UPDATE runs SET request_count=request_count+1 WHERE id=?", (run_id,))
@@ -649,7 +676,9 @@ class Database:
             "startedAt": d["started_at"], "finishedAt": d["finished_at"], "durationMs": d["duration_ms"],
             "steps": int(d["step_count"]), "requests": int(d["request_count"]),
             "findings": int(d["finding_count"]), "children": int(d["child_count"]),
-            "tokenUsage": _unjson(d["token_usage_json"], {}), "summary": d["summary"],
+            "tokenUsage": _unjson(d["token_usage_json"], {}),
+            "workingState": _unjson(d.get("working_json"), {}),
+            "summary": d["summary"],
             "error": d["error"], "createdAt": d["created_at"],
         }
 
@@ -739,6 +768,15 @@ class Database:
                 (agent_id,),
             )
         return self.get_agent(agent_id)
+
+    def save_agent_working_state(self, agent_id: str, state: dict[str, Any] | None) -> None:
+        """Persist the agent's latest bounded working checkpoint across steps/restarts."""
+        clean = state if isinstance(state, dict) else {}
+        payload = _j(clean)
+        if len(payload) > 24000:
+            payload = _j({"truncated": True, "preview": payload[:23000]})
+        with self.session() as c:
+            c.execute("UPDATE agents SET working_json=? WHERE id=?", (payload, agent_id))
 
     def bump_agent(self, agent_id: str, *, steps: int = 0, requests: int = 0,
                    findings: int = 0, children: int = 0) -> None:
