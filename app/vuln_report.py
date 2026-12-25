@@ -1486,21 +1486,39 @@ def _select_impact_candidate(
 
 def _wrap_impact_line(line: str, width: int) -> list[str]:
     text = str(line or "").replace("\t", "  ")
+    width = max(8, int(width))
     if len(text) <= width:
         return [text]
     stripped = text.lstrip()
+    if not stripped:
+        return [""]
     indent = text[: len(text) - len(stripped)]
+    # Cap indentation so the continuation prefix always leaves room for the body and
+    # every iteration consumes part of the remaining text (long/whitespace-only lines
+    # must never stall wrapping or grow the output unboundedly).
+    max_indent = max(0, min(len(indent), width // 2 - 2))
+    first_prefix = indent[:max_indent]
+    continuation = first_prefix + "  "
     out: list[str] = []
-    rest = text
-    continuation = indent + "  "
-    while len(rest) > width:
-        cut = rest.rfind(" ", 0, width)
-        if cut <= len(indent):
-            cut = width
-        out.append(rest[:cut].rstrip())
-        rest = continuation + rest[cut:].lstrip()
-    out.append(rest.rstrip())
-    return out
+    rest = stripped
+    first = True
+    while rest:
+        lead = first_prefix if first else continuation
+        avail = max(1, width - len(lead))
+        if len(rest) <= avail:
+            out.append((lead + rest).rstrip())
+            break
+        cut = rest.rfind(" ", 0, avail + 1)
+        if cut <= 0:
+            cut = avail
+        piece = rest[:cut].rstrip()
+        if not piece:
+            piece = rest[:avail]
+            cut = avail
+        out.append((lead + piece).rstrip())
+        rest = rest[cut:].lstrip()
+        first = False
+    return out or [""]
 
 
 def _build_impact_source_text(finding: dict[str, Any], finding_id: str,

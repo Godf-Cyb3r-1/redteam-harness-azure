@@ -854,6 +854,25 @@ def test_real_chromium_capture_pdf_and_plain_get_limitation(lab_server, make_app
     assert pdf_dl.content.startswith(b"%PDF-")
 
 
+def test_wrap_impact_line_handles_whitespace_and_long_indent():
+    cases = [
+        " " * 500,
+        "\t" * 120,
+        " " * 200 + "x" * 300,
+        " " * 150 + "actual-json-value " + "y" * 220,
+        "z" * 600,
+    ]
+    for line in cases:
+        wrapped = vr._wrap_impact_line(line, 75)
+        assert wrapped
+        assert len(wrapped) < 100
+        assert all(len(part) <= 75 for part in wrapped)
+    assert vr._wrap_impact_line(" " * 500, 75) == [""]
+    wrapped = vr._wrap_impact_line("  short", 75)
+    assert wrapped == ["  short"]
+    assert any("actual-json-value" in part for part in vr._wrap_impact_line(cases[3], 75))
+
+
 # --------------------------------------------------------------------------- impact evidence (auto screenshots)
 def test_select_impact_candidate_prefers_actual_recorded_data():
     short_finding = {"targetId": "lab", "title": "Test", "location": "/admin",
