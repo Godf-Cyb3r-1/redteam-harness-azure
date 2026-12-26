@@ -695,6 +695,37 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
         out.update({"done": True, "summary": "First verify blocked for missing impact; second verified with impact."})
         return out
 
+    if mode == "lead_gate_probe" and is_root:
+        lead = next((l for l in (user.get("leads") or []) if isinstance(l, dict)
+                     and "Unresolved gate lead" in str(l.get("title") or "")), None)
+        if step == 1:
+            out = _empty_agent_step("Create an open hypothesis lead and try to finish without resolving it.")
+            out["leads"] = [{
+                "action": "create", "title": "Unresolved gate lead",
+                "hypothesis": "An endpoint may expose a capability that has not yet been tested.",
+                "impact": "Potential unauthorized access if true.",
+                "testPlan": "Probe the endpoint and compare the response with the expected access control.",
+                "priority": "high",
+            }]
+            return out
+        if step == 2:
+            out = _empty_agent_step("Prematurely finish while the hypothesis lead has no final disposition.")
+            out.update({"done": True, "summary": "Premature completion before lead disposition."})
+            return out
+        if step == 3:
+            lead_id = str((lead or {}).get("id") or "")
+            out = _empty_agent_step("Try parking the lead with no recorded reason; the engine must reject it.")
+            out["leads"] = [{"action": "park", "id": lead_id}]
+            return out
+        lead_id = str((lead or {}).get("id") or "")
+        out = _empty_agent_step("Park the lead with a recorded reason and finish.")
+        out["leads"] = [{
+            "action": "park", "id": lead_id,
+            "note": "Refuted: recorded probes found no supporting capability or impact.",
+        }]
+        out.update({"done": True, "summary": "Lead resolved with a recorded reason; run complete."})
+        return out
+
     if mode == "supervision_probe" and is_root:
         if step == 1:
             out = _empty_agent_step("Spawn a slow hypothesis worker and keep leading the research.")

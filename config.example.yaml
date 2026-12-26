@@ -38,16 +38,18 @@ llm:
   timeoutSeconds: 120.0               # per LLM request, 5..600 seconds
   maxRetries: 4                       # 0..5 retries on timeout / network / 429 / 5xx
   retryBackoffSeconds: 1.0            # 0..30 base exponential retry delay; doubles each retry, 60s cap; Retry-After honored as minimum
-  reasoningEffort: auto               # auto (OpenRouter omit · Gemini low · others none) | omit | none | minimal | low | medium | high
+  reasoningEffort: auto               # auto (Gemini low · all others omit reasoning_effort so provider/model default reasoning applies) | omit | none | minimal | low | medium | high
 
 # Agent engine limits, authorization policy and intelligence-first adaptive mission.
-# There is no fixed stage flow or static vulnerability checklist: agents interpret neutral
-# observation cards and lead hypotheses from live evidence, create/update leads, nominate
-# candidates and independently verify them. After the team finishes, an LLM coverage
-# self-evaluation runs; when gaps remain the engine resumes the autonomous root team for
-# another deeper attack wave over observed items, leads, graph and gaps, then re-evaluates.
-# Waves repeat until coverage is proven 100%, maxCoverageRounds is reached, or the operator
-# stops; incomplete coverage at a configured cap fails the target. No fixed gap-agent roles.
+# There is no fixed stage flow, static vulnerability checklist or hunting rule: agents
+# interpret neutral observation cards and lead hypotheses from live evidence, create/update
+# leads with impact/testPlan/attempts/blockers, nominate candidates and independently verify
+# them with demonstrated impact. After the team finishes, an independent LLM strategy/quality
+# reviewer names only concrete unresolved high-value tests (never dead/blocked assets or an
+# asset-count quota); when it names tests, the autonomous root team is resumed with a
+# hypothesis attack wave. Unresolved/parked lines or reviewer failure become warnings and
+# never fail a target over asset counts. Root done is deferred until every direct subagent is
+# closed and every hypothesis lead is resolved or parked with a recorded reason.
 #
 # SoW / authorization knobs (editable in Settings -> Authorization & Red Team Mode):
 #   unrestrictedAuthorization: default true. Agents may do anything they judge useful
@@ -71,8 +73,8 @@ engine:
   maxParallelAgents: 8        # 1..256 agents running concurrently per target (subagent batches)
   maxDepth: 0                 # 0 = unlimited subagent depth (every agent may delegate); up to 1000
   maxSandboxSeconds: 3600     # 1..86400 max timeoutSeconds an agent may request per sandbox command
-  coverageReview: true        # evaluate coverage and resume root-team attack waves until 100% is proven
-  maxCoverageRounds: 0        # 0 = unlimited coverage attack waves (until 100% or operator stop); up to 1000
+  coverageReview: true        # independent LLM strategy/quality review + hypothesis attack waves
+  maxCoverageRounds: 0        # 0 = unlimited hypothesis attack waves; 0..1000; a finite cap completes with a warning
   maxGapAgentsPerRound: 0     # deprecated compatibility field; ignored (no dedicated gap agents)
   sandboxBackend: docker      # docker | instabox | local (per-agent execution environment)
   instaboxMachine: ""         # machine name or account:machine for sandboxBackend=instabox

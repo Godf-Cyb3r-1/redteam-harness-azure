@@ -215,9 +215,17 @@ def test_llm_connection_test_endpoint_success(make_app, fake_llm):
     # Regression: the Ollama-native `think` field must never leak into the
     # OpenAI-compatible payload — Zen Go rejects it ("think: cannot be
     # represented by openai-responses") for Responses-backed models such as
-    # subq-savant-1.4-free. Thinking is disabled via reasoning_effort instead.
+    # subq-savant-1.4-free. Auto reasoning omits reasoning_effort so the
+    # provider/model applies its native default reasoning.
     assert "think" not in calls[0]["payload"]
-    assert calls[0]["payload"]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in calls[0]["payload"]
+
+
+def test_llm_explicit_reasoning_effort_is_forwarded(make_app, fake_llm):
+    client, app, _ = make_app(config_overrides={"llm": {"reasoningEffort": "high"}})
+    res = client.post("/api/config/llm/test")
+    assert res.status_code == 200 and res.json()["ok"] is True
+    assert fake_llm.calls[-1]["payload"]["reasoning_effort"] == "high"
 
 
 def test_llm_connection_test_endpoint_redacts_failure(make_app, fake_llm):

@@ -224,16 +224,17 @@ def test_google_gemini_openai_compat_endpoint_detection():
     assert not _is_google_gemini_base_url("")
     assert _is_openrouter_base_url("https://openrouter.ai/api/v1")
     assert not _is_openrouter_base_url("https://opencode.ai/zen/go/v1")
-    # Auto: OpenRouter omits reasoning_effort (required-reasoning models reject none),
-    # Gemini uses low, and ordinary OpenAI-compatible endpoints keep none.
+    # Auto: Gemini uses low; other OpenAI-compatible providers omit reasoning_effort so
+    # the provider/model applies its native default reasoning instead of "none".
     assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "auto") is None
     assert _openai_reasoning_effort("https://openrouter.ai/api/v1") is None
     assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "omit") is None
     assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "low") == "low"
     assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "none") == "none"
     assert _openai_reasoning_effort("https://generativelanguage.googleapis.com/v1beta/openai", "auto") == "low"
-    assert _openai_reasoning_effort("https://opencode.ai/zen/go/v1", "auto") == "none"
-    assert _openai_reasoning_effort("http://127.0.0.1:9000/v1", "auto") == "none"
+    assert _openai_reasoning_effort("https://opencode.ai/zen/go/v1", "auto") is None
+    assert _openai_reasoning_effort("https://opencode.ai/zen/go/v1", "high") == "high"
+    assert _openai_reasoning_effort("http://127.0.0.1:9000/v1", "auto") is None
 
 
 def test_engine_config_defaults_and_public_exposure(tmp_path: Path):

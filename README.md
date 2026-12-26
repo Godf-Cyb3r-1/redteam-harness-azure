@@ -102,12 +102,21 @@ agent and hands control to the live LLM:
    ones, resume the same agent for follow-up, and advance its own highest-value test while
    children work. Every agent's final `done=true` is deferred until all its direct subagents are
    explicitly verified closed (with a max single-slot concurrency path still draining batches
-   sequentially). Unique `purposeKey` blocks duplicate spawns even after closure.
+   sequentially). **Root completion is also deferred with `lead.disposition.required` while any
+   hypothesis lead is still `open`/`exploring`/`candidate` or `parked` without a recorded
+   reason/attempt/blocker** — the engine surfaces the exact pending lead ids/titles so the root
+   finishes their disposition instead of silently dropping work; `park` itself is rejected
+   unless a reason/evidence is supplied or an attempt/blocker was already recorded.
+   Unique `purposeKey` blocks duplicate spawns even after closure.
    **Focused working set instead of ledger dumps:** payloads carry the agent's role/objective,
-   `yourRecentSteps` (last steps with externally-clipped untrusted output excerpts),
-   `recentObservations` (compact neutral cards), prioritized `leads` (bounded), compact
-   `knowledgeGraph` (bounded chains/hubs/recent nodes/edges, no Mermaid dump), skills matches
-   and sandbox inventory. The coverage ledger in agent prompts is a compact secondary summary
+   `yourRecentSteps` (last 2 steps, max 3 tool items per group, externally-clipped untrusted
+   output excerpts, nested lead payloads collapsed), `recentObservations` (5 compact neutral
+   cards), prioritized `leads` (top 10 active + 3 closed; compact briefs with counts + latest
+   attempt/blocker only), compact `knowledgeGraph` (bounded chains/hubs/recent nodes/edges, no
+   Mermaid dump), skills matches and sandbox inventory. `inboxMessages` are length-bounded and
+   `recentMessages` carries only the last 5 non-inbox messages for the current target clipped to
+   ~320 chars; completed `childAgentResults` summaries are clipped (max 8 results, 700 chars each).
+   The coverage ledger in agent prompts is a compact secondary summary
    (`percent`, counts, at most a few open items) explicitly marked as **not a quota**; dead
    hosts, NXDOMAINs, guessed 404s and blocked routes are never chased to raise coverage.
    **Skills & tools:** every agent consults the top-level `skills` array (`search`/`load`) as
@@ -119,7 +128,9 @@ agent and hands control to the live LLM:
    **Independent strategy/quality reviewer (replaces the asset-coverage gate):** after the team
    finishes (and after every follow-up wave), a tool-free LLM reviewer inspects a bounded view
    of agents, findings, leads, recent observations, sandbox checks, a compact evidence index,
-   graph snapshot, ledger summary and previous review summaries. It audits (1) findings/claims
+   graph snapshot, ledger summary and previous review summaries (including the previous named
+   tests and decisive actions so already-attempted lines are not re-issued without new evidence).
+   It audits (1) findings/claims
    quality and unsupported/public-data findings, summary/database contradictions, unverified
    candidates and recorded proofs not reflected in findings/leads/parked records, and (2)
    concrete unresolved high-value hypotheses/chains/untested live-traffic dimensions. It does
@@ -548,13 +559,14 @@ In **Settings → LLM** choose:
 - **API key:** Google AI Studio API key (stored write-only in `secrets/llm.key`)
 - Suggested timeouts/retries: timeout ~180–240 s, retries ~4 with backoff ~2 s
 
-For Gemini endpoints the client sends `reasoning_effort: "low"` (Gemini rejects `"none"`
-on Gemini 3.x models) and gives the connection test enough output-token headroom for
-thinking. For **OpenRouter**, auto mode omits `reasoning_effort` (some free reasoning models
-reject `reasoning_effort: "none"` with HTTP 400 "Reasoning is mandatory for this endpoint and
-cannot be disabled"); **Settings → LLM → Reasoning effort** also exposes an explicit
-selector (`auto`, `omit`, `none`, `minimal`, `low`, `medium`, `high`) for other gateways.
-Free-tier quotas are low and vary by account/model (Flash-Lite models generally
+**Settings → LLM → Reasoning effort** exposes an explicit selector
+(`auto`, `omit`, `none`, `minimal`, `low`, `medium`, `high`). In `auto` mode Gemini receives
+`low`, while OpenRouter and ordinary OpenAI-compatible gateways (including OpenCode Go) omit
+`reasoning_effort` so the provider/model applies its native default reasoning instead of being
+suppressed with `none`; providers that support reasoning report `reasoning_tokens` in usage
+and the harness records them per call/run. Agent-step output budget is 10k tokens (finalize
+18k) so hidden reasoning + JSON both fit without truncation. Free-tier quotas are low and vary
+by account/model (Flash-Lite models generally
 allow far more requests/day than full Flash models; check AI Studio → Rate limits). One
 multi-agent run makes many LLM calls, so a single free-tier daily quota may be exhausted
 quickly. Google may use free-tier prompts to improve its products — avoid sending sensitive
@@ -753,14 +765,14 @@ Target summaries include `sandboxInventory` (`availableTools`, `wordlists`,
 `agent.closed`, `agent.resumed`, `agent.close.required`, `agent.spawn.rejected`,
 `mcp.tool`, `mcp.failed`, `sandbox.started`, `sandbox.exec`, `sandbox.failed`,
 `lead.created`, `lead.updated`, `lead.candidate`, `lead.verified`, `lead.rejected`,
-`lead.parked`, `lead.reopened` and `lead.action.rejected` (plus
+`lead.parked`, `lead.reopened`, `lead.disposition.required` and `lead.action.rejected` (plus
 `coverage.acknowledged`/`coverage.incomplete` reporting events).
 
 ## Tests
 
 ```bash
 # Backend
-.venv/bin/python -m pytest tests -q  # 141 tests collected
+.venv/bin/python -m pytest tests -q  # 161 tests collected
 
 # Console
 cd console
@@ -782,7 +794,9 @@ observation cards, hypothesis lead lifecycle with impact-gated independent verif
 reject/park/reopen and candidate-only promotion to findings, independent strategy/quality reviews
 with named-test hypothesis attack waves and warning-only completion on unresolved/parked items,
 active root supervision (guidance to running children, cooperative stop, closure) alongside own work,
-program target grouping/shared knowledge and peer leads/observations across sequential multi-target
+lead disposition gate (root done deferred until every hypothesis is resolved or parked with a
+recorded reason), prompt compaction (messages/steps/children/leads/graph bounds), native provider
+reasoning mode (`auto` omits `reasoning_effort`), program target grouping/shared knowledge and peer leads/observations across sequential multi-target
 runs, MCP tool calls inside the container, real
 sandbox commands reaching the lab,
 finding duplicate suppression, triage preservation, stop during a running sandbox

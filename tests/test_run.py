@@ -1567,6 +1567,103 @@ def test_root_supervises_running_subagent_and_sends_guidance(lab_server, make_ap
                for c in controls)
 
 
+def test_root_done_requires_final_disposition_for_every_hypothesis_lead(lab_server, make_app, fake_llm):
+    fake_llm.httpd.agent_mode = "lead_gate_probe"
+    client, app, _ = make_app(config_overrides={"engine": {"sandboxBackend": "local"}})
+    add_target(client, lab_server)
+    run = run_and_wait(client, timeout=90.0)
+    run_id = run["id"]
+    assert run["status"] == "completed", (run.get("error"), run.get("summary"))
+    root = next(a for a in run["agents"] if a["name"] == "orchestrator")
+    assert root["status"] == "completed" and root["steps"] == 4
+
+    trace = client.get(f"/api/runs/{run_id}/trace").json()
+    leads = trace["leads"]
+    assert len(leads) == 1
+    lead = leads[0]
+    assert lead["status"] == "parked"
+    assert "Refuted: recorded probes" in lead["note"]
+    actions = trace["actions"]
+    deferred = [a for a in actions if a["tool"] == "lead.disposition.required"]
+    assert len(deferred) >= 1
+    assert deferred[0]["arguments"]["step"] == 2
+    assert deferred[0]["result"]["doneAccepted"] is False
+    assert deferred[0]["result"]["pendingCount"] == 1
+    assert deferred[0]["result"]["pendingLeads"][0]["id"] == lead["id"]
+    park_actions = [a for a in actions if a["tool"] == "lead.action"
+                    and a["arguments"].get("action") == "park"]
+    assert [(a["ok"], a["arguments"].get("step")) for a in park_actions] == [(False, 3), (True, 4)]
+    assert "recorded reason" in park_actions[0]["result"]["error"]
+    events = run_events(client, run_id)
+    assert any(e["type"] == "lead.disposition.required" and e["payload"]["pendingCount"] == 1
+               for e in events)
+    assert any(e["type"] == "lead.parked" and e["payload"].get("leadId") == lead["id"]
+               for e in events)
+    root_users = [call_user(c) for c in fake_llm.calls
+                  if c["kind"] == "agent" and call_user(c)["agent"]["isRoot"]]
+    assert [u["agentStep"] for u in root_users] == [1, 2, 3, 4]
+    step3_inbox = root_users[2]["inboxMessages"]
+    assert any(m.get("kind") == "lead_disposition_required" for m in step3_inbox)
+    system3 = next(m["content"] for m in [c for c in fake_llm.calls if c["kind"] == "agent"
+                                          and call_user(c)["agent"]["isRoot"]][2]["payload"]["messages"]
+                   if m["role"] == "system")
+    assert "deferred completion because hypothesis leads remain" in system3
+
+
+def test_prompt_compaction_helpers_bound_messages_steps_and_children():
+    from app.engine import (
+        _compact_child_results,
+        _normalize_leads,
+        _prompt_inbox_messages,
+        _prompt_recent_messages,
+        _sanitize_step_for_prompt,
+    )
+
+    inbox = [{"id": "m1", "fromName": "Operator", "kind": "operator_task",
+              "message": "x" * 5000, "createdAt": "now"}]
+    inbox_prompt = _prompt_inbox_messages(inbox)
+    assert "chars]" in inbox_prompt[0]["message"] and len(inbox_prompt[0]["message"]) < 2100
+    recent = [{"id": "m1", "fromName": "Operator", "kind": "operator_task", "message": "x" * 5000}]
+    recent += [{"id": f"m{i}", "fromName": "a", "kind": "message", "message": "y" * 1000}
+               for i in range(2, 9)]
+    recent_prompt = _prompt_recent_messages(recent, inbox)
+    assert all(m["id"] != "m1" for m in recent_prompt)  # inbox messages are not duplicated
+    assert len(recent_prompt) == 5
+    assert all(len(m["message"]) <= 340 for m in recent_prompt)
+
+    step = {
+        "step": 2, "thought": "private reasoning", "summary": "did work",
+        "sandbox": [{"command": f"echo {i}", "stdoutExcerpt": "z" * 5000, "exitCode": 0}
+                    for i in range(5)],
+        "mcp": [{"tool": "t", "outputExcerpt": "q" * 5000}],
+        "leads": [{"action": "create", "leadId": "lead-1", "status": "open", "ok": True,
+                   "lead": {"id": "lead-1", "attempts": [{"outcome": "x" * 2000}]}}],
+    }
+    sanitized = _sanitize_step_for_prompt(step)
+    assert "thought" not in sanitized
+    assert len(sanitized["sandbox"]) == 3  # only the latest 3 commands are kept
+    assert [s["command"] for s in sanitized["sandbox"]] == ["echo 2", "echo 3", "echo 4"]
+    assert all(len(s["stdoutExcerpt"]) < 1000 for s in sanitized["sandbox"])
+    assert sanitized["sandbox"][0]["stdoutExcerpt"].startswith("<untrusted_external_data>")
+    assert "lead" not in sanitized["leads"][0]
+    assert sanitized["leads"][0]["status"] == "open"
+    assert len(sanitized["mcp"][0]["outputExcerpt"]) < 1000
+
+    children = [{"name": f"a{i}", "role": "r", "status": "completed",
+                 "summary": "s" * 3000} for i in range(12)]
+    compact = _compact_child_results(children)
+    assert len(compact) == 8
+    assert all(len(c["summary"]) < 740 for c in compact)
+    assert compact[0]["name"] == "a4" and compact[-1]["name"] == "a11"
+
+    normalized = _normalize_leads([{
+        "action": "attempt", "id": "lead-x", "technique": "probe", "outcome": "observed",
+        "evidenceActionId": 0,
+    }])[0]
+    assert "evidenceActionId" not in normalized
+    assert normalized["technique"] == "probe"
+
+
 def test_root_can_stop_stalled_subagent_and_close_it(lab_server, make_app, fake_llm):
     fake_llm.httpd.agent_mode = "supervision_stop_probe"
     client, app, _ = make_app(config_overrides={"engine": {

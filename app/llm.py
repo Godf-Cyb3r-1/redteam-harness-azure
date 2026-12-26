@@ -52,13 +52,11 @@ def _openai_reasoning_effort(base_url: str, configured: str | None = "auto") -> 
     value = str(configured or "auto").strip().lower() or "auto"
     if value != "auto":
         return None if value == "omit" else value
-    if _is_openrouter_base_url(base_url):
-        # Some OpenRouter models (GLM reasoning free tiers, etc.) reject reasoning_effort=none.
-        # Omitting the field lets each model/provider use its own forced/default reasoning.
-        return None
     if _is_google_gemini_base_url(base_url):
         return "low"
-    return "none"
+    # Omitting the field lets the provider/model use its native default reasoning budget
+    # instead of suppressing reasoning with "none".
+    return None
 
 
 class LLMError(Exception):
