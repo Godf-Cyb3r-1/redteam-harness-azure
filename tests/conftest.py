@@ -333,6 +333,25 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
             return {"summary": "Finalized without an explicit done field.", "findings": []}
         return {"findings": [], "done": True, "summary": "Finalized within the step limit."}
 
+    if mode == "script_probe" and is_root:
+        if step == 1:
+            out = _empty_agent_step("Run a multi-action rth probe script.")
+            target = user.get("target") or {}
+            host = str(target.get("host") or "127.0.0.1")
+            origin = str(target.get("origin") or "http://127.0.0.1")
+            code = (
+                "from rth import Workbench, summarize\n"
+                f"wb = Workbench(scope={host!r}, base_url={origin!r})\n"
+                "res = wb.batch([{'name': 'root', 'url': '/'}])\n"
+                "print(summarize(res))\n"
+                "print('BYSTATUS', res['summary']['byStatus'])\n"
+            )
+            out["script"] = [{"name": "probe", "code": code, "timeoutSeconds": 30}]
+            return out
+        out = _empty_agent_step("Script already ran; finish.")
+        out.update({"done": True, "summary": "rth script probe finished."})
+        return out
+
     if mode == "cognitive_probe" and is_root:
         cognitive = user.get("cognitive") if isinstance(user.get("cognitive"), dict) else {}
         active_hyps = [h for h in (cognitive.get("activeHypotheses") or []) if isinstance(h, dict)]

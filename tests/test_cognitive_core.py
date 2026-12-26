@@ -407,6 +407,39 @@ def test_technique_detection_and_ledger(tmp_path):
     assert obs["status"] == "gap" and "DNS" in obs["checks"]
 
 
+def test_validate_script_action_schema():
+    out = _validate_agent_step(
+        {"thought": "probe", "spawn": [], "mcp": [], "sandbox": [], "findings": [],
+         "done": False, "summary": "",
+         "script": [{"name": "multi", "code": "print('hi')", "timeoutSeconds": 30},
+                    {"code": ""}, "bad"]},
+        max_sandbox_seconds=3600,
+    )
+    assert out["script"] == [{"name": "multi", "code": "print('hi')", "timeoutSeconds": 30}]
+    assert any("script #2" in w for w in out["warnings"])
+
+
+def test_rth_script_action_end_to_end(lab_server, make_app, fake_llm):
+    from test_run import add_target, run_and_wait, run_events
+
+    fake_llm.httpd.agent_mode = "script_probe"
+    client, app, _ = make_app()
+    add_target(client, lab_server)
+    run = run_and_wait(client, {"goal": "script probe"}, timeout=90)
+    assert run["status"] == "completed", run
+    run_id = run["id"]
+    trace = client.get(f"/api/runs/{run_id}/trace").json()
+    scripts = [a for a in trace["actions"] if a["tool"] == "script.run"]
+    assert len(scripts) == 1, [a["tool"] for a in trace["actions"]]
+    assert scripts[0]["ok"] is True
+    assert scripts[0]["result"]["exitCode"] == 0
+    stdout = scripts[0]["result"]["stdout"]
+    assert "requests=1" in stdout and "200" in stdout, stdout
+    assert "BYSTATUS {'200': 1}" in stdout, stdout
+    types = {e["type"] for e in run_events(client, run_id)}
+    assert "script.started" in types and "script.run" in types
+
+
 def test_triage_coverage_asset_live_and_closed(lab_server):
     live = _triage_coverage_asset(lab_server.url + "/", "host")
     assert live["status"] == "in_progress", live

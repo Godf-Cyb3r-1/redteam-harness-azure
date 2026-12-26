@@ -21,6 +21,7 @@ trace, events and report.
 """
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import http.client
@@ -247,6 +248,28 @@ _SANDBOX_ITEM_SCHEMA: dict[str, Any] = {
         "timeoutSeconds": {"type": "number"},
     },
     "required": ["command", "timeoutSeconds"],
+    "additionalProperties": False,
+}
+
+_SCRIPT_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "description": "Short label for this probe script (optional)."},
+        "code": {
+            "type": "string",
+            "description": (
+                "Python script executed in the agent sandbox. Use the Rust-backed rth workbench for "
+                "multi-request probes: `from rth import Workbench, summarize`; "
+                "`wb = Workbench(scope='<scope>')`; `res = wb.batch([{...}, ...])`; `print(summarize(res))`. "
+                "Requests support method/url/headers/body/session/timeoutMs and {{var}} placeholders; "
+                "batch() returns status/headers/bodyPreview/bodySha256/artifact and full body is in artifacts. "
+                "Use `wb.phases([...])` with extract {var:{from,json|header|regex}} for chained requests. "
+                "Print only a compact summary/deltas so stdout stays useful."
+            ),
+        },
+        "timeoutSeconds": {"type": "number"},
+    },
+    "required": ["code", "timeoutSeconds"],
     "additionalProperties": False,
 }
 
@@ -553,6 +576,15 @@ AGENT_STEP_SCHEMA: dict[str, Any] = {
         "spawn": {"type": "array", "items": _SPAWN_ITEM_SCHEMA},
         "mcp": {"type": "array", "items": _MCP_CALL_SCHEMA},
         "sandbox": {"type": "array", "items": _SANDBOX_ITEM_SCHEMA},
+        "script": {
+            "type": "array",
+            "items": _SCRIPT_ITEM_SCHEMA,
+            "description": (
+                "PRIMARY for multi-request probing: Python scripts run in the sandbox with the Rust rth "
+                "workbench. One script can execute many concurrent HTTP requests, compare baselines, chain "
+                "{{vars}} across phases and print compact deltas. Prefer this over many single curl steps."
+            ),
+        },
         "findings": {"type": "array", "items": _FINDING_ITEM_SCHEMA},
         "done": {"type": "boolean"},
         "summary": {"type": "string"},
@@ -1910,6 +1942,40 @@ def _validate_sandbox_commands(raw_cmds: Any, *, warnings: list[str] | None = No
     return out
 
 
+def _validate_scripts(raw_scripts: Any, *, warnings: list[str] | None = None,
+                      max_seconds: int | float | None = None) -> list[dict[str, Any]]:
+    if raw_scripts is None:
+        return []
+    if not isinstance(raw_scripts, list):
+        _warn(warnings, "LLM agent 'script' was not an array; ignored.")
+        return []
+    ceiling = float(max_seconds or MAX_SANDBOX_SECONDS)
+    ceiling = max(1.0, min(ceiling, float(MAX_SANDBOX_SECONDS)))
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw_scripts, start=1):
+        if not isinstance(item, dict):
+            _warn(warnings, f"LLM agent script #{i} was not a JSON object; skipped.")
+            continue
+        code = str(item.get("code") or "").strip()
+        if not code:
+            _warn(warnings, f"LLM agent script #{i} had no code; skipped.")
+            continue
+        if len(code) > 60000:
+            _warn(warnings, f"LLM agent script #{i} was too long ({len(code)} chars); skipped.")
+            continue
+        raw_timeout = item.get("timeoutSeconds", 120)
+        if raw_timeout is None or raw_timeout == "":
+            raw_timeout = 120
+        try:
+            timeout = float(raw_timeout)
+        except Exception:
+            timeout = 120.0
+        timeout = max(1.0, min(ceiling, timeout))
+        name = str(item.get("name") or f"script-{i}").strip()[:80] or f"script-{i}"
+        out.append({"name": name, "code": code, "timeoutSeconds": int(timeout)})
+    return out
+
+
 def _infer_asset_type(asset: str) -> str:
     a = str(asset or "").strip().lower()
     for prefix, kind in (("evidence:", "evidence"), ("surface:", "surface"),
@@ -2172,6 +2238,8 @@ def _validate_agent_step(data: Any, *, extra_tools: dict[str, Any] | None = None
         "mcp": _validate_mcp_calls(kept_mcp, extra_tools=extra_tools, warnings=warns),
         "sandbox": _validate_sandbox_commands(_list_field("sandbox"), warnings=warns,
                                               max_seconds=max_sandbox_seconds),
+        "script": _validate_scripts(_list_field("script"), warnings=warns,
+                                    max_seconds=max_sandbox_seconds),
         "findings": _normalize_findings(_list_field("findings"), owner="LLM agent", warnings=warns),
         "coverage": _normalize_coverage_items(data.get("coverage"), owner="LLM agent", warnings=warns),
         "messages": _normalize_messages(data.get("messages"), owner="LLM agent", warnings=warns),
@@ -3045,11 +3113,14 @@ ROOT_AGENT_SYSTEM = (
     "coverage of dead/blocked assets never blocks completion. Before done=true: resolve or park every "
     "open/candidate lead, have independent verification for candidates, close all direct subagents, and "
     "ensure recorded findings/leads/graph reflect the real evidence. Read skills.preloaded and "
-    "inspect knowledgeGraph.snapshot before planning. PACE & BATCHING: batch independent probes into "
-    "one step (multiple sandbox/mcp entries or one script) instead of one micro-probe per step; after "
-    "the first 2–3 orientation steps, every step should run a concrete hypothesis test (auth/identity/"
-    "object swap, parameter/body tampering, state change, etc.) on live surfaces rather than more "
-    "passive mapping, JS reading or status sweeps. Every step must write a fresh thought: state "
+    "inspect knowledgeGraph.snapshot before planning. PACE & EXECUTION: for multi-request probing use "
+    "script[] — a Python script importing the Rust rth workbench (`from rth import Workbench, summarize`; "
+    "`wb = Workbench(scope=...); res = wb.batch([...]); print(summarize(res))`). rth runs many requests "
+    "concurrently with sessions/scope/{{vars}}/artifacts and returns compact deltas; batch independent "
+    "probes into one script instead of one micro-probe per step. After the first 2–3 orientation steps, "
+    "every step should run a concrete hypothesis test (auth/identity/object swap, parameter/body "
+    "tampering, state change, etc.) on live surfaces rather than more passive mapping, JS reading or "
+    "status sweeps. Every step must write a fresh thought: state "
     "what the latest observation changed and the next concrete test. Return only one JSON object "
     "matching the schema."
 )
@@ -3085,10 +3156,13 @@ CHILD_AGENT_SYSTEM = (
     "techniques attempted, new hypotheses/leads, and the single best next test (or why none remains). "
     "Your done=true marks task completion, not verified closure: your parent verifies and closes you, so "
     "never spawn a replacement for your own purpose. Read skills.preloaded and inspect "
-    "knowledgeGraph.snapshot before planning. PACE & BATCHING: batch independent probes into one "
-    "step (multiple sandbox/mcp entries or one script); after the first 2–3 orientation steps, run "
-    "concrete hypothesis tests on live inputs/objects/auth boundaries every step instead of more "
-    "passive mapping, JS reading or status sweeps. Every step must write a fresh thought: what "
+    "knowledgeGraph.snapshot before planning. PACE & EXECUTION: for multi-request probing use script[] — "
+    "a Python script importing the Rust rth workbench (`from rth import Workbench, summarize`; "
+    "`wb = Workbench(scope=...); res = wb.batch([...]); print(summarize(res))`) which runs concurrent "
+    "requests with sessions/scope/{{vars}}/artifacts and compact deltas; batch independent probes into "
+    "one script. After the first 2–3 orientation steps, run concrete hypothesis tests on live "
+    "inputs/objects/auth boundaries every step instead of more passive mapping, JS reading or status "
+    "sweeps. Every step must write a fresh thought: what "
     "changed and the next concrete test. Return only one JSON object matching the schema."
 )
 
@@ -7468,6 +7542,7 @@ class RunEngine:
                             "step": step_no, "provider": step_result.provider, "model": step_result.model,
                             "thought": parsed["thought"], "spawn": parsed["spawn"],
                             "mcp": parsed["mcp"], "sandbox": parsed["sandbox"],
+                            "script": parsed.get("script") or [],
                             "findings": parsed["findings"], "coverage": parsed["coverage"],
                             "messages": parsed["messages"],
                             "agentControl": parsed["agentControl"],
@@ -7564,7 +7639,7 @@ class RunEngine:
                     step_record: dict[str, Any] = {
                         "step": step_no, "thought": parsed["thought"][:500],
                         "summary": str(parsed.get("summary") or "")[:500], "done": parsed["done"],
-                        "spawned": [], "mcp": [], "sandbox": [], "findings": [], "leads": [],
+                        "spawned": [], "mcp": [], "sandbox": [], "scripts": [], "findings": [], "leads": [],
                         "messages": parsed["messages"], "skills": [],
                         "knowledge": [], "links": [], "cognitive": {},
                         "warnings": parsed.get("warnings") or [],
@@ -7706,6 +7781,128 @@ class RunEngine:
                             agent, spawned_now, pool=batch_pool, start_index=batch_seq)
                         batch_seq += len(spawned_now)
                         batch_entries.extend(new_entries)
+
+                    # ---- tool: multi-action probe scripts (Rust rth workbench)
+                    for script_item in parsed.get("script") or []:
+                        if should_halt():
+                            raise _AgentStopped()
+                        code = script_item["code"]
+                        timeout_s = int(script_item["timeoutSeconds"])
+                        script_name = str(script_item.get("name") or f"script-{len(step_record['scripts']) + 1}")
+                        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", script_name)[:60] or "script"
+                        with lock:
+                            sandbox = sandboxes[agent["id"]]
+                        bump_tool(agent, "sandbox")
+                        started = time.monotonic()
+                        run_idx = len(step_record["scripts"]) + 1
+                        encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
+                        fname = f".rth_scripts/step_{step_no}_{run_idx}_{safe_name}.py"
+                        scope_expr = f"*.{target.host}" if target.kind == "wildcard" else target.host
+                        art_dir = f".rth_evidence/step_{step_no}_{run_idx}"
+                        cmd = (
+                            "set -e; mkdir -p .rth_scripts .rth_evidence; "
+                            f"printf %s {shlex.quote(encoded)} | base64 -d > {shlex.quote(fname)}; "
+                            f"PYTHONPATH=/opt/rth${{PYTHONPATH:+:$PYTHONPATH}} "
+                            f"RTH_SCOPE={shlex.quote(scope_expr)} RTH_ARTIFACTS_DIR={shlex.quote(art_dir)} "
+                            f"python3 {shlex.quote(fname)}"
+                        )
+                        self._event(
+                            run_id, tid, None, "script.started",
+                            f"[{agent['name']}] script {safe_name}: {_clip_text(code, 160)}",
+                            {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                             "step": step_no, "scriptName": safe_name, "timeoutSeconds": timeout_s,
+                             "codePreview": code[:2000], "container": sandbox.name,
+                             "sandboxBackend": backend},
+                        )
+                        try:
+                            res = sandbox.exec(cmd, timeout_seconds=timeout_s, stop_event=stop_event)
+                        except Exception as exc:
+                            msg = client.safe_error(
+                                str(exc) if isinstance(exc, SandboxError)
+                                else f"{type(exc).__name__}: {exc}"
+                            )
+                            act_id = self.db.add_action(
+                                run_id=run_id, target_id=tid, agent_id=agent["id"], tool="script.run",
+                                category="script", label=f"{agent['name']} · script {safe_name} failed",
+                                arguments={"agentId": agent["id"], "agentName": agent["name"],
+                                           "agentRole": agent["role"], "step": step_no,
+                                           "name": safe_name, "code": code[:30000],
+                                           "timeoutSeconds": timeout_s, "container": sandbox.name,
+                                           "sandboxBackend": backend},
+                                result={"error": msg}, output_text=f"Script failed: {msg}",
+                                ok=False, error=msg,
+                            )
+                            record_observation(
+                                agent, step_no, "script.run", act_id, f"script {safe_name}: {_clip_text(code, 300)}",
+                                ok=False, exit_code=None, duration_ms=0, output_text=f"Script failed: {msg}",
+                            )
+                            self._event(
+                                run_id, tid, None, "script.failed",
+                                f"[{agent['name']}] script {safe_name} failed: {msg}"[:900],
+                                {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                                 "step": step_no, "scriptName": safe_name, "error": msg},
+                            )
+                            step_record["scripts"].append({
+                                "name": safe_name, "exitCode": None, "timedOut": False,
+                                "stopped": False, "error": msg, "stdoutExcerpt": "",
+                                "stderrExcerpt": _clip_text(msg, 1200), "artifactsDir": art_dir,
+                            })
+                            continue
+                        stopped = bool(res.get("stopped"))
+                        timed_out = bool(res.get("timedOut"))
+                        exit_code = res.get("exitCode")
+                        duration_ms = int(res.get("durationMs") or int((time.monotonic() - started) * 1000))
+                        stdout = str(res.get("stdout") or "")
+                        stderr = str(res.get("stderr") or "")
+                        err_text = str(res.get("error") or (stderr if exit_code not in (0, None) else "") or "")
+                        if stopped:
+                            err_text = "stopped by operator"
+                        elif timed_out and not err_text:
+                            err_text = "timed out"
+                        ok_script = (not stopped and not timed_out and exit_code == 0)
+                        act_id = self.db.add_action(
+                            run_id=run_id, target_id=tid, agent_id=agent["id"], tool="script.run",
+                            category="script",
+                            label=(f"{agent['name']} · script {safe_name} · exit {exit_code} · "
+                                   f"{len(stdout)}B stdout"),
+                            arguments={"agentId": agent["id"], "agentName": agent["name"],
+                                       "agentRole": agent["role"], "step": step_no,
+                                       "name": safe_name, "code": code[:30000],
+                                       "timeoutSeconds": timeout_s, "container": sandbox.name,
+                                       "sandboxBackend": backend},
+                            result={"exitCode": exit_code, "timedOut": timed_out, "stopped": stopped,
+                                    "durationMs": duration_ms, "artifactsDir": art_dir,
+                                    "stdout": stdout[:4000], "stderr": stderr[:2500]},
+                            output_text=(stdout[:700] or stderr[:700] or err_text)[:700],
+                            ok=ok_script, error=(err_text or None) if not ok_script else None,
+                            duration_ms=duration_ms,
+                        )
+                        record_observation(
+                            agent, step_no, "script.run", act_id,
+                            f"script {safe_name}: {_clip_text(code, 300)}",
+                            ok=ok_script, exit_code=exit_code, duration_ms=duration_ms,
+                            output_text=(f"stdout:\n{stdout}\nstderr:\n{stderr}"
+                                         + (f"\nerror: {err_text}" if err_text else "")),
+                        )
+                        self._event(
+                            run_id, tid, None, "script.run",
+                            (f"[{agent['name']}] script {safe_name} → exit {exit_code} · "
+                             f"{len(stdout)}B stdout · {duration_ms} ms"),
+                            {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                             "step": step_no, "scriptName": safe_name, "exitCode": exit_code,
+                             "timedOut": timed_out, "stopped": stopped, "durationMs": duration_ms,
+                             "artifactsDir": art_dir, "stdoutPreview": stdout[:1200],
+                             "stderrPreview": stderr[:800]},
+                        )
+                        step_record["scripts"].append({
+                            "name": safe_name, "exitCode": exit_code, "timedOut": timed_out,
+                            "stopped": stopped, "durationMs": duration_ms,
+                            "stdoutExcerpt": _clip_text(stdout, 1800),
+                            "stderrExcerpt": _clip_text(stderr, 800),
+                            "artifactsDir": art_dir,
+                        })
+                        if stopped:
+                            raise _AgentStopped()
 
                     # ---- tool: cybersecurity-tool-enforcer MCP calls
                     for call in parsed["mcp"]:

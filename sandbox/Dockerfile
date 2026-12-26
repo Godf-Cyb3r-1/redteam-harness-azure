@@ -97,6 +97,12 @@ RUN mkdir -p /usr/share/wordlists /workspace \
 COPY bin/rt-research /usr/local/bin/rt-research
 RUN chmod 0755 /usr/local/bin/rt-research && /usr/local/bin/rt-research --help >/dev/null
 
+# Rust multi-action HTTP workbench + Python bridge (scripts: from rth import Workbench)
+COPY rth/rth.py /opt/rth/rth.py
+COPY bin/rth /usr/local/bin/rth
+RUN chmod 0755 /usr/local/bin/rth /opt/rth/rth.py && /usr/local/bin/rth --version >/dev/null
+ENV PYTHONPATH=/opt/rth
+
 WORKDIR /workspace
 
 CMD ["sleep", "infinity"]
