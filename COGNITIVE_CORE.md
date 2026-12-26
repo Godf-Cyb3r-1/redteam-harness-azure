@@ -11,6 +11,7 @@ boards. It is generic orchestration — no vulnerability checklists or fixed hun
 | `cognitive_hypotheses` | Competing explanations: `observationId`, `title`, `explanation`, `impact`, `uncertainty`, `testPlan`, `killCriteria`, `status` (open/testing/supported/refuted/parked/merged), `confidence`, `evidence`. Several hypotheses may explain one observation. |
 | `cognitive_experiments` | Discriminating tests: `hypothesisId`, `title`, `test`, `expectedIfTrue`, `expectedIfFalse` (recorded **before** testing), `technique`, `endpoint`, `parameters`, `status`, `result`, `observed`, `verdict` (supports/refutes/inconclusive), `evidenceActionIds`. A supports/refutes verdict updates the linked hypothesis automatically. |
 | `cognitive_plan_reviews` | Periodic portfolio decisions: `summary`, ranked `nextTests`, `decisions` (`{hypothesisId, decision: deepen|verify|park|kill|merge, reason}`). Park/kill decisions update hypothesis status. |
+| `technique_tests` | Payload/technique test ledger: `endpoint`, `parameter`, `technique`, `payload`, `outcome`, `evidence_action_id`, `source` (`auto` / `experiment`). Auto-recorded from executed sandbox commands whose payload matches a tracked generic class (`sql-tautology`, `sql-union`, `sql-time`, `sql-stacked`, `sqlmap`, `nosql-operator`, `command-injection`, `ssti`, `xss`, `path-traversal`, `ssrf-metadata`, `proxy-header`, `jwt-alg-none`, `race-parallel`; deduped) and from completed/inconclusive experiments that declare a `technique`. |
 
 ## Agent step additions
 
@@ -24,6 +25,9 @@ Every agent prompt includes:
 - `planReviewDue` true on step 1 and every `engine.planEverySteps` steps (default 5); pending
   plan review repeats until provided.
 - `budget` payload and roster `tokensUsed`/`tokenBudget`; warning at 80% of budget.
+- `coverageFrontier` (uncovered live/discovered non-dynamic coverage assets, most actionable first)
+  and `techniqueSummary` (distinct endpoints + per-technique test counts) so agents can see what
+  was never exercised or remains untested instead of repeating dead lines.
 
 Each cognitive action is persisted as a `run_actions` row (`cognition.observe`,
 `cognition.hypothesis`, `cognition.experiment`, `cognition.plan_review`) and an event
@@ -54,11 +58,44 @@ partial summary instead of burning the whole run.
 backoff before surfacing the error, preventing a single transient empty response from failing
 the orchestrator/target.
 
+## Automatic coverage triage
+
+When `engine.coverageTriage` is true (default), a background daemon thread in `_run_target`
+deterministically triages discovered host-like coverage assets in batches of up to 8 (4 workers):
+DNS resolution plus a short unverified HTTPS/HTTP GET with a bounded timeout.
+- Live response → marked `in_progress` with status/server/title checks so candidates surface in
+  `coverageFrontier`.
+- TLS failure + edge 403 baseline (CloudFront-style decoy), 5xx, unresolved DNS, or unreachable →
+  marked `gap` (parked) instead of cluttering live candidates.
+- Records a `coverage.triage` action and normal `coverage.updated` events; stops when target
+  finishes. Set `coverageTriage: false` to disable (tests do this by default).
+
+## Post-run quality review and report cleanup
+
+- Every target finish (`completed`, `stopped`, `failed`) records a deterministic
+  `quality.postrun` action + `quality.review` event and stores `summary.qualityReview`:
+  coverage percent/complete, uncovered live candidates, untriaged discovered hosts, gap count,
+  lead status counts, findings, technique test count, untested tracked classes, and warnings.
+  This requires no extra LLM call and works even when the orchestrator failed or the operator
+  stopped the run.
+- Reports include a **Post-run quality review** table (with uncovered live/untriaged assets and
+  warnings) in Coverage & probes, and bound the agent-step / MCP / sandbox detail tables to the
+  most recent rows with an explicit "showing N of M" note. Totals elsewhere remain exact.
+  (The previous virohan report was ~1 MB, almost entirely the per-command row tables.)
+
+## Research UI
+
+The console now has a **Research** tab (`console/src/redteam/Research.tsx`, wired into
+`console/src/RedTeam.tsx`): run selector, KPI cards for observations/hypotheses/experiments/plan
+reviews/payload tests, plus tables for the hypothesis portfolio, experiments (predictions vs
+verdict), observations, plan reviews, and the payload/technique ledger. It calls
+`/api/runs/{id}/cognitive` and refetches every 5s.
+
 ## API
 
 - `GET /api/runs/{run_id}/cognitive?targetId=&limit=` returns `summary`, `observations`,
-  `hypotheses`, `experiments`, `planReviews`.
-- `GET /api/runs/{run_id}/trace` now also includes `cognitive` summary.
+  `hypotheses`, `experiments`, `planReviews`, `techniques` (summary), `techniqueTests` (rows).
+- `GET /api/runs/{run_id}/trace` now also includes `cognitive` summary (with `techniqueTests`).
 - Target and run summaries include a `cognitive` count block.
 
 ## Config fields (`engine`)
@@ -67,12 +104,15 @@ the orchestrator/target.
 planEverySteps: 5          # 0 disables plan review cadence
 childTokenBudget: 2500000  # 0 disables per-subagent cap
 rootTokenBudget: 4000000   # 0 disables per-orchestrator cap
+coverageTriage: true       # auto-triage discovered host-like assets in the background
 ```
 
 ## Tests
 
 - `tests/test_cognitive_core.py`: validators, DB round-trip/summary, prompt payload, operator task
-  lifecycle helpers, LLM empty-response retry, API endpoint, and an end-to-end fake-LLM run
-  (`agent_mode="cognitive_probe"`) that records observations/hypotheses, plans & completes an
-  experiment, applies a verdict, parks a competing hypothesis via plan review, and exposes state
+  lifecycle helpers, LLM empty-response retry, API endpoint (incl. techniques), technique
+  detection/ledger dedupe, coverage triage helper, post-run quality review and report detail caps,
+  and an end-to-end fake-LLM run (`agent_mode="cognitive_probe"`) that records
+  observations/hypotheses, plans & completes an experiment, applies a verdict, parks a competing
+  hypothesis via plan review, records the technique ledger and post-run review, and exposes state
   through the API.

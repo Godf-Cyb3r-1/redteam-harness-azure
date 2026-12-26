@@ -70,7 +70,7 @@ def test_cli_validate_config_with_and_without_llm_key(lab_server, tmp_path):
         "unrestrictedAuthorization": True, "redTeamMode": False, "dataIntegrityRule": True,
         "maxStepsPerAgent": 0, "maxAgentsPerTarget": 0, "maxParallelAgents": 8, "maxDepth": 0,
         "maxSandboxSeconds": 3600, "planEverySteps": 5,
-        "childTokenBudget": 2500000, "rootTokenBudget": 4000000,
+        "childTokenBudget": 2500000, "rootTokenBudget": 4000000, "coverageTriage": True,
         "coverageReview": True, "maxCoverageRounds": 0, "maxGapAgentsPerRound": 0,
         "sandboxBackend": "docker", "instaboxMachine": "", "instaboxAccount": "", "instaboxScript": "",
         "mitmStudioMcpCommand": "", "mitmStudioUrl": "", "extraMcpServers": {},

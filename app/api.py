@@ -593,6 +593,8 @@ def create_app(config: AppConfig) -> FastAPI:
             "hypotheses": db.list_cognitive_hypotheses(run_id=run_id, target_id=targetId, limit=limit),
             "experiments": db.list_cognitive_experiments(run_id=run_id, target_id=targetId, limit=limit),
             "planReviews": db.list_cognitive_plan_reviews(run_id=run_id, target_id=targetId, limit=min(limit, 100)),
+            "techniques": db.technique_summary(run_id, targetId),
+            "techniqueTests": db.list_technique_tests(run_id=run_id, target_id=targetId, limit=min(limit, 500)),
         }
 
     @app.get("/api/runs/{run_id}/tools")

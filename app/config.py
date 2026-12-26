@@ -664,6 +664,14 @@ class EngineConfig(BaseModel):
         default=4_000_000, ge=0, le=1_000_000_000,
         description="Per-root-orchestrator LLM token budget (0 disables).",
     )
+    coverageTriage: bool = Field(
+        default=True,
+        description=(
+            "Automatically triage discovered host-like coverage assets in the background (DNS + short "
+            "HTTP/HTTPS liveness probe) so untouched scoped hosts surface in the coverage frontier instead "
+            "of raw discovery lists."
+        ),
+    )
     coverageReview: bool = Field(
         default=True,
         description="Run the independent LLM strategy/quality review after the team finishes and "

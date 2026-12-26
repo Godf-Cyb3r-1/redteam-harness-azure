@@ -444,6 +444,24 @@ CREATE TABLE IF NOT EXISTS cognitive_plan_reviews (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cog_plan_run ON cognitive_plan_reviews(run_id, id);
+
+-- Technique / payload test ledger: recorded checks per technique, endpoint, parameter and outcome.
+CREATE TABLE IF NOT EXISTS technique_tests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  agent_id TEXT,
+  endpoint TEXT NOT NULL DEFAULT '',
+  parameter TEXT NOT NULL DEFAULT '',
+  technique TEXT NOT NULL,
+  payload TEXT NOT NULL DEFAULT '',
+  outcome TEXT NOT NULL DEFAULT '',
+  evidence_action_id INTEGER,
+  source TEXT NOT NULL DEFAULT 'auto',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_technique_tests_run ON technique_tests(run_id, technique);
+CREATE INDEX IF NOT EXISTS idx_technique_tests_target ON technique_tests(target_id, created_at);
 """
 
 
@@ -2387,6 +2405,104 @@ class Database:
             rows = c.execute(sql, params).fetchall()
         return [self._cog_plan_row(r) for r in rows]
 
+    @staticmethod
+    def _technique_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]), "runId": row["run_id"], "targetId": row["target_id"],
+            "agentId": row["agent_id"], "endpoint": row["endpoint"], "parameter": row["parameter"],
+            "technique": row["technique"], "payload": row["payload"], "outcome": row["outcome"],
+            "evidenceActionId": row["evidence_action_id"], "source": row["source"],
+            "createdAt": row["created_at"],
+        }
+
+    def add_technique_test(self, *, run_id: str, target_id: str, technique: str,
+                           agent_id: str | None = None, endpoint: str = "", parameter: str = "",
+                           payload: str = "", outcome: str = "", evidence_action_id: int | None = None,
+                           source: str = "auto", dedupe: bool = False) -> dict[str, Any] | None:
+        tech = str(technique or "").strip()[:80]
+        if not tech:
+            return None
+        endpoint_clean = str(endpoint or "").strip()[:400]
+        parameter_clean = str(parameter or "").strip()[:300]
+        payload_clean = str(payload or "").strip()[:1200]
+        outcome_clean = str(outcome or "").strip()[:300]
+        with self.session() as c:
+            if dedupe:
+                existing = c.execute(
+                    """SELECT * FROM technique_tests WHERE run_id=? AND target_id=? AND technique=?
+                       AND endpoint=? AND parameter=? AND payload=? ORDER BY id DESC LIMIT 1""",
+                    (run_id, target_id, tech, endpoint_clean, parameter_clean, payload_clean),
+                ).fetchone()
+                if existing is not None:
+                    return self._technique_row(existing)
+            cur = c.execute(
+                """INSERT INTO technique_tests(run_id,target_id,agent_id,endpoint,parameter,technique,
+                   payload,outcome,evidence_action_id,source,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (run_id, target_id, agent_id, endpoint_clean, parameter_clean, tech, payload_clean,
+                 outcome_clean, evidence_action_id, str(source or "auto")[:40], now_iso()),
+            )
+            row = c.execute("SELECT * FROM technique_tests WHERE id=?", (cur.lastrowid,)).fetchone()
+        return self._technique_row(row)
+
+    def list_technique_tests(self, *, run_id: str | None = None, target_id: str | None = None,
+                             technique: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
+        cap = max(1, min(int(limit or 500), 5000))
+        where: list[str] = []
+        params: list[Any] = []
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if target_id:
+            where.append("target_id=?")
+            params.append(target_id)
+        if technique:
+            where.append("technique=?")
+            params.append(technique)
+        sql = "SELECT * FROM technique_tests"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(cap)
+        with self.session() as c:
+            rows = c.execute(sql, params).fetchall()
+        return [self._technique_row(r) for r in rows]
+
+    def technique_summary(self, run_id: str, target_id: str | None = None) -> dict[str, Any]:
+        where = ["run_id=?"]
+        params: list[Any] = [run_id]
+        if target_id:
+            where.append("target_id=?")
+            params.append(target_id)
+        clause = " AND ".join(where)
+        with self.session() as c:
+            rows = c.execute(
+                f"""SELECT technique, COUNT(*) AS n,
+                           SUM(CASE WHEN endpoint<>'' THEN 1 ELSE 0 END) AS with_endpoint,
+                           SUM(CASE WHEN parameter<>'' THEN 1 ELSE 0 END) AS with_parameter,
+                           SUM(CASE WHEN source='experiment' THEN 1 ELSE 0 END) AS from_experiments
+                    FROM technique_tests WHERE {clause} GROUP BY technique ORDER BY n DESC, technique ASC""",
+                params,
+            ).fetchall()
+            total = c.execute(f"SELECT COUNT(*) AS n FROM technique_tests WHERE {clause}", params).fetchone()["n"]
+            endpoints = c.execute(
+                f"SELECT COUNT(DISTINCT endpoint) AS n FROM technique_tests WHERE {clause} AND endpoint<>''",
+                params,
+            ).fetchone()["n"]
+        by_technique = {
+            str(r["technique"]): {
+                "count": int(r["n"]), "withEndpoint": int(r["with_endpoint"] or 0),
+                "withParameter": int(r["with_parameter"] or 0), "fromExperiments": int(r["from_experiments"] or 0),
+            }
+            for r in rows
+        }
+        return {
+            "runId": run_id, "targetId": target_id, "total": int(total),
+            "distinctEndpoints": int(endpoints or 0), "byTechnique": by_technique,
+            "note": ("Technique ledger records payload classes detected in sandbox commands and "
+                     "agent-declared experiments (technique/endpoint/parameters/outcome)."),
+        }
+
     def cognitive_summary(self, run_id: str, target_id: str | None = None) -> dict[str, Any]:
         def count(table: str, where_extra: str = "", params_extra: tuple[Any, ...] = ()) -> int:
             sql = f"SELECT COUNT(*) AS n FROM {table} WHERE run_id=?"
@@ -2410,6 +2526,7 @@ class Database:
             "plannedExperiments": count("cognitive_experiments", "status IN ('planned','running')"),
             "completedExperiments": count("cognitive_experiments", "status IN ('completed','inconclusive')"),
             "planReviews": count("cognitive_plan_reviews"),
+            "techniqueTests": count("technique_tests"),
         }
 
 

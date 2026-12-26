@@ -202,7 +202,9 @@ def test_full_agentic_multi_agent_run(lab_server, make_app, fake_llm):
     assert "request.limits" not in tools
     assert all("blocked" not in a for a in actions)
     agent_ids = {a["id"] for a in agents}
-    assert all(a["agentId"] in agent_ids for a in actions if a["tool"] != "llm.ready")
+    assert tools.count("quality.postrun") == 1
+    assert all(a["agentId"] in agent_ids for a in actions
+               if a["tool"] not in ("llm.ready", "quality.postrun"))
 
     spawns = [a for a in actions if a["tool"] == "agent.spawn"]
     assert [(s["arguments"]["parentName"], s["arguments"]["name"], s["arguments"]["depth"]) for s in spawns] == [
@@ -679,8 +681,8 @@ def test_mcp_unavailable_fails_run(lab_server, make_app, fake_llm, monkeypatch):
     assert lab_server.requested == []
     assert len(run["agents"]) == 1 and run["agents"][0]["status"] == "failed"
     trace = client.get(f"/api/runs/{run_id}/trace").json()
-    assert [a["tool"] for a in trace["actions"]] == ["llm.ready", "mcp.call"]
-    failed = trace["actions"][-1]
+    assert [a["tool"] for a in trace["actions"]] == ["llm.ready", "mcp.call", "quality.postrun"]
+    failed = trace["actions"][-2]
     assert failed["ok"] is False and failed["arguments"]["tool"] == "initialize"
     assert "missing-mcp-binary" in failed["error"] or "exited" in failed["error"]
     events = run_events(client, run_id)
@@ -708,8 +710,8 @@ def test_sandbox_missing_image_fails_run(lab_server, make_app, fake_llm, monkeyp
     assert run["requests"] == 0 and run["findings"] == 0
     assert [c["kind"] for c in fake_llm.calls] == ["report"]
     trace = client.get(f"/api/runs/{run_id}/trace").json()
-    assert [a["tool"] for a in trace["actions"]] == ["llm.ready", "sandbox.exec"]
-    failed_exec = trace["actions"][-1]
+    assert [a["tool"] for a in trace["actions"]] == ["llm.ready", "sandbox.exec", "quality.postrun"]
+    failed_exec = trace["actions"][-2]
     assert failed_exec["arguments"]["agentName"] == "orchestrator"
     assert failed_exec["arguments"]["image"] == "redteam-sandbox-missing:does-not-exist"
     assert "Could not start sandbox container" in failed_exec["error"]
@@ -743,8 +745,8 @@ def test_llm_agent_failure_fails_run_and_redacts_key(lab_server, make_app, fake_
     assert root["name"] == "orchestrator" and root["status"] == "failed"
     assert root["error"] and "HTTP 500" in root["error"] and "[redacted]" in root["error"]
     trace = client.get(f"/api/runs/{run_id}/trace").json()
-    assert [a["tool"] for a in trace["actions"]] == ["llm.ready", "agent.step"]
-    failed_step = trace["actions"][-1]
+    assert [a["tool"] for a in trace["actions"]] == ["llm.ready", "agent.step", "quality.postrun"]
+    failed_step = trace["actions"][-2]
     assert failed_step["ok"] is False and failed_step["agentId"] == root["id"]
     assert "HTTP 500" in failed_step["error"] and "[redacted]" in failed_step["error"]
     assert SECRET not in json.dumps(trace) and "[redacted]" in json.dumps(trace)
@@ -2684,8 +2686,8 @@ def test_agent_persistent_invalid_json_fails_after_one_repair(lab_server, make_a
     agent_calls = [c for c in fake_llm.calls if c["kind"] == "agent"]
     assert len(agent_calls) == 2
     trace = client.get(f"/api/runs/{run_id}/trace").json()
-    assert [a["tool"] for a in trace["actions"]] == ["llm.ready", "agent.step"]
-    failed_step = trace["actions"][-1]
+    assert [a["tool"] for a in trace["actions"]] == ["llm.ready", "agent.step", "quality.postrun"]
+    failed_step = trace["actions"][-2]
     assert failed_step["ok"] is False and "invalid JSON" in failed_step["error"]
 
 

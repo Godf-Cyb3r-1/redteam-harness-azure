@@ -199,6 +199,8 @@ def _gather(db: Database, run_id: str, config: AppConfig | None, run_status: str
             "durationMs": rt.get("durationMs"),
             "error": str(summary.get("error") or ""),
             "coverageWarning": str(summary.get("coverageWarning") or ""),
+            "qualityReview": (summary.get("qualityReview")
+                              if isinstance(summary.get("qualityReview"), dict) else {}),
             "summary": summary,
         })
 
@@ -462,6 +464,15 @@ def _prompt_payload(data: dict[str, Any]) -> dict[str, Any]:
             "status": t["status"], "toolCalls": t["requests"], "findings": t["findings"],
             "newFindings": t["newFindings"], "error": _short(t["error"], 400),
             "coverageWarning": _short(t.get("coverageWarning") or "", 400),
+            "qualityReview": {
+                "status": (t.get("qualityReview") or {}).get("status"),
+                "coveragePercent": (t.get("qualityReview") or {}).get("coveragePercent"),
+                "uncoveredLiveCount": (t.get("qualityReview") or {}).get("uncoveredLiveCount"),
+                "untriagedDiscoveredCount": (t.get("qualityReview") or {}).get("untriagedDiscoveredCount"),
+                "techniqueTests": (t.get("qualityReview") or {}).get("techniqueTests"),
+                "untestedTechniqueClasses": ((t.get("qualityReview") or {}).get("untestedTechniqueClasses") or [])[:13],
+                "warnings": [_short(w, 240) for w in ((t.get("qualityReview") or {}).get("warnings") or [])[:8]],
+            } if t.get("qualityReview") else {},
             "mcpCalls": summary.get("mcpCallCount"), "sandboxCommands": summary.get("sandboxCommandCount"),
             "agentCount": summary.get("agentCount"), "sandboxImage": summary.get("sandboxImage"),
             "sandboxBackend": summary.get("sandboxBackend"),
@@ -738,6 +749,14 @@ def _target_rows(data: dict[str, Any]) -> list[list[Any]]:
     return rows
 
 
+def _detail_cap(rows: list[Any], limit: int) -> tuple[list[Any], str]:
+    """Keep report detail tables bounded while stating the exact total."""
+    total = len(rows)
+    if total <= limit:
+        return rows, ""
+    return rows[-limit:], f"_Showing the most recent {limit} of {total} recorded; totals above are exact._\n\n"
+
+
 def _coverage_tables(data: dict[str, Any]) -> str:
     cfg_for_backend: AppConfig | None = data.get("config")
     backend_name = cfg_for_backend.engine.sandboxBackend if cfg_for_backend is not None else "docker"
@@ -769,6 +788,37 @@ def _coverage_tables(data: dict[str, Any]) -> str:
                 asset.get("status") or "—", asset.get("source") or "—",
                 _short(asset.get("checks") or asset.get("note") or "—", 220),
             ])
+    quality_rows = []
+    quality_notes = []
+    for t in data["target_facts"]:
+        qr = t.get("qualityReview") or {}
+        if not isinstance(qr, dict) or not qr:
+            continue
+        leads = qr.get("leads") or {}
+        quality_rows.append([
+            t["id"], qr.get("status") or t["status"],
+            (f"{qr.get('coveragePercent')}% ({qr.get('assetsCovered', 0)}/{qr.get('assetsTotal', 0)})"
+             if qr.get("coveragePercent") is not None else "—"),
+            f"{qr.get('uncoveredLiveCount', 0)} / {qr.get('untriagedDiscoveredCount', 0)} / {qr.get('gapCount', 0)}",
+            f"{leads.get('open', 0)} / {leads.get('exploring', 0)} / {leads.get('parked', 0)}",
+            str(qr.get("techniqueTests", 0)),
+            _short("; ".join(str(w) for w in (qr.get("warnings") or [])), 600) or "—",
+        ])
+        if qr.get("uncoveredLive") or qr.get("untriagedDiscovered"):
+            quality_notes.append(
+                f"- **{t['id']}** uncovered live: "
+                + (", ".join(str(x) for x in (qr.get("uncoveredLive") or [])) or "none")
+                + " · untriaged discovered: "
+                + (", ".join(str(x) for x in (qr.get("untriagedDiscovered") or [])) or "none")
+            )
+    quality_block = ""
+    if quality_rows:
+        quality_block = (
+            "\n\n**Post-run quality review**\n\n"
+            + _table(["Target", "Outcome", "Coverage", "Uncovered live / untriaged / gaps",
+                      "Leads open / exploring / parked", "Payload tests", "Warnings"], quality_rows)
+            + (("\n\n" + "\n".join(quality_notes)) if quality_notes else "")
+        )
     review_rows = [[
         r["targetId"], r.get("round") if r.get("round") is not None else "—",
         r.get("agentName") or "—",
@@ -788,27 +838,30 @@ def _coverage_tables(data: dict[str, Any]) -> str:
         a["steps"], a["requests"], a["findings"], a["children"],
         _duration(a["durationMs"]), _short(a["summary"] or a["error"] or a["objective"], 220) or "—",
     ] for a in data["agents"]]
-    step_rows = [[
+    step_rows_all = [[
         p.get("agentName") or agent_names.get(p.get("agentId"), "—"),
         p["step"] if p["step"] is not None else "—",
         p["spawnCount"], p["mcpCount"], p["sandboxCount"], p["findingCount"],
         "yes" if p["done"] else "no", "ok" if p["ok"] else f"failed ({_short(p['error'] or '', 60)})",
         _duration(p["durationMs"]), _short(p["thinking"], 180) or "—",
     ] for p in data["steps"]]
-    mcp_rows = [[
+    step_rows, step_note = _detail_cap(step_rows_all, 120)
+    mcp_rows_all = [[
         m.get("agentName") or agent_names.get(m.get("agentId"), "—"),
         m["mcpTool"], _short(json.dumps(m.get("arguments") or {}, ensure_ascii=False, default=str), 180),
         "ok" if m["ok"] else f"failed ({_short(m.get('error') or 'error', 60)})",
         _duration(m["durationMs"]), _short(m.get("preview") or "", 200) or "—",
     ] for m in data["mcp_calls"]]
-    sandbox_rows = [[
+    mcp_rows, mcp_note = _detail_cap(mcp_rows_all, 80)
+    sandbox_rows_all = [[
         s.get("agentName") or agent_names.get(s.get("agentId"), "—"),
-        _short(s["command"], 500) or "—",
+        _short(s["command"], 320) or "—",
         s["exitCode"] if s["exitCode"] is not None else "—",
         "ok" if s["ok"] else ("stopped" if s.get("stopped") else ("timed out" if s.get("timedOut")
                                                                     else f"exit {s['exitCode']}")),
         _duration(s["durationMs"]), _short(s.get("stdout") or s.get("stderr") or s.get("error") or "", 180) or "—",
     ] for s in data["sandbox_calls"]]
+    sandbox_rows, sandbox_note = _detail_cap(sandbox_rows_all, 120)
     coverage_warnings = [f"- **{t['id']}**: {t['coverageWarning']}"
                          for t in data["target_facts"] if t.get("coverageWarning")]
     warning_block = ("**Coverage warnings**\n\n" + "\n".join(coverage_warnings) + "\n\n"
@@ -850,6 +903,7 @@ def _coverage_tables(data: dict[str, Any]) -> str:
         + "**Coverage summary**\n\n"
         + _table(["Target", "Scope root", "Coverage", "Assets covered", "Gaps", "Evaluations", "Gap rounds",
                   "Result"], summary_rows)
+        + quality_block
         + "\n\n**Coverage assets**\n\n"
         + _table(["Target", "Asset", "Type", "Status", "Source", "Checks / note"], asset_rows)
         + "\n\n**Strategy / quality reviews**\n\n"
@@ -861,12 +915,12 @@ def _coverage_tables(data: dict[str, Any]) -> str:
         + "\n\n**Spawned agents**\n\n"
         + _table(["Agent", "Role", "Parent", "Depth", "Status", "Closed verified", "Steps", "Tool calls",
                   "Findings", "Children", "Duration", "Summary / objective"], agent_rows)
-        + "\n\n**Agent steps**\n\n"
+        + "\n\n**Agent steps**\n\n" + step_note
         + _table(["Agent", "Step", "Spawned", "MCP calls", "Sandbox", "Findings", "Done", "Outcome", "Duration",
                   "Thought"], step_rows)
-        + "\n\n**MCP tool calls (cybersecurity-tool-enforcer)**\n\n"
+        + "\n\n**MCP tool calls (cybersecurity-tool-enforcer)**\n\n" + mcp_note
         + _table(["Agent", "MCP tool", "Arguments", "Outcome", "Duration", "Result preview"], mcp_rows)
-        + f"\n\n{sandbox_heading}\n\n"
+        + f"\n\n{sandbox_heading}\n\n" + sandbox_note
         + _table(["Agent", "Command", "Exit", "Outcome", "Duration", "Output preview"], sandbox_rows)
     )
     return body

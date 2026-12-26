@@ -2066,6 +2066,7 @@ def make_app(tmp_path: Path, fake_llm: FakeLLM):
         # has dedicated tests that override maxParallelAgents explicitly.
         overrides["engine"] = {
             "maxParallelAgents": 1,
+            "coverageTriage": False,
             **dict(overrides.get("engine") or {}),
         }
         # Engine integration tests keep background drafting off by default (no extra

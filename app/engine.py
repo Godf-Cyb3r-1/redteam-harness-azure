@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -30,6 +31,7 @@ import re
 import secrets
 import shlex
 import socket
+import ssl
 import threading
 import time
 from concurrent.futures import CancelledError, FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
@@ -2269,6 +2271,211 @@ def _slugify_asset(asset: str) -> str:
     return (slug[:40].strip("-") or "asset")
 
 
+# --------------------------------------------------------------------------- technique ledger
+# Generic payload-class detection from executed sandbox commands and agent-declared experiments.
+# This is bookkeeping/visibility (what was actually exercised), not a hunting rule.
+_TECHNIQUE_REGEXES: dict[str, re.Pattern[str]] = {
+    "sql-tautology": re.compile(
+        r"(?i)(?:['\"]|%27)\s*(?:or|and)\s+(?:'?1'?\s*=\s*'?1|1\s*=\s*1)|\bor\s+1\s*=\s*1\b"
+    ),
+    "sql-union": re.compile(r"(?i)\bunion(?:\s|%20|\+)+(?:all(?:\s|%20|\+)+)?select\b"),
+    "sql-time": re.compile(r"(?i)(?:sleep\s*\(|pg_sleep\s*\(|waitfor\s+delay\b|benchmark\s*\()"),
+    "sql-stacked": re.compile(r"(?i)(?:['\"]|%27)\s*;\s*(?:select|drop|insert|update|delete)\b"),
+    "sqlmap": re.compile(r"(?i)\bsqlmap\b"),
+    "nosql-operator": re.compile(
+        r"(?i)['\"]?\$(?:ne|gt|gte|lt|lte|regex|where|expr|in|nin|exists)\b"
+    ),
+    "command-injection": re.compile(
+        r"(?i)(?:;\s*(?:id|whoami|uname|hostname|cat\s+/etc/passwd)\b|"
+        r"\$\(\s*(?:id|whoami|uname)\b|`\s*(?:id|whoami|uname)\b|"
+        r"\|\s*(?:id|whoami)\b|&&\s*(?:id|whoami)\b)"
+    ),
+    "ssti": re.compile(r"(?:\{\{\s*7\s*\*\s*7\s*\}\}|\$\{\s*7\s*\*\s*7\s*\}|<%=\s*7\s*\*\s*7\s*%>)"),
+    "xss": re.compile(
+        r"(?i)(?:<script\b|onerror\s*=|onload\s*=|javascript:\s*alert\s*\(|[\"']><svg|"
+        r"<svg[^>]*onload\s*=|<img[^>]+onerror\s*=)"
+    ),
+    "path-traversal": re.compile(r"(?:\.\./|%2e%2e%2f|%2e%2e/|\.\.%2f|%252e%252e%252f)"),
+    "ssrf-metadata": re.compile(
+        r"(?i)(?:169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200|"
+        r"fd00:ec2::254)"
+    ),
+    "proxy-header": re.compile(r"(?i)(?:x-forwarded-host|x-original-url|x-rewrite-url)\s*:"),
+    "jwt-alg-none": re.compile(r"(?i)(?:alg\s*[\"']?\s*:\s*[\"']?none|alg%22%3anone)"),
+    "race-parallel": re.compile(r"(?i)(?:threadpool|concurrent\.futures|asyncio\.gather|xargs\s+-P|parallel\s+requests)"),
+}
+
+
+def _detect_techniques(command: Any) -> list[str]:
+    text = str(command or "")
+    if not text:
+        return []
+    return [label for label, rx in _TECHNIQUE_REGEXES.items() if rx.search(text)]
+
+
+def _detect_technique_payloads(command: Any) -> dict[str, str]:
+    text = str(command or "")
+    out: dict[str, str] = {}
+    for label, rx in _TECHNIQUE_REGEXES.items():
+        m = rx.search(text)
+        if m:
+            out[label] = _clip_text(m.group(0), 240)
+    return out
+
+
+def _guess_endpoint_from_command(command: Any) -> str:
+    text = str(command or "")
+    m = re.search(r"https?://[^\s'\"<>`)]+", text)
+    if m:
+        raw = m.group(0).rstrip("),;]")
+        try:
+            parts = urlsplit(raw)
+            path = parts.path or "/"
+            return (parts.netloc + path)[:300]
+        except Exception:
+            return raw[:300]
+    m = re.search(r"(?:^|[\s'\"=])(/[A-Za-z0-9_.~-]+(?:/[A-Za-z0-9_.~-]*)*)", text)
+    if m:
+        return m.group(1)[:300]
+    return ""
+
+
+# --------------------------------------------------------------------------- coverage triage
+def _triage_coverage_asset(asset: Any, asset_type: str = "subdomain") -> dict[str, Any]:
+    """Lightweight deterministic liveness triage for a discovered host/URL asset.
+
+    DNS resolution + one HTTPS/HTTP GET with short timeouts. Resolves wildcard decoys where
+    HTTPS fails and HTTP returns a tiny 403/5xx baseline as gaps instead of "live" candidates.
+    """
+    raw = str(asset or "").strip()
+    if not raw:
+        return {"status": "gap", "checks": "auto-triage: empty asset",
+                "note": "Automatic triage skipped an empty asset."}
+    scheme = ""
+    host = raw
+    port: int | None = None
+    path = "/"
+    if "://" in raw:
+        try:
+            parts = urlsplit(raw)
+            scheme = (parts.scheme or "").lower()
+            host = parts.hostname or ""
+            port = parts.port
+            path = parts.path or "/"
+            if parts.query:
+                path += "?" + parts.query
+        except Exception:
+            return {"status": "gap", "checks": "auto-triage: invalid URL",
+                    "note": "Automatic triage could not parse the URL."}
+    else:
+        if "/" in raw:
+            host, _, rest = raw.partition("/")
+            path = "/" + rest
+        if host.count(":") == 1 and host.rsplit(":", 1)[1].isdigit():
+            host, port_s = host.rsplit(":", 1)
+            try:
+                port = int(port_s)
+            except ValueError:
+                port = None
+        host = host.strip().strip(".")
+    if not host:
+        return {"status": "gap", "checks": "auto-triage: invalid host",
+                "note": "Automatic triage could not determine a host."}
+
+    addresses: list[str] = []
+
+    def _resolve() -> None:
+        try:
+            for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+                addr = str(info[4][0])
+                if addr not in addresses:
+                    addresses.append(addr)
+        except Exception:
+            pass
+
+    resolver = threading.Thread(target=_resolve, name=f"triage-dns-{host}", daemon=True)
+    resolver.start()
+    resolver.join(3.0)
+    if not addresses:
+        return {
+            "status": "gap",
+            "checks": "auto-triage: DNS unresolved",
+            "note": "Automatic triage: no DNS answer (NXDOMAIN/unresolved or timed out).",
+        }
+
+    headers = {"User-Agent": "RedTeamHarness-Triage/0.1", "Accept": "*/*"}
+    schemes = [scheme] if scheme in ("http", "https") else ["https", "http"]
+    errors: list[str] = []
+    https_failed = False
+    for sch in schemes:
+        try:
+            target_port = port if port is not None else (443 if sch == "https" else 80)
+            if sch == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    host, target_port, timeout=4, context=ssl._create_unverified_context()
+                )
+            else:
+                conn = http.client.HTTPConnection(host, target_port, timeout=4)
+            try:
+                conn.request("GET", path or "/", headers=headers)
+                resp = conn.getresponse()
+                body = resp.read(2048)
+                status = int(resp.status)
+                server = str(resp.getheader("Server") or "")
+                powered = str(resp.getheader("X-Powered-By") or "")
+                ctype = str(resp.getheader("Content-Type") or "")
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            title = ""
+            m = re.search(rb"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+            if m:
+                title = m.group(1).decode("utf-8", "replace").strip()[:80]
+            body_text = body[:400].decode("utf-8", "replace")
+            decoy_403 = (
+                status == 403 and not title and
+                ("ERROR: The request could not be satisfied" in body_text
+                 or "cloudfront" in server.lower() or "request could not be satisfied" in body_text.lower())
+            )
+            http_5xx = status >= 500
+            checks = f"auto-triage: {sch.upper()} {status}"
+            if server:
+                checks += f" {server[:40]}"
+            if powered:
+                checks += f" {powered[:30]}"
+            if https_failed and decoy_403:
+                return {
+                    "status": "gap",
+                    "checks": (checks + " · TLS failed + edge 403 baseline (wildcard/decoy)")[:1000],
+                    "note": "Automatic triage: TLS handshake failed and HTTP returned an edge 403 baseline; likely wildcard/unconfigured decoy.",
+                }
+            if http_5xx:
+                return {
+                    "status": "gap",
+                    "checks": (checks + " · server error")[:1000],
+                    "note": "Automatic triage: host answered with 5xx (parked until it recovers).",
+                }
+            note = (f"Automatic triage live response: {sch} {status} {ctype[:40]} "
+                    f"{('title=' + title) if title else ''}").strip()
+            return {
+                "status": "in_progress",
+                "checks": checks[:1000],
+                "note": note[:1000],
+            }
+        except Exception as exc:
+            if sch == "https":
+                https_failed = True
+            errors.append(f"{sch}: {type(exc).__name__}: {str(exc)[:90]}")
+    return {
+        "status": "gap",
+        "checks": ("auto-triage: DNS resolves [" + ",".join(addresses[:2]) +
+                   "] but TLS/HTTP unreachable; " + "; ".join(errors))[:1000],
+        "note": "Automatic triage: DNS resolves but no usable HTTP/HTTPS response (parked candidate/decoy).",
+    }
+
+
 class CoverageLedger:
     """Target-level scope coverage ledger merged from agents, sandbox output and the evaluator."""
 
@@ -2951,8 +3158,16 @@ COGNITIVE_CORE_GUIDE = (
     "discriminate between hypotheses or cover high-value unprobed live surfaces, and park/kill lines "
     "without evidence gain. "
     "Use the leads board for user-facing hypotheses/candidates/verification; use observations/"
-    "hypotheses/experiments as the reasoning ledger behind them. Budget warnings mean: finish the "
-    "current experiment, summarize/park, and do not start long new lines."
+    "hypotheses/experiments as the reasoning ledger behind them. "
+    "(5) TECHNIQUE & COVERAGE LEDGER: payload includes techniqueSummary (payload classes actually "
+    "recorded from sandbox commands and completed experiments: sql-tautology, sql-union, sql-time, "
+    "sql-stacked, sqlmap, nosql-operator, command-injection, ssti, xss, path-traversal, ssrf-metadata, "
+    "proxy-header, jwt-alg-none, race-parallel, or experiment-declared labels) and coverageFrontier "
+    "(uncovered live/discovered assets). If meaningful inputs/parameters exist but a relevant class "
+    "has zero recorded tests, plan an explicit experiment with technique/endpoint/parameters/expected "
+    "outcomes before parking a high-priority line. Prefer testing uncovered live assets in the "
+    "coverageFrontier over repeating dead/blocked ones. Budget warnings mean: finish the current "
+    "experiment, summarize/park, and do not start long new lines."
 )
 
 
@@ -4506,6 +4721,7 @@ class RunEngine:
             )
             return True
 
+        triage_stop = threading.Event()
         live_token = object()
         self._live_runs[run_id] = {
             "token": live_token, "targetId": tid, "attempt": attempt,
@@ -4711,7 +4927,121 @@ class RunEngine:
                 out["coverageWarning"] = warning_text
             return out
 
+        def postrun_quality_review(status: str, summary: dict[str, Any]) -> dict[str, Any]:
+            """Deterministic post-run review recorded for every outcome (including stop/failure).
+
+            Quantifies what was left uncovered and what was never exercised by the technique ledger,
+            without requiring another LLM call when the run is stopped or fails.
+            """
+            try:
+                with lock:
+                    snap = ledger.summary()
+                    assets = [dict(a) for a in ledger.assets.values()]
+                uncovered = [
+                    a for a in assets
+                    if a.get("status") != "covered" and a.get("type") not in _COVERAGE_DYNAMIC_TYPES
+                ]
+                uncovered.sort(key=lambda a: (
+                    0 if a.get("status") == "in_progress" else (1 if a.get("status") == "discovered" else 2),
+                    str(a.get("asset") or ""),
+                ))
+                live = [a for a in uncovered if a.get("status") == "in_progress"]
+                discovered = [a for a in uncovered if a.get("status") == "discovered"]
+                gaps = [a for a in uncovered if a.get("status") == "gap"]
+                tech = self.db.technique_summary(run_id, tid)
+                by_tech = dict(tech.get("byTechnique") or {})
+                untested = [label for label in _TECHNIQUE_REGEXES if label not in by_tech]
+                leads_now = self.db.list_leads(run_id=run_id, target_id=tid, limit=2000)
+                lead_counts = {
+                    st: sum(1 for l in leads_now if l.get("status") == st)
+                    for st in ("open", "exploring", "candidate", "verified", "rejected", "parked")
+                }
+                unfinished_leads = lead_counts["open"] + lead_counts["exploring"]
+                findings_count = int(summary.get("findingCount") or 0)
+                err = summary.get("error")
+                warnings: list[str] = []
+                if status in ("stopped", "failed"):
+                    warnings.append(
+                        f"Run ended with status {status}" + (f": {_clip_text(err, 220)}" if err else ".")
+                    )
+                if not snap.get("complete"):
+                    warnings.append(
+                        f"Coverage incomplete at {snap.get('percent')}% "
+                        f"({snap.get('assetsCovered')}/{snap.get('assetsTotal')} assets covered); "
+                        f"{len(live)} live, {len(discovered)} untriaged discovered, {len(gaps)} gap/parked."
+                    )
+                if live:
+                    warnings.append(
+                        "Uncovered live candidates: "
+                        + ", ".join(str(a.get("asset")) for a in live[:10])
+                        + (f" (+{len(live) - 10} more)" if len(live) > 10 else "")
+                    )
+                total_tech = int(tech.get("total") or 0)
+                if total_tech == 0:
+                    warnings.append("No payload-class technique tests were recorded in the ledger.")
+                elif untested:
+                    warnings.append(
+                        f"No recorded tests for tracked payload classes: {', '.join(untested[:10])}"
+                        + (f" (+{len(untested) - 10} more)" if len(untested) > 10 else "")
+                    )
+                if unfinished_leads:
+                    warnings.append(
+                        f"{unfinished_leads} lead(s) remain open/exploring without a promoted finding"
+                        + (" and no findings were recorded." if findings_count == 0 else ".")
+                    )
+                if not warnings:
+                    warnings.append("No deterministic quality warnings: coverage complete and ledger populated.")
+                review = {
+                    "status": status,
+                    "error": _clip_text(err or "", 400),
+                    "coveragePercent": snap.get("percent"),
+                    "coverageComplete": bool(snap.get("complete")),
+                    "assetsTotal": int(snap.get("assetsTotal") or 0),
+                    "assetsCovered": int(snap.get("assetsCovered") or 0),
+                    "uncoveredLive": [str(a.get("asset")) for a in live[:10]],
+                    "uncoveredLiveCount": len(live),
+                    "untriagedDiscovered": [str(a.get("asset")) for a in discovered[:10]],
+                    "untriagedDiscoveredCount": len(discovered),
+                    "gapCount": len(gaps),
+                    "gaps": [str(a.get("asset")) for a in gaps[:10]],
+                    "leads": {"total": len(leads_now), **lead_counts},
+                    "findings": findings_count,
+                    "techniqueTests": total_tech,
+                    "techniqueClasses": {k: int((v or {}).get("count") or 0) for k, v in by_tech.items()},
+                    "untestedTechniqueClasses": untested,
+                    "warnings": warnings,
+                }
+                out_text = "; ".join(warnings)[:1200]
+                self.db.add_action(
+                    run_id=run_id, target_id=tid, tool="quality.postrun", category="review",
+                    label=f"Post-run quality review ({status}): {_clip_text(warnings[0], 120)}",
+                    arguments={"status": status, "targetId": tid},
+                    result={"review": review},
+                    output_text=out_text, ok=True,
+                )
+                self._event(
+                    run_id, tid, None, "quality.review",
+                    (f"[{tid}] Post-run quality review ({status}): " + "; ".join(warnings[:3]))[:900],
+                    {"targetId": tid, "status": status, "coveragePercent": review["coveragePercent"],
+                     "coverageComplete": review["coverageComplete"],
+                     "uncoveredLiveCount": review["uncoveredLiveCount"],
+                     "untriagedDiscoveredCount": review["untriagedDiscoveredCount"],
+                     "techniqueTests": total_tech,
+                     "untestedTechniqueClasses": untested,
+                     "warnings": warnings},
+                )
+                return review
+            except Exception as exc:
+                return {"status": status, "error": f"quality review failed: {type(exc).__name__}",
+                        "warnings": [f"Post-run quality review could not be recorded: {type(exc).__name__}"]}
+
         def finish(status: str, summary: dict[str, Any], message: str) -> tuple[str, dict[str, Any]]:
+            try:
+                triage_stop.set()
+            except Exception:
+                pass
+            if not isinstance(summary.get("qualityReview"), dict):
+                summary["qualityReview"] = postrun_quality_review(status, summary)
             self._finalize_operator_tasks(run_id, tid, status, message)
             self.db.finish_run_target(run_id, tid, status, summary=summary)
             finish_payload: dict[str, Any] = {
@@ -4729,6 +5059,9 @@ class RunEngine:
             }
             if summary.get("coverageWarning"):
                 finish_payload["coverageWarning"] = summary["coverageWarning"]
+            qr = summary.get("qualityReview")
+            if isinstance(qr, dict):
+                finish_payload["qualityWarnings"] = list(qr.get("warnings") or [])[:6]
             self._event(run_id, tid, None, "target.completed", message, finish_payload)
             return status, summary
 
@@ -4765,6 +5098,67 @@ class RunEngine:
                  "coveragePercent": snap["percent"], "coverageComplete": snap["complete"],
                  "assetsTotal": snap["assetsTotal"], "assetsCovered": snap["assetsCovered"]},
             )
+
+        def coverage_triage_once() -> int:
+            """Deterministically triage a small batch of discovered host-like coverage assets."""
+            with lock:
+                candidates = []
+                for a in ledger.assets.values():
+                    asset_raw = str(a.get("asset") or "").strip()
+                    if (a.get("status") != "discovered" or a.get("type") not in _HOST_LIKE_TYPES
+                            or not asset_raw or "*" in asset_raw or asset_raw.isdigit()):
+                        continue
+                    candidates.append(dict(a))
+                candidates = candidates[:8]
+            if not candidates:
+                return 0
+            results: list[dict[str, Any]] = []
+            workers = min(4, len(candidates))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(_triage_coverage_asset, c["asset"], c["type"]): c for c in candidates}
+                for fut in as_completed(futures):
+                    c = futures[fut]
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        res = {"status": "gap", "checks": f"auto-triage failed: {type(exc).__name__}",
+                               "note": "Automatic triage error; parked for manual review."}
+                    results.append({
+                        "asset": c["asset"], "type": c["type"],
+                        "status": res.get("status") or "gap",
+                        "checks": str(res.get("checks") or "")[:1000],
+                        "note": str(res.get("note") or "")[:1000],
+                    })
+            with lock:
+                changed = ledger.merge(results, source="auto-triage")
+            emit_coverage("auto-triage", "auto-triage", changed)
+            live = [r["asset"] for r in results if r["status"] == "in_progress"]
+            gaps = [r["asset"] for r in results if r["status"] == "gap"]
+            try:
+                self.db.add_action(
+                    run_id=run_id, target_id=tid, tool="coverage.triage", category="coverage",
+                    label=f"Auto-triaged {len(results)} discovered asset(s): {len(live)} live, {len(gaps)} parked/gap",
+                    arguments={"assets": [r["asset"] for r in results], "count": len(results)},
+                    result={"results": [{k: r[k] for k in ("asset", "type", "status", "checks")} for r in results]},
+                    output_text=(f"Auto-triage: {len(live)} live, {len(gaps)} gap/parked. "
+                                 + ", ".join(f"{r['asset']}={r['status']}" for r in results))[:600],
+                    ok=True,
+                )
+            except Exception:
+                pass
+            return len(results)
+
+        def coverage_triage_loop() -> None:
+            try:
+                coverage_triage_once()
+                while not triage_stop.is_set() and not should_halt():
+                    if triage_stop.wait(12.0):
+                        break
+                    if should_halt():
+                        break
+                    coverage_triage_once()
+            except Exception:
+                pass
 
         def coverage_digest() -> dict[str, Any]:
             with lock:
@@ -4815,7 +5209,30 @@ class RunEngine:
             pending = [e for e in exps_all if e.get("status") in ("planned", "running")]
             resolved = [h for h in hyps_all if h.get("status") in ("supported", "refuted")][:4]
             recent_obs = list(reversed(obs_all[-10:]))
+            try:
+                with lock:
+                    uncovered_all = [
+                        dict(a) for a in ledger.assets.values()
+                        if a.get("status") != "covered" and a.get("type") not in _COVERAGE_DYNAMIC_TYPES
+                    ]
+                uncovered_all.sort(key=lambda a: (
+                    0 if a.get("status") == "in_progress" else 1,
+                    str(a.get("asset") or ""),
+                ))
+                coverage_frontier = [{
+                    "asset": a.get("asset"), "type": a.get("type"), "status": a.get("status"),
+                    "checks": _clip_text(a.get("checks") or "", 120),
+                    "note": _clip_text(a.get("note") or "", 140),
+                } for a in uncovered_all[:12]]
+            except Exception:
+                coverage_frontier = []
+            try:
+                technique_stats = self.db.technique_summary(run_id, tid)
+            except Exception:
+                technique_stats = {}
             return {
+                "coverageFrontier": coverage_frontier,
+                "techniqueSummary": technique_stats,
                 "summary": {
                     "observations": len(obs_all), "hypotheses": len(hyps_all),
                     "openHypotheses": len(active),
@@ -5706,6 +6123,29 @@ class RunEngine:
                     event_type,
                 )
                 results["experiments"].append(exp)
+                # Completed/inconclusive experiments feed the technique ledger (declared class/endpoint/params).
+                if (str(exp.get("status") or "") in ("completed", "inconclusive")
+                        and str(exp.get("technique") or "").strip()):
+                    try:
+                        params = exp.get("parameters") or []
+                        ev_ids = exp.get("evidenceActionIds") or []
+                        ev_id = None
+                        if isinstance(ev_ids, list) and ev_ids:
+                            try:
+                                ev_id = int(ev_ids[0])
+                            except (TypeError, ValueError):
+                                ev_id = None
+                        self.db.add_technique_test(
+                            run_id=run_id, target_id=tid, agent_id=agent["id"],
+                            endpoint=str(exp.get("endpoint") or ""),
+                            parameter=", ".join(str(x) for x in params)[:300],
+                            technique=str(exp.get("technique") or "")[:80],
+                            payload=_clip_text(exp.get("test") or exp.get("title") or "", 500),
+                            outcome=str(exp.get("verdict") or exp.get("status") or "")[:200],
+                            evidence_action_id=ev_id, source="experiment", dedupe=True,
+                        )
+                    except Exception:
+                        pass
                 # Verdict updates the linked hypothesis so the portfolio reflects the evidence.
                 verdict = str(exp.get("verdict") or "").strip().lower()
                 if verdict in ("supports", "refutes") and exp.get("hypothesisId"):
@@ -7382,6 +7822,35 @@ class RunEngine:
                                 + (f"\nerror: {err_text}" if err_text else "")
                             ),
                         )
+                        tech_hits = _detect_techniques(command)
+                        if tech_hits:
+                            endpoint_guess = _guess_endpoint_from_command(command)
+                            payloads_by_tech = _detect_technique_payloads(command)
+                            outcome_txt = (f"exit {exit_code}" if exit_code is not None
+                                           else ("stopped" if stopped else "error"))
+                            recorded_techs: list[str] = []
+                            for tech in tech_hits:
+                                try:
+                                    self.db.add_technique_test(
+                                        run_id=run_id, target_id=tid, agent_id=agent["id"],
+                                        endpoint=endpoint_guess, parameter="", technique=tech,
+                                        payload=payloads_by_tech.get(tech) or _clip_text(command, 240),
+                                        outcome=outcome_txt, evidence_action_id=act_id,
+                                        source="auto", dedupe=True,
+                                    )
+                                    recorded_techs.append(tech)
+                                except Exception:
+                                    continue
+                            if recorded_techs:
+                                self._event(
+                                    run_id, tid, None, "technique.detected",
+                                    (f"[{agent['name']}] payload technique(s) {', '.join(recorded_techs)} on "
+                                     f"{endpoint_guess or 'command'}")[:900],
+                                    {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                                     "step": step_no, "techniques": recorded_techs,
+                                     "endpoint": endpoint_guess, "actionId": act_id,
+                                     "excerpts": {k: payloads_by_tech.get(k, "") for k in recorded_techs}},
+                                )
                         if not stopped:
                             self._event(
                                 run_id, tid, None, "sandbox.exec",
@@ -8001,6 +8470,9 @@ class RunEngine:
 
         # ------------------------------------------------------------ agent team (MCP + execution sandbox)
         try:
+            if bool(getattr(engine_cfg, "coverageTriage", True)):
+                threading.Thread(target=coverage_triage_loop, name=f"coverage-triage-{run_id[-6:]}",
+                                 daemon=True).start()
             root, _ = create_agent_record(
                 None,
                 {"name": "orchestrator", "role": "orchestrator",

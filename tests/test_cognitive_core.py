@@ -15,10 +15,14 @@ from app.engine import (
     COGNITIVE_CORE_GUIDE,
     RunEngine,
     _agent_prompt,
+    _detect_technique_payloads,
+    _detect_techniques,
+    _guess_endpoint_from_command,
     _normalize_cognitive_experiments,
     _normalize_cognitive_hypotheses,
     _normalize_cognitive_observations,
     _normalize_plan_review,
+    _triage_coverage_asset,
     _validate_agent_final,
     _validate_agent_step,
 )
@@ -281,6 +285,64 @@ def test_llm_empty_response_is_retried(tmp_path, monkeypatch):
     assert calls["n"] == 3
 
 
+def test_technique_detection_and_ledger(tmp_path):
+    cmd = (
+        "curl -s 'https://api.example.test/v1/orders?id=1 OR 1=1' "
+        "-H 'X-Test: {{7*7}}' ; echo <script>alert(1)</script> "
+        "python3 -c 'import sqlalchemy'\n# $(id) ; union select 1,2 --"
+    )
+    labels = _detect_techniques(cmd)
+    assert "sql-tautology" in labels
+    assert "sql-union" in labels
+    assert "ssti" in labels and "xss" in labels and "command-injection" in labels
+    payloads = _detect_technique_payloads(cmd)
+    assert "OR 1=1" in payloads["sql-tautology"]
+    assert _guess_endpoint_from_command("curl -s https://api.example.test/v1/orders?id=1") == "api.example.test/v1/orders"
+    assert _detect_techniques("curl https://api.example.test/products?page=2") == []
+
+    db = Database(tmp_path / "redteam.db")
+    db.create_run("run-tech", goal="goal", target_ids=["t1"])
+    first = db.add_technique_test(
+        run_id="run-tech", target_id="t1", agent_id="a1", endpoint="api.example.test/v1/orders",
+        parameter="id", technique="sql-tautology", payload="OR 1=1", outcome="supports",
+        evidence_action_id=7, source="experiment", dedupe=True,
+    )
+    dup = db.add_technique_test(
+        run_id="run-tech", target_id="t1", agent_id="a1", endpoint="api.example.test/v1/orders",
+        parameter="id", technique="sql-tautology", payload="OR 1=1", outcome="supports",
+        evidence_action_id=7, source="experiment", dedupe=True,
+    )
+    assert first and dup and first["id"] == dup["id"]
+    db.add_technique_test(
+        run_id="run-tech", target_id="t1", agent_id="a1", endpoint="api.example.test/v1/orders",
+        technique="sql-tautology", payload="OR 1=1", outcome="exit 0", evidence_action_id=8,
+        source="auto", dedupe=True,
+    )
+    db.add_technique_test(
+        run_id="run-tech", target_id="t1", agent_id="a1", technique="xss", payload="<script>",
+        outcome="exit 0", source="auto",
+    )
+    summary = db.technique_summary("run-tech", "t1")
+    assert summary["total"] == 3
+    assert summary["byTechnique"]["sql-tautology"]["count"] == 2
+    assert summary["byTechnique"]["sql-tautology"]["fromExperiments"] == 1
+    assert summary["byTechnique"]["xss"]["count"] == 1
+    assert summary["distinctEndpoints"] == 1
+    rows = db.list_technique_tests(run_id="run-tech", technique="xss")
+    assert len(rows) == 1 and rows[0]["technique"] == "xss"
+
+    obs = _triage_coverage_asset("definitely-not-real-xyz.invalid", "subdomain")
+    assert obs["status"] == "gap" and "DNS" in obs["checks"]
+
+
+def test_triage_coverage_asset_live_and_closed(lab_server):
+    live = _triage_coverage_asset(lab_server.url + "/", "host")
+    assert live["status"] == "in_progress", live
+    assert "HTTP 200" in live["checks"], live
+    closed = _triage_coverage_asset("http://127.0.0.1:9/", "host")
+    assert closed["status"] == "gap", closed
+
+
 def test_cognitive_core_end_to_end_fake_llm(lab_server, make_app, fake_llm):
     from test_run import add_target, run_and_wait, run_events
 
@@ -307,6 +369,8 @@ def test_cognitive_core_end_to_end_fake_llm(lab_server, make_app, fake_llm):
     exp = db.list_cognitive_experiments(run_id=run_id)[0]
     assert exp["verdict"] == "supports" and exp["status"] == "completed"
     assert exp["expectedIfTrue"] and exp["expectedIfFalse"]
+    technique_summary = db.technique_summary(run_id)
+    assert technique_summary["byTechnique"].get("authz-object-swap", {}).get("count", 0) >= 1
     events = run_events(client, run_id)
     types = {e["type"] for e in events}
     for needed in ("observation.recorded", "hypothesis.created", "hypothesis.updated",
@@ -318,8 +382,58 @@ def test_cognitive_core_end_to_end_fake_llm(lab_server, make_app, fake_llm):
     assert payload["summary"]["supportedHypotheses"] == 1
     assert len(payload["observations"]) >= 1 and len(payload["hypotheses"]) == 2
     assert len(payload["experiments"]) == 1 and len(payload["planReviews"]) >= 1
+    assert payload["techniques"]["byTechnique"].get("authz-object-swap", {}).get("count", 0) >= 1
+    assert len(payload["techniqueTests"]) >= 1
     target_summary = (run.get("targets") or [{}])[0].get("summary") or {}
     assert target_summary.get("cognitive", {}).get("hypotheses") == 2
+    quality = target_summary.get("qualityReview") or {}
+    assert quality.get("status") == "completed"
+    assert isinstance(quality.get("warnings"), list) and quality["warnings"]
+    assert "quality.postrun" in tools
+    report = client.get(f"/api/runs/{run_id}/report", params={"format": "json"}).json()["report"]
+    assert "Post-run quality review" in report["markdown"]
+
+
+def test_report_detail_caps_and_quality_review():
+    from app.report import _coverage_tables
+
+    steps = [{
+        "agentName": "a", "agentId": "a1", "step": i, "spawnCount": 0, "mcpCount": 0,
+        "sandboxCount": 1, "findingCount": 0, "done": False, "ok": True, "error": None,
+        "durationMs": 1, "thinking": "t",
+    } for i in range(150)]
+    sandbox = [{
+        "agentName": "a", "agentId": "a1", "command": f"echo step-{i}", "exitCode": 0,
+        "ok": True, "durationMs": 2, "stdout": f"out-{i}", "timedOut": False, "stopped": False,
+    } for i in range(140)]
+    data = {
+        "config": None,
+        "target_facts": [{
+            "id": "t1", "status": "stopped",
+            "summary": {"mcpCallCount": 1, "sandboxCommandCount": 140},
+            "findings": 0, "newFindings": 0, "graphNodes": 3, "graphEdges": 2,
+            "durationMs": 1000, "error": "stopped by operator",
+            "coverage": {"percent": 10.0, "complete": False, "scopeRoot": "example.test",
+                         "assetsCovered": 1, "assetsTotal": 10, "gapCount": 2},
+            "qualityReview": {
+                "status": "stopped", "coveragePercent": 10.0, "assetsCovered": 1, "assetsTotal": 10,
+                "uncoveredLiveCount": 3, "untriagedDiscoveredCount": 4, "gapCount": 2,
+                "leads": {"open": 1, "exploring": 1, "parked": 1}, "techniqueTests": 2,
+                "uncoveredLive": ["a.example.test"], "untriagedDiscovered": ["b.example.test"],
+                "warnings": ["Coverage incomplete at 10.0%", "No recorded tests for tracked payload classes: xss"],
+            },
+        }],
+        "agents": [], "steps": steps, "mcp_calls": [], "sandbox_calls": sandbox,
+        "coverage_reviews": [],
+    }
+    md = _coverage_tables(data)
+    assert "Post-run quality review" in md
+    assert "Coverage incomplete at 10.0%" in md
+    assert "a.example.test" in md and "b.example.test" in md
+    assert "Showing the most recent 120 of 150 recorded" in md
+    assert "Showing the most recent 120 of 140 recorded" in md
+    assert "| 149 | 0 | 0 | 1 |" in md and "| a | 0 | 0 | 0 | 1 |" not in md
+    assert "echo step-139" in md and "echo step-0" not in md
 
 
 def test_api_cognitive_endpoint(tmp_path):
@@ -340,6 +454,9 @@ def test_api_cognitive_endpoint(tmp_path):
         hypothesis_id=hyp["id"], title="E1", test="t")
     db.save_cognitive_plan_review(run_id="run-api", target_id="t1", agent_id="a1",
                                   agent_name="hunter", step=1, summary="plan")
+    db.add_technique_test(run_id="run-api", target_id="t1", agent_id="a1",
+                          endpoint="x.test/api", parameter="id", technique="sql-tautology",
+                          payload="OR 1=1", outcome="supports", source="experiment")
     app = create_app(cfg)
     client = TestClient(app)
     resp = client.get("/api/runs/run-api/cognitive")
@@ -349,6 +466,9 @@ def test_api_cognitive_endpoint(tmp_path):
     assert len(data["observations"]) == 1 and data["observations"][0]["id"] == obs["id"]
     assert len(data["hypotheses"]) == 1 and len(data["experiments"]) == 1
     assert len(data["planReviews"]) == 1
+    assert data["techniques"]["byTechnique"]["sql-tautology"]["count"] == 1
+    assert len(data["techniqueTests"]) == 1
     trace = client.get("/api/runs/run-api/trace")
     assert trace.status_code == 200
     assert trace.json()["cognitive"]["experiments"] == 1
+    assert trace.json()["cognitive"]["techniqueTests"] == 1

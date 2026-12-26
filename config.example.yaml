@@ -76,6 +76,7 @@ engine:
   planEverySteps: 5           # Cognitive Core: ask every N agent steps (+step 1) for a planReview; 0 disables
   childTokenBudget: 2500000   # per-subagent LLM token budget; warning at 80%, agent parked at 100%; 0 disables
   rootTokenBudget: 4000000    # per-orchestrator LLM token budget; 0 disables
+  coverageTriage: true        # auto-triage discovered host-like assets (DNS + short HTTP/HTTPS liveness probe)
   coverageReview: true        # independent LLM strategy/quality review + hypothesis attack waves
   maxCoverageRounds: 0        # 0 = unlimited hypothesis attack waves; 0..1000; a finite cap completes with a warning
   maxGapAgentsPerRound: 0     # deprecated compatibility field; ignored (no dedicated gap agents)

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   AlertTriangle,
+  Brain,
   CheckCircle2,
   ChevronRight,
   Cpu,
@@ -27,6 +28,7 @@ import { REDTEAM_BASE, rt, rtPatch, rtPost } from "./redteam";
 import { useTheme } from "./theme";
 import { ScopeGraph } from "./redteam/ScopeGraph";
 import { RunsPage } from "./redteam/Runs";
+import { ResearchPage } from "./redteam/Research";
 import { AskPage } from "./redteam/RunAsk";
 import { ActivityLog } from "./redteam/ActivityLog";
 import { RedTeamSettings } from "./redteam/RedTeamSettings";
@@ -102,7 +104,7 @@ function sevRank(s: string) {
   return i === -1 ? SEV_ORDER.length : i;
 }
 
-type View = "overview" | "runs" | "ask" | "graph" | "activity" | "settings";
+type View = "overview" | "runs" | "research" | "ask" | "graph" | "activity" | "settings";
 
 /* ============================================================== component */
 export function RedTeam() {
@@ -644,6 +646,14 @@ export function RedTeam() {
         </button>
         <button
           type="button"
+          className={`pm-view-tab${view === "research" ? " active" : ""}`}
+          aria-pressed={view === "research"}
+          onClick={() => setView("research")}
+        >
+          <Brain size={14} aria-hidden="true" /> Research
+        </button>
+        <button
+          type="button"
           className={`pm-view-tab${view === "ask" ? " active" : ""}`}
           aria-pressed={view === "ask"}
           onClick={() => setView("ask")}
@@ -688,6 +698,7 @@ export function RedTeam() {
 
       {view === "graph" && <ScopeGraph targetId={targetId} onTargetChange={setTargetId} />}
       {view === "runs" && <RunsPage runId={runSel} setRunId={setRunSel} notify={notify} targetId={targetId} />}
+      {view === "research" && <ResearchPage runId={runSel} setRunId={setRunSel} targetId={targetId} />}
       {view === "ask" && (
         <AskPage
           initialRunId={runSel}
