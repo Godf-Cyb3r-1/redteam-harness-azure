@@ -2246,8 +2246,13 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def extract_scope_hosts(text: str, scope_root: str) -> list[str]:
-    """Extract in-scope hostnames from sandbox output for a scope root."""
+def extract_scope_hosts(text: str, scope_root: str, *,
+                        allow_subdomains: bool = False) -> list[str]:
+    """Extract in-scope hostnames from sandbox output for a scope root.
+
+    Non-wildcard targets are exact-host scoped: only ``scope_root`` itself is accepted.
+    Subdomains are accepted only for an explicit wildcard target (``*.example.com``).
+    """
     root = str(scope_root or "").strip().lower().rstrip(".")
     if not root:
         return []
@@ -2255,7 +2260,8 @@ def extract_scope_hosts(text: str, scope_root: str) -> list[str]:
     seen: set[str] = set()
     for match in _SCOPE_HOST_RE.finditer(str(text or "")):
         host = match.group(1).lower().rstrip(".")
-        if not (host == root or host.endswith("." + root)):
+        in_scope = host == root or (allow_subdomains and host.endswith("." + root))
+        if not in_scope:
             continue
         if host in seen:
             continue
@@ -2491,7 +2497,7 @@ class CoverageLedger:
         if self.target_kind in ("cidr", "ip_range", "ip"):
             self.scope_root = (raw_spec or host).lower()
         else:
-            self.scope_root = host[4:] if host.startswith("www.") else host
+            self.scope_root = host
         if self.target_kind == "wildcard":
             seed_asset = (raw_spec or (f"*.{host}" if host else "")).lower()
             seed_type = "scope"
@@ -2532,7 +2538,10 @@ class CoverageLedger:
                 return False
         if self.target_kind == "ip":
             return h == root
-        return h == root or h.endswith("." + root)
+        if self.target_kind == "wildcard":
+            return h == root or h.endswith("." + root)
+        # Web/API/domain targets are exact-host scoped unless entered as *.domain.
+        return h == root
 
     @property
     def covered_count(self) -> int:
@@ -3144,37 +3153,28 @@ _EVIDENCE_CLOSURE_GUIDE = (
 
 
 COGNITIVE_CORE_GUIDE = (
-    " COGNITIVE CORE (scientific loop — use the structured fields, do not just run tools): "
-    "(1) OBSERVATIONS: record meaningful behavior as observations[] — surface, summary, baseline vs "
-    "observed delta, deltaType, surprise (low/medium/high), evidenceActionIds. An observation is a "
-    "fact, not a conclusion. "
-    "(2) COMPETING HYPOTHESES: for every important observation record 2–3 plausible explanations in "
-    "hypotheses[] (action=create/update, observationId, title, explanation, impact, uncertainty, "
-    "testPlan, killCriteria, confidence, evidence, status open/testing/supported/refuted/parked). "
-    "Single-track tunnel vision on one hypothesis is a failure mode; keep alternatives alive until "
-    "evidence separates them. Update or refute hypotheses when observations contradict them. "
-    "(3) EXPERIMENTS: in experiments[] first record action=plan with hypothesisId, test, "
-    "expectedIfTrue and expectedIfFalse BEFORE running it (what exact observation would discriminate "
-    "the hypotheses?), technique/endpoint/parameters. After running, record action=complete/update "
-    "with status, result, observed, verdict supports|refutes|inconclusive, evidenceActionIds. An "
-    "experiment without predicted outcomes or without observed verdict is incomplete. "
-    "(4) PLAN REVIEWS: whenever planReviewDue is true (and regularly otherwise) include planReview "
-    "with summary, decisions [{hypothesisId, decision: deepen|verify|park|kill|merge, reason}] and "
-    "ranked nextTests. Base the review on the portfolio, budget and coverage frontier in the payload: "
-    "reallocate attention away from low-yield lines, avoid repeating failed probes, prefer tests that "
-    "discriminate between hypotheses or cover high-value unprobed live surfaces, and park/kill lines "
-    "without evidence gain. "
-    "Use the leads board for user-facing hypotheses/candidates/verification; use observations/"
-    "hypotheses/experiments as the reasoning ledger behind them. "
-    "(5) TECHNIQUE & COVERAGE LEDGER: payload includes techniqueSummary (payload classes actually "
-    "recorded from sandbox commands and completed experiments: sql-tautology, sql-union, sql-time, "
-    "sql-stacked, sqlmap, nosql-operator, command-injection, ssti, xss, path-traversal, ssrf-metadata, "
-    "proxy-header, jwt-alg-none, race-parallel, or experiment-declared labels) and coverageFrontier "
-    "(uncovered live/discovered assets). If meaningful inputs/parameters exist but a relevant class "
-    "has zero recorded tests, plan an explicit experiment with technique/endpoint/parameters/expected "
-    "outcomes before parking a high-priority line. Prefer testing uncovered live assets in the "
-    "coverageFrontier over repeating dead/blocked ones. Budget warnings mean: finish the current "
-    "experiment, summarize/park, and do not start long new lines."
+    " COGNITIVE CORE (lightweight reasoning aids — the live attack chain comes first): "
+    "(1) NEVER delay a decisive test to fill forms. When you observe an anomaly/delta, immediately "
+    "probe/exploit the most promising consequence in the same or next step and keep following the "
+    "thread (tokens, IDs, sessions, roles, state, parameters, responses) until you demonstrate real "
+    "impact or hit a concrete blocker. Record the evidence and outcome; do not park a live testable "
+    "lead as a gap. "
+    "(2) OBSERVATIONS/HYPOTHESES/EXPERIMENTS are optional, short reasoning aids for ambiguous signals "
+    "or competing explanations: observations[] records baseline vs observed facts; hypotheses[] "
+    "records 2–3 plausible explanations only when the evidence is genuinely ambiguous; experiments[] "
+    "records predicted vs observed outcomes before/after a discriminating test. Do not create "
+    "boilerplate entries every step or duplicate the leads board. "
+    "(3) PLAN REVIEWS: when planReviewDue is true include a brief planReview (summary, decisions "
+    "[{hypothesisId, decision: deepen|verify|park|kill|merge, reason}], ranked nextTests) to reallocate "
+    "attention to the highest-impact live thread and drop low-yield lines. "
+    "(4) LEADS vs COGNITIVE LEDGER: leads remain the actionable hypothesis/candidate/verification board "
+    "for user-facing work; the cognitive ledger is supporting structure, not a second checklist. Only "
+    "park/kill a lead after a real attempt/blocker or evidence; high-priority live leads must be "
+    "tested, not written off. "
+    "(5) TECHNIQUE SUMMARY/coverageFrontier: if meaningful inputs/parameters exist but a relevant "
+    "payload class has zero recorded tests, run a decisive test with it; prefer uncovered live assets "
+    "over repeating dead/blocked ones. Budget warnings mean finish the current test, summarize/park "
+    "remaining work, and do not start new long branches."
 )
 
 
@@ -3219,6 +3219,20 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
     tool_turns = max_steps - 1
     system = _render_system(ROOT_AGENT_SYSTEM if is_root else CHILD_AGENT_SYSTEM,
                             engine_cfg, scope_root, sandbox_kind) + _EVIDENCE_CLOSURE_GUIDE + COGNITIVE_CORE_GUIDE
+    if target.kind == "wildcard":
+        system += (
+            f" SCOPE BOUNDARY: wildcard target — {scope_root} and its subdomains are in scope. "
+            "Stay within that suffix; do not test unrelated domains."
+        )
+    elif target.kind in ("ip", "cidr", "ip_range"):
+        system += f" SCOPE BOUNDARY: only addresses within {scope_root} are in scope."
+    else:
+        system += (
+            f" SCOPE BOUNDARY: exact-host target — only {scope_root} is in scope. Do NOT run "
+            "subdomain enumeration or test other hostnames/subdomains; if subdomain scope was "
+            "intended the operator must add an explicit wildcard target like *.domain.tld. "
+            "Focus depth on this host and its paths/APIs."
+        )
     if plan_review_due:
         system += (
             " PLAN REVIEW DUE THIS STEP: include a non-empty planReview object (summary, decisions "
@@ -5348,7 +5362,10 @@ class RunEngine:
                                   f"agent:{agent['name']}", changed, agent)
 
         def extract_and_record_hosts(agent: dict[str, Any], stdout_text: str) -> None:
-            hosts = extract_scope_hosts(stdout_text, ledger.scope_root)
+            hosts = extract_scope_hosts(
+                stdout_text, ledger.scope_root,
+                allow_subdomains=(ledger.target_kind == "wildcard"),
+            )
             if not hosts:
                 return
             with lock:
@@ -5930,6 +5947,25 @@ class RunEngine:
                                    "attempt/blocker before parking this lead.")
                             record_result(item, action, ok=False, lead=lead,
                                           label=f"{agent['name']} · park lead rejected",
+                                          result={"ok": False, "action": action, "leadId": lead["id"], "error": err},
+                                          event_type="lead.action.rejected",
+                                          message=f"[{agent['name']}] park lead rejected: {err}", error=err)
+                            continue
+                        has_concrete_test = bool(
+                            lead.get("attempts") or lead.get("blockers")
+                            or str(lead.get("evidence") or "").strip()
+                            or (isinstance(item.get("attempts"), list) and item.get("attempts"))
+                            or (isinstance(item.get("blockers"), list) and item.get("blockers"))
+                            or str(item.get("evidence") or "").strip()
+                            or str(item.get("blocker") or "").strip()
+                        )
+                        if (str(lead.get("priority") or "").lower() == "high"
+                                and not has_concrete_test):
+                            err = ("High-priority leads cannot be parked without a recorded concrete attempt, "
+                                   "blocker or evidence: test the live hypothesis first, or record why it is "
+                                   "blocked.")
+                            record_result(item, action, ok=False, lead=lead,
+                                          label=f"{agent['name']} · park high-priority lead rejected",
                                           result={"ok": False, "action": action, "leadId": lead["id"], "error": err},
                                           event_type="lead.action.rejected",
                                           message=f"[{agent['name']}] park lead rejected: {err}", error=err)

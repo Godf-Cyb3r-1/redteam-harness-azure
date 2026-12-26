@@ -804,6 +804,7 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
         out["leads"] = [{
             "action": "park", "id": lead_id,
             "note": "Refuted: recorded probes found no supporting capability or impact.",
+            "evidence": "Refuted: recorded probes found no supporting capability or impact.",
         }]
         out.update({"done": True, "summary": "Lead resolved with a recorded reason; run complete."})
         return out

@@ -40,7 +40,7 @@ const TARGET_KINDS: Array<{ value: string; label: string }> = [
   { value: "auto", label: "Auto-detect from value" },
   { value: "web", label: "Web application (http/https URL)" },
   { value: "api", label: "API service (http/https URL)" },
-  { value: "domain", label: "Domain / hostname" },
+  { value: "domain", label: "Exact host / domain (no subdomains)" },
   { value: "wildcard", label: "Wildcard domain (*.example.com)" },
   { value: "ip", label: "Single IP address" },
   { value: "cidr", label: "CIDR / IP network (10.0.0.0/24)" },
@@ -538,7 +538,7 @@ export function RedTeamSettings({ notify }: Props) {
         title="Targets"
         description={
           <>
-            Web/API URLs, domains, wildcard domains, IP addresses, CIDR networks and IP ranges · Phase {cfg.phase}: {cfg.phaseName || "Agentic Red Team"}.
+            Web/API URLs, exact host/domains, wildcard domains (*.example.com includes subdomains), IP addresses, CIDR networks and IP ranges · Phase {cfg.phase}: {cfg.phaseName || "Agentic Red Team"}.
             Every target added here is treated as authorised under an always-signed Statement of Work (auto-applied) —
             no authorisation flag or reference is required, and runs are never rejected for authorisation or scope
             reasons.

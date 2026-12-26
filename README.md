@@ -405,9 +405,11 @@ current)**, click **Save LLM**, then **Test connection** (or curl
 `POST /api/config/llm/test`, or set `REDTEAM_LLM_API_KEY`). The key is write-only and
 stored only in `secrets/llm.key` with mode 600.
 
-Targets support mixed kinds: web/API URLs (`http://`/`https://`), bare domains,
-wildcard domains (`*.example.com`), single IPs, CIDR networks (`10.0.0.0/24`) and
-IP ranges (`192.168.1.10-192.168.1.50`). In **Settings → Targets** you can add one
+Targets support mixed kinds: web/API URLs (`http://`/`https://`), exact host/domain
+values (e.g. `www.example.com` or `example.com`), explicit wildcard domains
+(`*.example.com`, the only kind that includes subdomains), single IPs, CIDR networks
+(`10.0.0.0/24`) and IP ranges (`192.168.1.10-192.168.1.50`). Exact-host targets do not
+enumerate or probe subdomains; add `*.example.com` when subdomain scope is intended. In **Settings → Targets** you can add one
 target (with optional auto-generated ID and auto-detected kind) or use **Add multiple /
 ranges** to paste many mixed targets one per line; `POST /api/config/targets` also
 accepts `{"targets": [...]}` for atomic batch creation with optional shared

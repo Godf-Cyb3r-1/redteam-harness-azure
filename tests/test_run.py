@@ -1801,46 +1801,53 @@ def test_coverage_review_disabled_skips_gate(lab_server, make_app, fake_llm):
 def test_coverage_ledger_scope_extraction_and_merge_rules():
     from app.engine import CoverageLedger, extract_scope_hosts
 
-    ledger = CoverageLedger("www.Example.com")
-    assert ledger.scope_root == "example.com"
-    assert list(ledger.assets) == ["www.example.com"]
+    exact = CoverageLedger("www.Example.com")
+    assert exact.scope_root == "www.example.com"
+    assert list(exact.assets) == ["www.example.com"]
+    assert exact.in_scope("www.example.com")
+    assert not exact.in_scope("example.com") and not exact.in_scope("api.example.com")
     hosts = extract_scope_hosts(
-        "api.example.com www.example.com example.com evil.test sub.other.org", "example.com")
-    assert hosts == ["api.example.com", "www.example.com", "example.com"]
-    changed = ledger.add_extracted(hosts, source="sandbox:test")
-    assert {(a["asset"], a["type"], a["status"]) for a in changed} == {
-        ("api.example.com", "subdomain", "discovered"),
-        ("example.com", "host", "discovered"),
-    }
-    assert ledger.percent == 0.0 and ledger.complete is False
-
-    # Agent coverage declarations are non-authoritative: gap is sticky, covered never regresses.
-    ledger.merge([{"asset": "example.com", "type": "host", "status": "gap"}], source="agent:a")
-    assert ledger.assets["example.com"]["status"] == "gap"
-    changed = ledger.merge([{"asset": "example.com", "type": "host", "status": "covered"}],
-                           source="agent:b")
-    assert changed == [] and ledger.assets["example.com"]["status"] == "gap"
-    ledger.merge([{"asset": "api.example.com", "type": "subdomain", "status": "covered"}],
-                 source="agent:a")
-    ledger.merge([{"asset": "api.example.com", "type": "subdomain", "status": "discovered"}],
-                 source="agent:b")
-    assert ledger.assets["api.example.com"]["status"] == "covered"
-
-    # The authoritative evaluator can add assets and clear gaps.
-    ledger.merge([
-        {"asset": "example.com", "type": "host", "status": "covered", "checks": "HTTP probe"},
-        {"asset": "www.example.com", "type": "subdomain", "status": "covered"},
-    ], source="coverage-evaluator", authoritative=True)
-    assert ledger.assets["example.com"]["status"] == "covered"
-    assert ledger.assets["example.com"]["source"] == "coverage-evaluator"
-    assert ledger.percent == 100.0 and ledger.complete is True
-    gaps = ledger.reconcile_gaps([])
-    assert gaps == []
+        "api.example.com www.example.com example.com evil.test sub.other.org", "www.example.com")
+    assert hosts == ["www.example.com"]
+    assert exact.add_extracted(hosts, source="sandbox:test") == []
 
     wild = CoverageLedger("example.com", target_spec="*.example.com", target_kind="wildcard")
     assert wild.scope_root == "example.com"
     assert wild.assets["*.example.com"]["type"] == "scope"
     assert wild.in_scope("api.example.com") and not wild.in_scope("evil.test")
+    hosts = extract_scope_hosts(
+        "api.example.com www.example.com example.com evil.test sub.other.org",
+        "example.com", allow_subdomains=True)
+    assert hosts == ["api.example.com", "www.example.com", "example.com"]
+
+    ledger = exact
+    assert ledger.percent == 0.0 and ledger.complete is False
+    # Agent coverage declarations are non-authoritative: gap is sticky, covered never regresses.
+    ledger.merge([{"asset": "www.example.com", "type": "host", "status": "gap"}], source="agent:a")
+    assert ledger.assets["www.example.com"]["status"] == "gap"
+    changed = ledger.merge([{"asset": "www.example.com", "type": "host", "status": "covered"}],
+                           source="agent:b")
+    assert changed == [] and ledger.assets["www.example.com"]["status"] == "gap"
+    ledger.merge([{"asset": "www.example.com", "type": "host", "status": "discovered"}], source="agent:b")
+    assert ledger.assets["www.example.com"]["status"] == "gap"
+
+    # The authoritative evaluator can clear gaps.
+    ledger.merge([
+        {"asset": "www.example.com", "type": "host", "status": "covered", "checks": "HTTP probe"},
+    ], source="coverage-evaluator", authoritative=True)
+    assert ledger.assets["www.example.com"]["status"] == "covered"
+    assert ledger.assets["www.example.com"]["source"] == "coverage-evaluator"
+    assert ledger.percent == 100.0 and ledger.complete is True
+    gaps = ledger.reconcile_gaps([])
+    assert gaps == []
+
+    # Wildcard ledger accepts subdomain discovery and type-classifies them.
+    changed = wild.add_extracted(hosts, source="sandbox:test")
+    assert {(a["asset"], a["type"], a["status"]) for a in changed} == {
+        ("api.example.com", "subdomain", "discovered"),
+        ("www.example.com", "subdomain", "discovered"),
+        ("example.com", "host", "discovered"),
+    }
 
     cidr = CoverageLedger("10.0.0.0/24", target_spec="10.0.0.0/24", target_kind="cidr")
     assert cidr.scope_root == "10.0.0.0/24"
