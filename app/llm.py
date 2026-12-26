@@ -48,6 +48,15 @@ def _is_openrouter_base_url(url: str) -> bool:
     return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
+def _is_opencode_go_base_url(url: str) -> bool:
+    try:
+        parts = urlsplit(str(url or ""))
+        host = (parts.hostname or "").lower()
+        return host == "opencode.ai" and "/zen/go" in (parts.path or "")
+    except Exception:
+        return False
+
+
 def _openai_reasoning_effort(base_url: str, configured: str | None = "auto") -> str | None:
     """Return reasoning_effort to send for an OpenAI-compatible endpoint (None = omit)."""
     value = str(configured or "auto").strip().lower() or "auto"
@@ -55,8 +64,14 @@ def _openai_reasoning_effort(base_url: str, configured: str | None = "auto") -> 
         return None if value == "omit" else value
     if _is_google_gemini_base_url(base_url):
         return "low"
+    if _is_opencode_go_base_url(base_url):
+        # OpenCode Go reasoning models (e.g. deepseek-v4.1-flash) otherwise default to a
+        # very large hidden reasoning budget that consumes max_tokens, returning empty/truncated
+        # content and retrying slowly. "none" is supported by the endpoint and keeps the visible
+        # JSON answer (which already carries thought/planReview fields) within budget.
+        return "none"
     # Omitting the field lets the provider/model use its native default reasoning budget
-    # instead of suppressing reasoning with "none".
+    # instead of guessing a value the endpoint may reject.
     return None
 
 

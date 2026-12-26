@@ -1325,9 +1325,9 @@ export function RedTeamSettings({ notify }: Props) {
               className="pp-select"
               value={llmForm.reasoningEffort || "auto"}
               onChange={(e) => setLlmField({ reasoningEffort: e.target.value })}
-              title="Auto omits the field for OpenRouter, sends low for Gemini, and none for other OpenAI-compatible endpoints."
+              title="Auto sends low for Gemini, none for OpenCode Go (prevents hidden reasoning from exhausting the token budget), and omits the field for other endpoints."
             >
-              <option value="auto">Auto — recommended (OpenRouter omit · Gemini low · others none)</option>
+              <option value="auto">Auto — recommended (Gemini low · OpenCode Go none · others omit)</option>
               <option value="omit">Omit field — provider/model default</option>
               <option value="none">none</option>
               <option value="minimal">minimal</option>

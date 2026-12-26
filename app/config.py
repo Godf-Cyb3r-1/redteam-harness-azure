@@ -504,9 +504,10 @@ class LLMConfig(BaseModel):
     reasoningEffort: str = Field(
         default="auto",
         description=(
-            "OpenAI-compatible reasoning_effort control: auto (low for Google Gemini, "
-            "omitted otherwise so the provider/model uses its native default reasoning), "
-            "omit (send no reasoning_effort field), none, minimal, low, medium or high."
+            "OpenAI-compatible reasoning_effort control: auto (low for Google Gemini, none for "
+            "OpenCode Go so hidden reasoning does not exhaust the output budget, omitted otherwise "
+            "so the provider/model uses its native default), omit (send no reasoning_effort field), "
+            "none, minimal, low, medium or high."
         ),
     )
 

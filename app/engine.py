@@ -3036,7 +3036,11 @@ ROOT_AGENT_SYSTEM = (
     "coverage of dead/blocked assets never blocks completion. Before done=true: resolve or park every "
     "open/candidate lead, have independent verification for candidates, close all direct subagents, and "
     "ensure recorded findings/leads/graph reflect the real evidence. Read skills.preloaded and "
-    "inspect knowledgeGraph.snapshot before planning. Every step must write a fresh thought: state "
+    "inspect knowledgeGraph.snapshot before planning. PACE & BATCHING: batch independent probes into "
+    "one step (multiple sandbox/mcp entries or one script) instead of one micro-probe per step; after "
+    "the first 2–3 orientation steps, every step should run a concrete hypothesis test (auth/identity/"
+    "object swap, parameter/body tampering, state change, etc.) on live surfaces rather than more "
+    "passive mapping, JS reading or status sweeps. Every step must write a fresh thought: state "
     "what the latest observation changed and the next concrete test. Return only one JSON object "
     "matching the schema."
 )
@@ -3072,8 +3076,11 @@ CHILD_AGENT_SYSTEM = (
     "techniques attempted, new hypotheses/leads, and the single best next test (or why none remains). "
     "Your done=true marks task completion, not verified closure: your parent verifies and closes you, so "
     "never spawn a replacement for your own purpose. Read skills.preloaded and inspect "
-    "knowledgeGraph.snapshot before planning. Every step must write a fresh thought: what changed "
-    "and the next concrete test. Return only one JSON object matching the schema."
+    "knowledgeGraph.snapshot before planning. PACE & BATCHING: batch independent probes into one "
+    "step (multiple sandbox/mcp entries or one script); after the first 2–3 orientation steps, run "
+    "concrete hypothesis tests on live inputs/objects/auth boundaries every step instead of more "
+    "passive mapping, JS reading or status sweeps. Every step must write a fresh thought: what "
+    "changed and the next concrete test. Return only one JSON object matching the schema."
 )
 
 STRATEGY_REVIEW_SYSTEM = (

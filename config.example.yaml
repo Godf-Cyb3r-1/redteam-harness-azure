@@ -38,7 +38,7 @@ llm:
   timeoutSeconds: 120.0               # per LLM request, 5..600 seconds
   maxRetries: 4                       # 0..5 retries on timeout / network / 429 / 5xx
   retryBackoffSeconds: 1.0            # 0..30 base exponential retry delay; doubles each retry, 60s cap; Retry-After honored as minimum
-  reasoningEffort: auto               # auto (Gemini low · all others omit reasoning_effort so provider/model default reasoning applies) | omit | none | minimal | low | medium | high
+  reasoningEffort: auto               # auto (Gemini low · OpenCode Go none so hidden reasoning cannot exhaust output budget · other endpoints omit) | omit | none | minimal | low | medium | high
 
 # Agent engine limits, authorization policy and intelligence-first adaptive mission.
 # There is no fixed stage flow, static vulnerability checklist or hunting rule: agents

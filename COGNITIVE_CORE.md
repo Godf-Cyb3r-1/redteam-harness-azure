@@ -83,6 +83,17 @@ DNS resolution plus a short unverified HTTPS/HTTP GET with a bounded timeout.
   most recent rows with an explicit "showing N of M" note. Totals elsewhere remain exact.
   (The previous virohan report was ~1 MB, almost entirely the per-command row tables.)
 
+## LLM reasoning budget and pace
+
+OpenCode Go reasoning models (e.g. `deepseek-v4.1-flash`) default to a large hidden reasoning
+budget that counts against `max_tokens`. In the 2026-12-26 masterclass run, 33 of 72 agent LLM
+calls spent all 10,000 completion tokens on reasoning (`reasoning_tokens=10002`), returned
+empty/truncated content and retried — producing 60–440s steps. `reasoningEffort: auto` now sends
+`reasoning_effort: none` for the OpenCode Go endpoint (Gemini keeps `low`; other endpoints keep
+omitting the field). Explicit settings (`omit`, `none`, `minimal`, `low`, `medium`, `high`) are
+still honoured. The agent system prompts also ask agents to batch independent probes per step and
+move from orientation to concrete hypothesis tests after the first 2–3 steps.
+
 ## Stop responsiveness
 
 `POST /api/runs/{id}/stop` sets both the DB `stop_requested` flag and the in-memory

@@ -232,7 +232,8 @@ def test_google_gemini_openai_compat_endpoint_detection():
     assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "low") == "low"
     assert _openai_reasoning_effort("https://openrouter.ai/api/v1", "none") == "none"
     assert _openai_reasoning_effort("https://generativelanguage.googleapis.com/v1beta/openai", "auto") == "low"
-    assert _openai_reasoning_effort("https://opencode.ai/zen/go/v1", "auto") is None
+    assert _openai_reasoning_effort("https://opencode.ai/zen/go/v1", "auto") == "none"
+    assert _openai_reasoning_effort("https://opencode.ai/zen/go/v1", "omit") is None
     assert _openai_reasoning_effort("https://opencode.ai/zen/go/v1", "high") == "high"
     assert _openai_reasoning_effort("http://127.0.0.1:9000/v1", "auto") is None
 
