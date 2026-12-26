@@ -73,7 +73,7 @@ engine:
   maxParallelAgents: 8        # 1..256 agents running concurrently per target (subagent batches)
   maxDepth: 0                 # 0 = unlimited subagent depth (every agent may delegate); up to 1000
   maxSandboxSeconds: 3600     # 1..86400 max timeoutSeconds an agent may request per sandbox command
-  planEverySteps: 5           # Cognitive Core: ask every N agent steps (+step 1) for a planReview; 0 disables
+  planEverySteps: 0           # optional planReview cadence every N steps; 0 = off (recommended for efficiency)
   childTokenBudget: 2500000   # per-subagent LLM token budget; warning at 80%, agent parked at 100%; 0 disables
   rootTokenBudget: 4000000    # per-orchestrator LLM token budget; 0 disables
   coverageTriage: true        # auto-triage discovered host-like assets (DNS + short HTTP/HTTPS liveness probe)

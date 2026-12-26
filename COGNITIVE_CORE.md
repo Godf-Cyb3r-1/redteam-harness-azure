@@ -22,7 +22,7 @@ Every agent prompt includes:
   experiment → verdict → plan review; no tunnel vision on one hypothesis).
 - `cognitive` payload: counts, latest observations, active hypotheses, pending/recent experiments,
   last plan review.
-- `planReviewDue` true on step 1 and every `engine.planEverySteps` steps (default 5); pending
+- `planReviewDue` true only when `engine.planEverySteps` > 0 (default 0 = off); pending
   plan review repeats until provided.
 - `budget` payload and roster `tokensUsed`/`tokenBudget`; warning at 80% of budget.
 - `coverageFrontier` (uncovered live/discovered non-dynamic coverage assets, most actionable first)
@@ -126,7 +126,7 @@ verdict), observations, plan reviews, and the payload/technique ledger. It calls
 ## Config fields (`engine`)
 
 ```yaml
-planEverySteps: 5          # 0 disables plan review cadence
+planEverySteps: 0          # optional cadence; 0 default disables plan review tax
 childTokenBudget: 2500000  # 0 disables per-subagent cap
 rootTokenBudget: 4000000   # 0 disables per-orchestrator cap
 coverageTriage: true       # auto-triage discovered host-like assets in the background

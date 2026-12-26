@@ -648,10 +648,10 @@ class EngineConfig(BaseModel):
         description="Maximum timeoutSeconds an agent may request for a single sandbox command.",
     )
     planEverySteps: int = Field(
-        default=5, ge=0, le=1000,
+        default=0, ge=0, le=1000,
         description=(
-            "Cognitive Core planning cadence: every N agent steps (and on step 1) the agent is asked "
-            "to return a planReview (portfolio decisions + next discriminating experiments). 0 disables."
+            "Optional cognitive planReview cadence: every N agent steps (0 disables by default to avoid "
+            "per-step bookkeeping overhead; set >0 to force a planReview every N steps)."
         ),
     )
     childTokenBudget: int = Field(
