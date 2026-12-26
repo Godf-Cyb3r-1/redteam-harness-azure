@@ -27,7 +27,7 @@ from app.engine import (
     _validate_agent_step,
 )
 from app.kg import KnowledgeGraph
-from app.llm import LLMClient, LLMOutputError
+from app.llm import LLMCancelled, LLMClient, LLMOutputError
 
 
 def _make_cfg(tmp_path):
@@ -283,6 +283,78 @@ def test_llm_empty_response_is_retried(tmp_path, monkeypatch):
                               schema_name="probe", max_tokens=100)
     assert result.data == {"thought": "ok"}
     assert calls["n"] == 3
+
+
+def test_llm_chat_json_cancel_returns_promptly(tmp_path, monkeypatch):
+    import threading
+    from app.llm import LLMCancelled as _Cancelled
+
+    cfg = _make_cfg(tmp_path)
+    client = LLMClient(cfg)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_call(**kwargs):
+        started.set()
+        release.wait(5.0)
+        return {"ok": True}, {}
+
+    monkeypatch.setattr(client, "_ready", lambda: None)
+    monkeypatch.setattr(client, "_call_openai", slow_call)
+    cancel = threading.Event()
+
+    def trigger():
+        started.wait(1.0)
+        time.sleep(0.05)
+        cancel.set()
+
+    threading.Thread(target=trigger, daemon=True).start()
+    t0 = time.monotonic()
+    with pytest.raises(_Cancelled):
+        client.chat_json(system="s", user="u", schema={"type": "object"},
+                         schema_name="probe", cancel=cancel.is_set)
+    assert time.monotonic() - t0 < 2.0
+    release.set()
+
+    already = threading.Event()
+    already.set()
+    with pytest.raises(_Cancelled):
+        client.chat_json(system="s", user="u", schema={"type": "object"}, cancel=already.is_set)
+
+
+def test_generate_report_skips_llm_on_stop_and_cancel(tmp_path, monkeypatch):
+    import app.report as report_mod
+    from app.report import generate_report
+
+    cfg = _make_cfg(tmp_path)
+    db = Database(cfg.db_path())
+    db.create_run("run-skip", goal="goal", target_ids=["t1"])
+    report = generate_report(db, "run-skip", cfg, run_status="stopped",
+                             skip_llm_reason="Run stopped by operator.")
+    assert report is not None
+    meta = report.get("meta") or {}
+    assert meta.get("narrativeGenerated") is False
+    assert meta.get("narrativeSkipped") is True
+    assert meta.get("narrativeCancelled") is False
+    assert not meta.get("reportError")
+    assert "LLM narrative skipped" in report["markdown"]
+
+    class CancelledClient:
+        def __init__(self, _cfg):
+            pass
+
+        def chat_json(self, **kwargs):
+            raise LLMCancelled("cancelled")
+
+    monkeypatch.setattr(report_mod, "LLMClient", CancelledClient)
+    db.create_run("run-cancel", goal="goal", target_ids=["t1"])
+    report2 = generate_report(db, "run-cancel", cfg, run_status="completed", cancel=lambda: True)
+    assert report2 is not None
+    meta2 = report2.get("meta") or {}
+    assert meta2.get("narrativeCancelled") is True
+    assert meta2.get("narrativeGenerated") is False
+    assert not meta2.get("reportError")
+    assert "stopped by operator" in report2["markdown"].lower()
 
 
 def test_technique_detection_and_ledger(tmp_path):

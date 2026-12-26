@@ -12,7 +12,7 @@ from __future__ import annotations
 import html as _html
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from . import PHASE, PHASE_NAME, RUN_PHASE
 from .config import (
@@ -24,7 +24,7 @@ from .config import (
     authorization_status,
 )
 from .db import Database, now_iso
-from .llm import LLMClient, LLMError
+from .llm import LLMCancelled, LLMClient, LLMError
 from .runcontext import brief_history, build_target_history
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "unknown")
@@ -1067,7 +1067,9 @@ def _controls_tables(data: dict[str, Any]) -> str:
 
 
 def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] | None,
-                  report_error: str | None, llm_meta: dict[str, Any]) -> dict[str, Any] | None:
+                  report_error: str | None, llm_meta: dict[str, Any], *,
+                  skip_reason: str | None = None,
+                  narrative_cancelled: bool = False) -> dict[str, Any] | None:
     run_id = data["run_id"]
     findings = data["findings"]
     cfg: AppConfig | None = data["config"]
@@ -1082,6 +1084,9 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
     def text(key: str, what: str) -> str:
         if narrative is not None:
             return narrative[key]
+        if skip_reason:
+            return ("**LLM narrative skipped.** " + skip_reason
+                    + " The sections below contain only factual run data recorded by the harness.")
         return _failure_narrative(what, report_error or "unknown error", include_error=(key == "executiveSummary"))
 
     # 1. Executive summary
@@ -1164,6 +1169,8 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
         recs = narrative["recommendations"]
         rec_intro = ("**LLM recommendations**\n\n" + _bullets([f"{i}. {r}" for i, r in enumerate(recs, 1)])) \
             if recs else "**LLM recommendations**\n\n_The model returned no recommendations._"
+    elif skip_reason:
+        rec_intro = "**LLM recommendations skipped.** " + skip_reason
     else:
         rec_intro = (
             "The LLM could not generate recommendations for this run. Review the factual remediation "
@@ -1185,6 +1192,8 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
     if narrative is not None:
         lims = narrative["limitations"]
         lim_intro = ("**LLM limitations**\n\n" + _bullets(lims)) if lims else "**LLM limitations**\n\n_The model returned no limitations._"
+    elif skip_reason:
+        lim_intro = "**LLM limitations skipped.** " + skip_reason
     else:
         lim_intro = (
             "The LLM could not generate limitations for this run. The technical limits applied by the "
@@ -1302,6 +1311,9 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
             "cost": llm_meta.get("cost"),
         },
         "narrativeGenerated": narrative is not None,
+        "narrativeSkipped": narrative is None and bool(skip_reason),
+        "narrativeSkipReason": skip_reason or "",
+        "narrativeCancelled": bool(narrative_cancelled),
         "reportError": report_error,
     }
     db.save_report(run_id, title=title, markdown=markdown, sections=sections, source="llm-engine", meta=meta)
@@ -1310,14 +1322,20 @@ def _build_report(db: Database, data: dict[str, Any], narrative: dict[str, Any] 
 
 # --------------------------------------------------------------------------- public API
 def generate_report(db: Database, run_id: str, config: AppConfig | None = None, *,
-                    run_status: str | None = None) -> dict[str, Any] | None:
+                    run_status: str | None = None,
+                    skip_llm_reason: str | None = None,
+                    cancel: Callable[[], bool] | None = None) -> dict[str, Any] | None:
     data = _gather(db, run_id, config, run_status)
     if data is None:
         return None
     narrative: dict[str, Any] | None = None
     report_error: str | None = None
     llm_meta: dict[str, Any] = {}
-    if config is None:
+    skip_reason = str(skip_llm_reason or "").strip() or None
+    narrative_cancelled = False
+    if skip_reason is not None:
+        pass
+    elif config is None:
         report_error = "No configuration was available to call the configured LLM for the report narrative."
     else:
         client = LLMClient(config)
@@ -1325,13 +1343,17 @@ def generate_report(db: Database, run_id: str, config: AppConfig | None = None, 
             system, user = _report_prompt(data)
             result = client.chat_json(
                 system=system, user=user, schema=REPORT_SCHEMA, schema_name="run_report",
-                max_tokens=8000, temperature=0.2,
+                max_tokens=8000, temperature=0.2, cancel=cancel,
                 usage_sink=lambda record: db.add_llm_usage(
                     run_id=run_id, kind="report", usage=record,
                 ),
             )
             narrative = _validate_narrative(result.data)
             llm_meta = result.metadata()
+        except LLMCancelled:
+            narrative_cancelled = True
+            skip_reason = ("Run was stopped by operator while the LLM report narrative was being "
+                           "generated; the narrative was skipped to complete the stop immediately.")
         except LLMError as exc:
             report_error = client.safe_error(exc)
         except Exception as exc:  # unexpected LLM-path failure -> truthful failure report
@@ -1359,7 +1381,8 @@ def generate_report(db: Database, run_id: str, config: AppConfig | None = None, 
         if report_error:
             # The engine marks the run failed whenever the report has no LLM narrative.
             data["status"] = "failed"
-    return _build_report(db, data, narrative, report_error, llm_meta)
+    return _build_report(db, data, narrative, report_error, llm_meta,
+                         skip_reason=skip_reason, narrative_cancelled=narrative_cancelled)
 
 
 def generate_failure_report(db: Database, run_id: str, config: AppConfig | None = None, *,

@@ -298,7 +298,7 @@ export function RedTeam() {
   }
 
   async function stopRun() {
-    if (!activeRun) return;
+    if (!activeRun || activeRun.stopRequested) return;
     setBusy("stop");
     try {
       const res = await rtPost<any>(`/api/runs/${encodeURIComponent(activeRun.id)}/stop`, {});
@@ -505,7 +505,7 @@ export function RedTeam() {
             </span>
             {activeRun && (
               <span className="pm-chip pm-chip-info">
-                <Activity size={12} aria-hidden="true" /> Running · <span className="mono">{activeRun.id}</span>
+                <Activity size={12} aria-hidden="true" /> {activeRun.stopRequested ? "Stopping" : "Running"} · <span className="mono">{activeRun.id}</span>
               </span>
             )}
           </div>
@@ -516,10 +516,12 @@ export function RedTeam() {
               type="button"
               className="btn-ghost"
               onClick={() => void stopRun()}
-              disabled={busy !== null}
-              title="Stop the active run at the next safe step"
+              disabled={busy !== null || Boolean(activeRun.stopRequested)}
+              title={activeRun.stopRequested
+                ? "Stop requested — cancelling the current call"
+                : "Stop the active run — cancels the in-flight LLM/tool call"}
             >
-              <X size={14} aria-hidden="true" /> Stop run
+              <X size={14} aria-hidden="true" /> {activeRun.stopRequested ? "Stopping…" : "Stop run"}
             </button>
           )}
           <button type="button" className="btn-ghost" onClick={refreshAll} disabled={busy !== null} title="Refresh live data">

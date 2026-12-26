@@ -53,7 +53,7 @@ from .config import (
 )
 from .db import Database
 from .kg import BOARD_KEY, KNOWLEDGE_BOARD, KnowledgeGraph
-from .llm import LLMClient, LLMError
+from .llm import LLMCancelled, LLMClient, LLMError
 from .mcp_client import AGENT_MCP_TOOLS, EXTRA_MCP_TOOL_NAMES, MCPClient, MCPError
 from .report import generate_failure_report, generate_report
 from .runcontext import brief_history, build_program_context, build_target_history
@@ -4097,9 +4097,24 @@ class RunEngine:
                         self.db.finish_orphan_agents(run_id, rt["targetId"], "stopped" if status == "stopped" else "failed",
                                                      error=error or "Run ended before this target finished.")
                 try:
-                    report = generate_report(self.db, run_id, self.get_config(), run_status=status)
+                    skip_report_narrative = None
+                    if status == "stopped":
+                        skip_report_narrative = (
+                            "Run was stopped by operator; the LLM report narrative was skipped so the "
+                            "stop completes immediately."
+                        )
+                    report = generate_report(
+                        self.db, run_id, self.get_config(), run_status=status,
+                        skip_llm_reason=skip_report_narrative,
+                        cancel=stop_event.is_set,
+                    )
                     report_meta = (report or {}).get("meta") or {}
                     report_error = str(report_meta.get("reportError") or "") or None
+                    if (status == "completed"
+                            and (report_meta.get("narrativeCancelled")
+                                 or stop_event.is_set()
+                                 or self.db.is_stop_requested(run_id))):
+                        status = "stopped"
                 except Exception as exc:
                     report_error = f"{type(exc).__name__}: {exc}"[:600]
                     try:
@@ -4669,6 +4684,11 @@ class RunEngine:
 
         def should_halt() -> bool:
             return abort_event.is_set() or should_stop()
+
+        def llm_cancel_requested() -> bool:
+            # In-memory only so the LLM cancellation poll does not query SQLite every 150 ms.
+            # Engine.stop_run sets the in-memory stop_event as well as the DB flag.
+            return abort_event.is_set() or stop_event.is_set()
 
         def deliver_operator_task(task: dict[str, Any]) -> bool:
             if str(task.get("targetId") or tid) != tid:
@@ -7317,7 +7337,10 @@ class RunEngine:
                                 system=system, user=prompt_user, schema=AGENT_STEP_SCHEMA,
                                 schema_name="agent_step", max_tokens=MAX_AGENT_STEP_TOKENS, temperature=0.2,
                                 usage_sink=llm_usage_sink("agent_step", agent_id=agent["id"]),
+                                cancel=llm_cancel_requested,
                             )
+                        except LLMCancelled:
+                            raise _AgentStopped() from None
                         except LLMError as exc:
                             msg = client.safe_error(exc)
                             self.db.add_action(
@@ -7353,6 +7376,10 @@ class RunEngine:
                             )
                             raise _AgentFailed(msg, agent=agent, phase="agent") from None
                     assert step_result is not None and parsed is not None
+                    if should_halt():
+                        # Account for the tokens already spent, but do not execute any requested tools.
+                        self.db.add_agent_usage(agent["id"], step_result.usage())
+                        raise _AgentStopped()
                     if agent["id"] not in auto_preloaded_recorded and isinstance(skills_now, dict):
                         preloaded_items = skills_now.get("preloaded") or []
                         if preloaded_items:
@@ -8084,7 +8111,10 @@ class RunEngine:
                                          else "agent_finalize"),
                             max_tokens=max_tokens_attempt, temperature=0.2,
                             usage_sink=llm_usage_sink("agent_finalize", agent_id=agent["id"]),
+                            cancel=llm_cancel_requested,
                         )
+                    except LLMCancelled:
+                        raise _AgentStopped() from None
                     except LLMError as exc:
                         msg = client.safe_error(exc)
                         self.db.add_action(
@@ -8596,7 +8626,12 @@ class RunEngine:
                                 max_tokens=8000 if review_attempt == 1 else 3500,
                                 temperature=0.1,
                                 usage_sink=llm_usage_sink("coverage_review", agent_id=root_done["id"]),
+                                cancel=llm_cancel_requested,
                             )
+                        except LLMCancelled:
+                            self.db.finish_orphan_agents(run_id, tid, "stopped", error="Stopped by operator.")
+                            return finish("stopped", target_summary(),
+                                          f"[{tid}] Testing stopped by operator · {state['request_count']} tool call(s)")
                         except LLMError as exc:
                             last_review_error = client.safe_error(str(exc))
                             will_retry = review_attempt < max_review_attempts

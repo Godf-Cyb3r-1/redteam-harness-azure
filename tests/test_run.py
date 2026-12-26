@@ -660,7 +660,10 @@ def test_stop_run_interrupts_sandbox_command_and_active_run_conflict(make_server
     assert "agent.stopped" in types
     assert run["summary"]["stoppedTargets"] == 1 and run["summary"]["reportAvailable"] is True
     report = client.get(f"/api/runs/{run_id}/report").json()["report"]
-    assert report["meta"]["status"] == "stopped" and report["meta"]["narrativeGenerated"] is True
+    assert report["meta"]["status"] == "stopped"
+    assert report["meta"]["narrativeGenerated"] is False
+    assert report["meta"]["narrativeSkipped"] is True
+    assert not report["meta"].get("reportError")
     assert client.get("/api/status").json()["activeRun"] is None
     again = client.post(f"/api/runs/{run_id}/stop")
     assert again.status_code == 200 and again.json()["stopRequested"] is False

@@ -14,6 +14,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -69,6 +70,10 @@ class RetryableLLMError(LLMError):
     def __init__(self, message: str, *, retry_after: float | None = None):
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class LLMCancelled(LLMError):
+    """The caller cancelled the LLM call (e.g. the operator stopped the run)."""
 
 
 class LLMOutputError(LLMError):
@@ -540,7 +545,49 @@ class LLMClient:
     def chat_json(self, *, system: str, user: str, schema: dict[str, Any],
                   schema_name: str = "response", max_tokens: int = 2000,
                   temperature: float = 0.2,
-                  usage_sink: Callable[[dict[str, Any]], None] | None = None) -> LLMResult:
+                  usage_sink: Callable[[dict[str, Any]], None] | None = None,
+                  cancel: Callable[[], bool] | None = None) -> LLMResult:
+        """Run one schema-constrained chat call.
+
+        When ``cancel`` is supplied the synchronous provider call runs on a daemon worker
+        thread and this method polls it, raising :class:`LLMCancelled` promptly if ``cancel()``
+        becomes true. This keeps Stop responsive even while a slow/retrying provider call is
+        in flight; the abandoned worker cannot mutate agent state because the agent loop
+        checks cancellation before executing any tool actions.
+        """
+        if cancel is None:
+            return self._chat_json_sync(
+                system=system, user=user, schema=schema, schema_name=schema_name,
+                max_tokens=max_tokens, temperature=temperature, usage_sink=usage_sink,
+            )
+        if cancel():
+            raise LLMCancelled("LLM call cancelled before starting.")
+        done = threading.Event()
+        box: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                box["result"] = self._chat_json_sync(
+                    system=system, user=user, schema=schema, schema_name=schema_name,
+                    max_tokens=max_tokens, temperature=temperature, usage_sink=usage_sink,
+                )
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
+                box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=_worker, name="llm-call", daemon=True).start()
+        while not done.wait(0.15):
+            if cancel():
+                raise LLMCancelled("LLM call cancelled by operator.")
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
+    def _chat_json_sync(self, *, system: str, user: str, schema: dict[str, Any],
+                        schema_name: str = "response", max_tokens: int = 2000,
+                        temperature: float = 0.2,
+                        usage_sink: Callable[[dict[str, Any]], None] | None = None) -> LLMResult:
         self._ready()
         started = time.monotonic()
         attempts = max(1, int(getattr(self.llm, "maxRetries", 0) or 0) + 1)

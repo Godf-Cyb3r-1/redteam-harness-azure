@@ -83,6 +83,20 @@ DNS resolution plus a short unverified HTTPS/HTTP GET with a bounded timeout.
   most recent rows with an explicit "showing N of M" note. Totals elsewhere remain exact.
   (The previous virohan report was ~1 MB, almost entirely the per-command row tables.)
 
+## Stop responsiveness
+
+`POST /api/runs/{id}/stop` sets both the DB `stop_requested` flag and the in-memory
+`stop_event` immediately.
+- `LLMClient.chat_json(..., cancel=...)` runs the synchronous provider call on a daemon worker
+  and polls cancellation every 150 ms; stop raises `LLMCancelled`, which the agent loop converts
+  to an immediate stopped agent without executing any pending tool actions from the response.
+- Strategy/quality review LLM calls are cancellable the same way.
+- A stopped run skips the LLM report narrative so it reaches terminal `stopped` status immediately
+  while still saving the full factual report (`meta.narrativeSkipped = true`, `reportError = null`).
+  If stop is pressed while a report narrative is already generating, that call is cancelled and
+  `meta.narrativeCancelled = true`.
+- The console shows `Stopping…` and disables the Stop button once `stopRequested` is true.
+
 ## Research UI
 
 The console now has a **Research** tab (`console/src/redteam/Research.tsx`, wired into

@@ -554,12 +554,24 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @app.post("/api/runs/{run_id}/stop")
     def stop_run(run_id: str) -> dict[str, Any]:
+        before = db.get_run(run_id)
+        if before is None:
+            raise HTTPException(404, f"Run '{run_id}' not found.")
+        already_requested = bool(before.get("stopRequested"))
         run = engine.stop_run(run_id)
         if run is None:
             raise HTTPException(404, f"Run '{run_id}' not found.")
         was_active = run["status"] in ("queued", "running")
+        if not was_active:
+            message = f"Run already {run['status']}."
+        elif already_requested:
+            message = ("Stop already requested — cancelling the in-flight LLM/tool call, skipping pending "
+                       "work and the report narrative.")
+        else:
+            message = ("Stop requested — cancelling the in-flight LLM/tool call; pending work and the "
+                       "report narrative will be skipped.")
         return {"run": run_detail(run_id), "stopRequested": was_active and bool(run["stopRequested"]),
-                "message": "Stop requested." if was_active else f"Run already {run['status']}."}
+                "message": message}
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:

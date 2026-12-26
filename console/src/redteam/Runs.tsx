@@ -487,6 +487,7 @@ function RunDetail({
               : "";
 
   async function stopRun() {
+    if (run?.stopRequested) return;
     setStopping(true);
     try {
       const res: any = await rtPost<any>(`/api/runs/${encodeURIComponent(runId)}/stop`, {});
@@ -633,11 +634,13 @@ function RunDetail({
               <button
                 type="button"
                 className="pp-btn pp-btn-ghost pp-btn-sm"
-                disabled={stopping}
+                disabled={stopping || Boolean(run.stopRequested)}
                 onClick={() => void stopRun()}
-                title="Stop the active run at the next safe step"
+                title={run.stopRequested
+                  ? "Stop requested — cancelling the current call"
+                  : "Stop the active run — cancels the in-flight LLM/tool call"}
               >
-                <X size={12} /> {stopping ? "Stopping…" : "Stop run"}
+                <X size={12} /> {(stopping || run.stopRequested) ? "Stopping…" : "Stop run"}
               </button>
             )}
             {canResume && (
