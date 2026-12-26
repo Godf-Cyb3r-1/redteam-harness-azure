@@ -646,6 +646,24 @@ class EngineConfig(BaseModel):
         default=3600, ge=1, le=86400,
         description="Maximum timeoutSeconds an agent may request for a single sandbox command.",
     )
+    planEverySteps: int = Field(
+        default=5, ge=0, le=1000,
+        description=(
+            "Cognitive Core planning cadence: every N agent steps (and on step 1) the agent is asked "
+            "to return a planReview (portfolio decisions + next discriminating experiments). 0 disables."
+        ),
+    )
+    childTokenBudget: int = Field(
+        default=2_500_000, ge=0, le=1_000_000_000,
+        description=(
+            "Per-subagent LLM token budget. Soft warning near the limit; the engine parks the agent when "
+            "reached so one branch cannot consume the run. 0 disables."
+        ),
+    )
+    rootTokenBudget: int = Field(
+        default=4_000_000, ge=0, le=1_000_000_000,
+        description="Per-root-orchestrator LLM token budget (0 disables).",
+    )
     coverageReview: bool = Field(
         default=True,
         description="Run the independent LLM strategy/quality review after the team finishes and "

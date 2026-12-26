@@ -2961,16 +2961,19 @@ def test_operator_task_can_be_injected_live_and_agent_executes_it(lab_server, ma
     assert any(f["fingerprint"] == "llm:operator-task-result"
                for f in client.get("/api/findings").json()["findings"])
     tasks = client.get(f"/api/runs/{run_id}/tasks").json()["tasks"]
-    assert len(tasks) == 1 and tasks[0]["status"] == "delivered"
+    assert len(tasks) == 1 and tasks[0]["status"] == "completed"
     assert tasks[0]["agentName"] == "orchestrator"
+    assert "Answered by orchestrator" in tasks[0]["result"]
 
     trace = client.get(f"/api/runs/{run_id}/trace").json()
-    task_actions = [a for a in trace["actions"] if a["tool"] == "operator.task"]
+    task_actions = [a for a in trace["actions"]
+                    if a["tool"] == "operator.task" and a["arguments"].get("task") == task_text]
     assert len(task_actions) == 1 and task_actions[0]["ok"] is True
     assert task_actions[0]["arguments"]["task"] == task_text
     assert task_actions[0]["arguments"]["agentName"] == "orchestrator"
     events = run_events(client, run_id)
     assert any(e["type"] == "operator.task" and e["payload"].get("taskId") == tasks[0]["id"] for e in events)
+    assert any(e["type"] == "operator.task.completed" and e["payload"].get("taskId") == tasks[0]["id"] for e in events)
 
     agent_calls = [c for c in fake_llm.calls if c["kind"] == "agent"]
     operator_turn = next(
@@ -3011,8 +3014,9 @@ def test_operator_task_queued_on_failed_run_can_auto_resume_same_run(lab_server,
     assert resumed["status"] == "completed", (resumed.get("error"), resumed.get("summary"))
     assert resumed["id"] == run_id and resumed["attempt"] == 2
     tasks = client.get(f"/api/runs/{run_id}/tasks").json()["tasks"]
-    assert len(tasks) == 1 and tasks[0]["status"] == "delivered"
+    assert len(tasks) == 1 and tasks[0]["status"] == "completed"
     assert tasks[0]["agentId"] and tasks[0]["agentName"] == "orchestrator"
+    assert "Answered by orchestrator" in tasks[0]["result"]
     assert any(f["fingerprint"] == "llm:operator-task-result"
                for f in client.get("/api/findings").json()["findings"])
     assert [a["attempt"] for a in resumed["agents"] if a["name"] == "orchestrator"] == [1, 2]

@@ -550,6 +550,8 @@ class LLMClient:
         usage: dict[str, Any] = {}
         transport_failures = 0
         output_failures = 0
+        empty_failures = 0
+        empty_attempts = max(2, attempts)
         attempt_system = system
         while data is None:
             try:
@@ -580,6 +582,17 @@ class LLMClient:
                 if delay > 0:
                     time.sleep(delay)
             except LLMOutputError as exc:
+                # Empty provider responses are usually transient (upstream hiccup / safety
+                # buffer). Retry them with backoff instead of failing the agent on the first hit.
+                text_lower = str(exc).lower()
+                if ("empty message content" in text_lower or "returned empty content" in text_lower
+                        or "empty text content" in text_lower):
+                    empty_failures += 1
+                    if empty_failures < empty_attempts:
+                        delay = max(0.0, backoff) * empty_failures
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
                 output_failures += 1
                 if output_failures >= output_attempts:
                     # Keep the structured error (still an LLMError) so callers can distinguish

@@ -333,6 +333,88 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
             return {"summary": "Finalized without an explicit done field.", "findings": []}
         return {"findings": [], "done": True, "summary": "Finalized within the step limit."}
 
+    if mode == "cognitive_probe" and is_root:
+        cognitive = user.get("cognitive") if isinstance(user.get("cognitive"), dict) else {}
+        active_hyps = [h for h in (cognitive.get("activeHypotheses") or []) if isinstance(h, dict)]
+        pending_exps = [e for e in (cognitive.get("pendingExperiments") or []) if isinstance(e, dict)]
+        if step == 1:
+            out = _empty_agent_step(
+                "Observe an auth delta, write competing hypotheses with predicted outcomes, and run a first probe."
+            )
+            out["mcp"] = [_mcp_call("check_installed", input="curl")]
+            out["sandbox"] = [_sandbox_cmd("echo cognitive-probe-step-1", 10)]
+            out["observations"] = [{
+                "surface": origin + "/target",
+                "summary": "Response differs when a foreign object id is requested",
+                "detail": "Baseline own-object and foreign-object responses differ in status/body; authz must be tested.",
+                "baseline": "own object: 200 with own data",
+                "observed": "foreign object: 200 with different data shape",
+                "deltaType": "auth-boundary",
+                "surprise": "high",
+                "evidenceActionIds": [1],
+            }]
+            out["hypotheses"] = [
+                {"action": "create", "title": "Missing object-level authorization",
+                 "explanation": "Handler returns another owner's object without ownership check.",
+                 "impact": "Cross-account data exposure", "uncertainty": "medium",
+                 "testPlan": "Request foreign object id with the current session and compare to own object.",
+                 "killCriteria": "Foreign object request returns 403/404 or only public fields.", "confidence": "low"},
+                {"action": "create", "title": "Public/cached data, not an auth flaw",
+                 "explanation": "The object is intentionally public or the response is a cached public copy.",
+                 "impact": "None if confirmed", "uncertainty": "high",
+                 "testPlan": "Compare unauthenticated vs authenticated response and check for owner-specific fields.",
+                 "killCriteria": "Same public payload is served unauthenticated with no private fields.", "confidence": "low"},
+            ]
+            out["experiments"] = [{
+                "action": "plan", "title": "Decisive foreign-object request",
+                "test": "GET /target?object=foreign-id with the current session",
+                "expectedIfTrue": "200 with owner-specific private fields for the foreign object",
+                "expectedIfFalse": "403/404 or only public fields identical for everyone",
+                "technique": "authz-object-swap", "endpoint": "/target", "parameters": ["object"],
+            }]
+            out["planReview"] = {
+                "summary": "Two competing explanations for the auth delta; test ownership swap first.",
+                "nextTests": ["GET /target?object=foreign-id and compare private fields"],
+            }
+            return out
+        if step == 2:
+            hyp_ids = [str(h.get("id") or "") for h in active_hyps if h.get("id")]
+            exp_id = str(pending_exps[0].get("id") or "") if pending_exps else ""
+            out = _empty_agent_step(
+                "Run the discriminating request, record observed outcome and verdict, update hypotheses and plan."
+            )
+            out["sandbox"] = [_sandbox_cmd("echo cognitive-probe-step-2", 10)]
+            if exp_id:
+                out["experiments"] = [{
+                    "action": "complete", "id": exp_id,
+                    "hypothesisId": hyp_ids[0] if hyp_ids else "",
+                    "status": "completed", "result": "Foreign object returned private owner fields",
+                    "observed": "200 with private fields for another owner",
+                    "verdict": "supports", "evidenceActionIds": [1],
+                }]
+            if hyp_ids:
+                out["planReview"] = {
+                    "summary": "Ownership swap supports missing authz; park the public-data alternative.",
+                    "decisions": ([{"hypothesisId": hyp_ids[1], "decision": "park",
+                                    "reason": "private fields prove data is not public"}]
+                                  if len(hyp_ids) > 1 else []),
+                    "nextTests": ["Verify idempotent reproduction for a second foreign object"],
+                }
+            return out
+        out = _empty_agent_step(
+            "Record the final cognitive observation and finish with supported/parked dispositions."
+        )
+        out["observations"] = [{
+            "surface": origin + "/target",
+            "summary": "Second foreign object reproduced the private-field delta",
+            "baseline": "own object: 200 private fields",
+            "observed": "second foreign object: 200 private fields belonging to another owner",
+            "deltaType": "auth-boundary", "surprise": "high",
+        }]
+        out.update({"done": True,
+                    "summary": "Cognitive probe finished: missing object authorization supported; public-data hypothesis parked."})
+        return out
+
     if mode == "message_probe" and is_root:
         if step == 1:
             out = _empty_agent_step("Spawn two agents and start a conversation through main.")

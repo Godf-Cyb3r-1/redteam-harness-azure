@@ -73,6 +73,9 @@ engine:
   maxParallelAgents: 8        # 1..256 agents running concurrently per target (subagent batches)
   maxDepth: 0                 # 0 = unlimited subagent depth (every agent may delegate); up to 1000
   maxSandboxSeconds: 3600     # 1..86400 max timeoutSeconds an agent may request per sandbox command
+  planEverySteps: 5           # Cognitive Core: ask every N agent steps (+step 1) for a planReview; 0 disables
+  childTokenBudget: 2500000   # per-subagent LLM token budget; warning at 80%, agent parked at 100%; 0 disables
+  rootTokenBudget: 4000000    # per-orchestrator LLM token budget; 0 disables
   coverageReview: true        # independent LLM strategy/quality review + hypothesis attack waves
   maxCoverageRounds: 0        # 0 = unlimited hypothesis attack waves; 0..1000; a finite cap completes with a warning
   maxGapAgentsPerRound: 0     # deprecated compatibility field; ignored (no dedicated gap agents)

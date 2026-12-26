@@ -353,6 +353,92 @@ _LEAD_ITEM_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+# --------------------------------------------------------------------------- Cognitive Core v2
+# Structured scientific-loop objects: observations → competing hypotheses → discriminating
+# experiments (with predicted outcomes recorded before the test) → verdicts → plan reviews.
+_CC_OBSERVATION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "surface": {"type": "string", "description": "Host, URL, endpoint, object or identity where the behavior was observed."},
+        "summary": {"type": "string", "description": "One-line observation (what changed or looked meaningful)."},
+        "detail": {"type": "string", "description": "Concise context: what was requested/tested and why it matters."},
+        "baseline": {"type": "string", "description": "Expected/baseline behavior before the change."},
+        "observed": {"type": "string", "description": "Exact observed delta: status/body/header/timing/state/auth difference (clip sensitive data)."},
+        "deltaType": {"type": "string", "description": "Kind of delta, e.g. status, body, header, timing, auth-boundary, state, error, version, logic."},
+        "surprise": {"type": "string", "enum": ["low", "medium", "high"], "description": "How unexpected/valuable this observation is."},
+        "evidenceActionIds": {"type": "array", "items": {"type": "integer"}, "description": "Recorded action ids supporting this observation."},
+    },
+    "required": ["surface", "summary"],
+    "additionalProperties": False,
+}
+_CC_HYPOTHESIS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["create", "update"], "description": "Create a new competing hypothesis or update an existing one."},
+        "id": {"type": "string", "description": "Existing hypothesis id for update (e.g. hyp-...)."},
+        "observationId": {"type": "string", "description": "Observation id this hypothesis explains."},
+        "title": {"type": "string", "description": "Short falsifiable claim."},
+        "explanation": {"type": "string", "description": "Why this explanation fits the observation; how it differs from competing hypotheses."},
+        "impact": {"type": "string", "description": "Impact if true (data/capability/state/privilege/money/trust boundary)."},
+        "uncertainty": {"type": "string", "enum": ["low", "medium", "high"]},
+        "testPlan": {"type": "string", "description": "The discriminating test and what observation would support vs refute this hypothesis."},
+        "killCriteria": {"type": "string", "description": "Observation that would kill/park this hypothesis; stop condition."},
+        "status": {"type": "string", "enum": ["open", "testing", "supported", "refuted", "parked", "merged"]},
+        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+        "evidence": {"type": "string", "description": "Observed evidence for/against (evidence refs/action ids)."},
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
+_CC_EXPERIMENT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["plan", "complete", "update"], "description": "Plan an experiment with predicted outcomes before testing, then complete/update it with observed result and verdict."},
+        "id": {"type": "string", "description": "Existing experiment id for complete/update (e.g. exp-...)."},
+        "hypothesisId": {"type": "string", "description": "Primary hypothesis id this experiment discriminates."},
+        "hypothesisIds": {"type": "array", "items": {"type": "string"}, "description": "Optional other hypotheses this experiment also discriminates."},
+        "title": {"type": "string"},
+        "test": {"type": "string", "description": "Concrete request/test to run."},
+        "expectedIfTrue": {"type": "string", "description": "Predicted observation if the hypothesis is true (record BEFORE testing)."},
+        "expectedIfFalse": {"type": "string", "description": "Predicted observation if the hypothesis is false (record BEFORE testing)."},
+        "technique": {"type": "string", "description": "Technique class/payload used, e.g. time-based SQLi probe, authz swap, race, header diff."},
+        "endpoint": {"type": "string"},
+        "parameters": {"type": "array", "items": {"type": "string"}, "description": "Inputs/parameters exercised."},
+        "status": {"type": "string", "enum": ["planned", "running", "completed", "inconclusive", "cancelled"]},
+        "result": {"type": "string", "description": "Short factual outcome of the experiment."},
+        "observed": {"type": "string", "description": "Exact observed response/behavior supporting the verdict."},
+        "verdict": {"type": "string", "enum": ["supports", "refutes", "inconclusive"], "description": "How the observed result bears on the hypothesis."},
+        "evidenceActionIds": {"type": "array", "items": {"type": "integer"}},
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
+_CC_PLAN_REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string", "description": "What changed since the last plan review and the current reasoning focus."},
+        "decisions": {
+            "type": "array", "maxItems": 20,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "hypothesisId": {"type": "string"},
+                    "decision": {"type": "string", "enum": ["deepen", "verify", "park", "kill", "merge"]},
+                    "reason": {"type": "string"},
+                },
+                "required": ["hypothesisId", "decision"],
+                "additionalProperties": False,
+            },
+        },
+        "nextTests": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "Highest-value next discriminating tests/experiments, ranked."},
+    },
+    "required": ["summary"],
+    "additionalProperties": False,
+}
+_CC_HYPOTHESIS_STATUSES = ("open", "testing", "supported", "refuted", "parked", "merged")
+_CC_EXPERIMENT_STATUSES = ("planned", "running", "completed", "inconclusive", "cancelled")
+_CC_VERDICTS = ("supports", "refutes", "inconclusive")
+
 _FINAL_FINDING_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -429,6 +515,10 @@ AGENT_FINAL_SCHEMA: dict[str, Any] = {
         "leads": {"type": "array", "items": _LEAD_ITEM_SCHEMA},
         "knowledge": {"type": "array", "items": _KNOWLEDGE_ITEM_SCHEMA},
         "links": {"type": "array", "items": _LINK_ITEM_SCHEMA},
+        "observations": {"type": "array", "items": _CC_OBSERVATION_SCHEMA},
+        "hypotheses": {"type": "array", "items": _CC_HYPOTHESIS_SCHEMA},
+        "experiments": {"type": "array", "items": _CC_EXPERIMENT_SCHEMA},
+        "planReview": _CC_PLAN_REVIEW_SCHEMA,
     },
     "required": ["findings", "summary", "done"],
     "additionalProperties": False,
@@ -471,6 +561,10 @@ AGENT_STEP_SCHEMA: dict[str, Any] = {
         "skills": {"type": "array", "items": _SKILL_CALL_SCHEMA},
         "knowledge": {"type": "array", "items": _KNOWLEDGE_ITEM_SCHEMA},
         "links": {"type": "array", "items": _LINK_ITEM_SCHEMA},
+        "observations": {"type": "array", "items": _CC_OBSERVATION_SCHEMA},
+        "hypotheses": {"type": "array", "items": _CC_HYPOTHESIS_SCHEMA},
+        "experiments": {"type": "array", "items": _CC_EXPERIMENT_SCHEMA},
+        "planReview": _CC_PLAN_REVIEW_SCHEMA,
     },
     "required": ["thought", "spawn", "mcp", "sandbox", "findings", "done", "summary"],
     "additionalProperties": False,
@@ -973,6 +1067,179 @@ def _normalize_leads(raw: Any, *, owner: str = "LLM agent",
                 rec["finding"] = norm[0]
         out.append(rec)
     return out[:20]
+
+
+def _cc_int_ids(raw: Any, *, limit: int = 30) -> list[int]:
+    out: list[int] = []
+    if not isinstance(raw, list):
+        return out
+    for x in raw[:limit]:
+        if isinstance(x, bool):
+            continue
+        try:
+            v = int(x)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and v not in out:
+            out.append(v)
+    return out
+
+
+def _normalize_cognitive_observations(raw: Any, *, owner: str = "LLM agent",
+                                      warnings: list[str] | None = None) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _warn(warnings, f"{owner} response 'observations' was not an array; ignored.")
+        return []
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw[:20], start=1):
+        if not isinstance(item, dict):
+            _warn(warnings, f"{owner} observation #{i} was not a JSON object; skipped.")
+            continue
+        summary = str(item.get("summary") or "").strip()[:800]
+        surface = str(item.get("surface") or "").strip()[:400]
+        if not summary:
+            _warn(warnings, f"{owner} observation #{i} had no summary; skipped.")
+            continue
+        surprise = str(item.get("surprise") or "medium").strip().lower()
+        if surprise not in ("low", "medium", "high"):
+            surprise = "medium"
+        out.append({
+            "surface": surface,
+            "summary": summary,
+            "detail": str(item.get("detail") or "").strip()[:6000],
+            "baseline": str(item.get("baseline") or "").strip()[:1500],
+            "observed": str(item.get("observed") or "").strip()[:2500],
+            "deltaType": str(item.get("deltaType") or "").strip()[:120],
+            "surprise": surprise,
+            "evidenceActionIds": _cc_int_ids(item.get("evidenceActionIds")),
+        })
+    return out
+
+
+def _normalize_cognitive_hypotheses(raw: Any, *, owner: str = "LLM agent",
+                                    warnings: list[str] | None = None) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _warn(warnings, f"{owner} response 'hypotheses' was not an array; ignored.")
+        return []
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw[:20], start=1):
+        if not isinstance(item, dict):
+            _warn(warnings, f"{owner} hypothesis #{i} was not a JSON object; skipped.")
+            continue
+        action = str(item.get("action") or "create").strip().lower()
+        if action not in ("create", "update"):
+            _warn(warnings, f"{owner} hypothesis #{i} had unsupported action {action[:30]!r}; skipped.")
+            continue
+        rec: dict[str, Any] = {"action": action}
+        for key in ("id", "observationId", "title", "explanation", "impact", "testPlan",
+                    "killCriteria", "evidence"):
+            if item.get(key) is not None and str(item.get(key)).strip():
+                limit = 80 if key in ("id", "observationId") else (400 if key == "title" else 5000)
+                rec[key] = str(item.get(key)).strip()[:limit]
+        if action == "update" and not rec.get("id"):
+            _warn(warnings, f"{owner} hypothesis #{i} action='update' missing id; skipped.")
+            continue
+        if action == "create" and not rec.get("title"):
+            _warn(warnings, f"{owner} hypothesis #{i} missing title; skipped.")
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status:
+            if status in _CC_HYPOTHESIS_STATUSES:
+                rec["status"] = status
+            else:
+                _warn(warnings, f"{owner} hypothesis #{i} invalid status {status[:30]!r}; ignored.")
+        for key, allowed in (("uncertainty", ("low", "medium", "high")),
+                             ("confidence", ("low", "medium", "high"))):
+            val = str(item.get(key) or "").strip().lower()
+            if val:
+                rec[key] = val if val in allowed else "medium"
+        out.append(rec)
+    return out
+
+
+def _normalize_cognitive_experiments(raw: Any, *, owner: str = "LLM agent",
+                                     warnings: list[str] | None = None) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _warn(warnings, f"{owner} response 'experiments' was not an array; ignored.")
+        return []
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw[:20], start=1):
+        if not isinstance(item, dict):
+            _warn(warnings, f"{owner} experiment #{i} was not a JSON object; skipped.")
+            continue
+        action = str(item.get("action") or "plan").strip().lower()
+        if action not in ("plan", "complete", "update"):
+            _warn(warnings, f"{owner} experiment #{i} had unsupported action {action[:30]!r}; skipped.")
+            continue
+        rec: dict[str, Any] = {"action": action}
+        for key in ("id", "hypothesisId", "title", "test", "expectedIfTrue", "expectedIfFalse",
+                    "technique", "endpoint", "result", "observed"):
+            if item.get(key) is not None and str(item.get(key)).strip():
+                limit = 80 if key in ("id", "hypothesisId") else (
+                    400 if key in ("title", "endpoint") else (4000 if key in ("test", "result") else 2500))
+                rec[key] = str(item.get(key)).strip()[:limit]
+        if action in ("complete", "update") and not rec.get("id"):
+            _warn(warnings, f"{owner} experiment #{i} action='{action}' missing id; skipped.")
+            continue
+        if action == "plan" and not (rec.get("test") or rec.get("title")):
+            _warn(warnings, f"{owner} experiment #{i} missing title/test; skipped.")
+            continue
+        if item.get("hypothesisIds") is not None and isinstance(item.get("hypothesisIds"), list):
+            ids = [str(x).strip()[:80] for x in item.get("hypothesisIds") if str(x).strip()]
+            if ids:
+                rec["hypothesisIds"] = ids[:10]
+        if item.get("parameters") is not None and isinstance(item.get("parameters"), list):
+            rec["parameters"] = [str(x).strip()[:200] for x in item.get("parameters") if str(x).strip()][:30]
+        status = str(item.get("status") or "").strip().lower()
+        if status:
+            if status in _CC_EXPERIMENT_STATUSES:
+                rec["status"] = status
+            else:
+                _warn(warnings, f"{owner} experiment #{i} invalid status {status[:30]!r}; ignored.")
+        verdict = str(item.get("verdict") or "").strip().lower()
+        if verdict:
+            if verdict in _CC_VERDICTS:
+                rec["verdict"] = verdict
+            else:
+                _warn(warnings, f"{owner} experiment #{i} invalid verdict {verdict[:30]!r}; ignored.")
+        ids = _cc_int_ids(item.get("evidenceActionIds"))
+        if ids:
+            rec["evidenceActionIds"] = ids
+        out.append(rec)
+    return out
+
+
+def _normalize_plan_review(raw: Any, *, owner: str = "LLM agent",
+                           warnings: list[str] | None = None) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        _warn(warnings, f"{owner} response 'planReview' was not a JSON object; ignored.")
+        return {}
+    summary = str(raw.get("summary") or "").strip()[:4000]
+    next_tests: list[str] = []
+    if isinstance(raw.get("nextTests"), list):
+        next_tests = [str(x).strip()[:600] for x in raw.get("nextTests") if str(x).strip()][:10]
+    decisions: list[dict[str, str]] = []
+    if isinstance(raw.get("decisions"), list):
+        for item in raw.get("decisions")[:20]:
+            if not isinstance(item, dict):
+                continue
+            hid = str(item.get("hypothesisId") or item.get("id") or "").strip()[:80]
+            decision = str(item.get("decision") or "").strip().lower()
+            if not hid or decision not in ("deepen", "verify", "park", "kill", "merge"):
+                continue
+            decisions.append({"hypothesisId": hid, "decision": decision,
+                              "reason": str(item.get("reason") or "").strip()[:600]})
+    if not summary and not next_tests and not decisions:
+        return {}
+    return {"summary": summary, "nextTests": next_tests, "decisions": decisions}
 
 
 def _slug_purpose_key(text: Any) -> str:
@@ -1850,6 +2117,10 @@ def _validate_agent_final(data: Any, *, warnings: list[str] | None = None) -> di
         "leads": _normalize_leads(data.get("leads"), owner="LLM agent finalize", warnings=warns),
         "knowledge": _validate_knowledge_items(data.get("knowledge"), warnings=warns),
         "links": _validate_links(data.get("links"), warnings=warns),
+        "observations": _normalize_cognitive_observations(data.get("observations"), owner="LLM agent finalize", warnings=warns),
+        "hypotheses": _normalize_cognitive_hypotheses(data.get("hypotheses"), owner="LLM agent finalize", warnings=warns),
+        "experiments": _normalize_cognitive_experiments(data.get("experiments"), owner="LLM agent finalize", warnings=warns),
+        "planReview": _normalize_plan_review(data.get("planReview"), owner="LLM agent finalize", warnings=warns),
         "warnings": warns,
     }
 
@@ -1907,6 +2178,10 @@ def _validate_agent_step(data: Any, *, extra_tools: dict[str, Any] | None = None
         "skills": skill_calls,
         "knowledge": _validate_knowledge_items(data.get("knowledge"), warnings=warns),
         "links": _validate_links(data.get("links"), warnings=warns),
+        "observations": _normalize_cognitive_observations(data.get("observations"), owner="LLM agent", warnings=warns),
+        "hypotheses": _normalize_cognitive_hypotheses(data.get("hypotheses"), owner="LLM agent", warnings=warns),
+        "experiments": _normalize_cognitive_experiments(data.get("experiments"), owner="LLM agent", warnings=warns),
+        "planReview": _normalize_plan_review(data.get("planReview"), owner="LLM agent", warnings=warns),
         "warnings": warns,
     }
 
@@ -2654,6 +2929,33 @@ _EVIDENCE_CLOSURE_GUIDE = (
 )
 
 
+COGNITIVE_CORE_GUIDE = (
+    " COGNITIVE CORE (scientific loop — use the structured fields, do not just run tools): "
+    "(1) OBSERVATIONS: record meaningful behavior as observations[] — surface, summary, baseline vs "
+    "observed delta, deltaType, surprise (low/medium/high), evidenceActionIds. An observation is a "
+    "fact, not a conclusion. "
+    "(2) COMPETING HYPOTHESES: for every important observation record 2–3 plausible explanations in "
+    "hypotheses[] (action=create/update, observationId, title, explanation, impact, uncertainty, "
+    "testPlan, killCriteria, confidence, evidence, status open/testing/supported/refuted/parked). "
+    "Single-track tunnel vision on one hypothesis is a failure mode; keep alternatives alive until "
+    "evidence separates them. Update or refute hypotheses when observations contradict them. "
+    "(3) EXPERIMENTS: in experiments[] first record action=plan with hypothesisId, test, "
+    "expectedIfTrue and expectedIfFalse BEFORE running it (what exact observation would discriminate "
+    "the hypotheses?), technique/endpoint/parameters. After running, record action=complete/update "
+    "with status, result, observed, verdict supports|refutes|inconclusive, evidenceActionIds. An "
+    "experiment without predicted outcomes or without observed verdict is incomplete. "
+    "(4) PLAN REVIEWS: whenever planReviewDue is true (and regularly otherwise) include planReview "
+    "with summary, decisions [{hypothesisId, decision: deepen|verify|park|kill|merge, reason}] and "
+    "ranked nextTests. Base the review on the portfolio, budget and coverage frontier in the payload: "
+    "reallocate attention away from low-yield lines, avoid repeating failed probes, prefer tests that "
+    "discriminate between hypotheses or cover high-value unprobed live surfaces, and park/kill lines "
+    "without evidence gain. "
+    "Use the leads board for user-facing hypotheses/candidates/verification; use observations/"
+    "hypotheses/experiments as the reasoning ledger behind them. Budget warnings mean: finish the "
+    "current experiment, summarize/park, and do not start long new lines."
+)
+
+
 def _render_system(template: str, engine_cfg: Any, scope_root: str,
                    sandbox_kind: str = "execution sandbox") -> str:
     max_steps = int(engine_cfg.maxStepsPerAgent)
@@ -2685,13 +2987,26 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
                   resume_info: dict[str, Any] | None = None,
                   program_context: dict[str, Any] | None = None,
                   leads_info: list[dict[str, Any]] | None = None,
-                  observations_info: list[dict[str, Any]] | None = None) -> tuple[str, str]:
+                  observations_info: list[dict[str, Any]] | None = None,
+                  cognitive: dict[str, Any] | None = None,
+                  plan_review_due: bool = False,
+                  budget: dict[str, Any] | None = None) -> tuple[str, str]:
     is_root = agent.get("parentId") is None
     max_steps = int(engine_cfg.maxStepsPerAgent)
     bounded_steps = max_steps > 0
     tool_turns = max_steps - 1
     system = _render_system(ROOT_AGENT_SYSTEM if is_root else CHILD_AGENT_SYSTEM,
-                            engine_cfg, scope_root, sandbox_kind) + _EVIDENCE_CLOSURE_GUIDE
+                            engine_cfg, scope_root, sandbox_kind) + _EVIDENCE_CLOSURE_GUIDE + COGNITIVE_CORE_GUIDE
+    if plan_review_due:
+        system += (
+            " PLAN REVIEW DUE THIS STEP: include a non-empty planReview object (summary, decisions "
+            "for existing hypotheses, ranked nextTests) in your response before/with your next actions."
+        )
+    if isinstance(budget, dict) and budget.get("warning"):
+        system += (
+            f" BUDGET WARNING: {budget.get('warning')} — finish the current experiment and summarize/park "
+            "remaining lines instead of starting new long-running branches."
+        )
     if isinstance(skills_info, dict):
         preloaded_excerpts = skills_info.get("preloaded") or []
         if preloaded_excerpts:
@@ -2818,7 +3133,9 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
          "depth": a["depth"], "status": a["status"], "purposeKey": a.get("purposeKey") or "",
          "closed": bool(a.get("closureVerified") or a.get("closed")),
          "closureVerified": bool(a.get("closureVerified") or a.get("closed")),
-         "closedAt": a.get("closedAt"), "resumeCount": int(a.get("resumeCount") or 0)}
+         "closedAt": a.get("closedAt"), "resumeCount": int(a.get("resumeCount") or 0),
+         "tokensUsed": int(((a.get("tokenUsage") or {}).get("totalTokens") or 0)),
+         "tokenBudget": int(getattr(engine_cfg, "childTokenBudget" if a.get("parentId") else "rootTokenBudget", 0) or 0)}
         for a in roster[:30]
     ]
     open_subagents = [
@@ -2900,6 +3217,9 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
         "programContext": program_context or {},
         "leads": leads_info or [],
         "recentObservations": observations_info or [],
+        "cognitive": cognitive or {},
+        "planReviewDue": bool(plan_review_due),
+        "budget": budget or {},
         "leadBoardNote": (
             "Leads are the primary unit of work: falsifiable hypotheses with impact, testPlan, "
             "priority, owner, attempts/blockers and dependsOn — not fixed bug classes. Create/update "
@@ -2932,7 +3252,9 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
                         roster: list[dict[str, Any]] | None = None,
                         program_context: dict[str, Any] | None = None,
                         leads_info: list[dict[str, Any]] | None = None,
-                        observations_info: list[dict[str, Any]] | None = None) -> tuple[str, str]:
+                        observations_info: list[dict[str, Any]] | None = None,
+                        cognitive: dict[str, Any] | None = None,
+                        budget: dict[str, Any] | None = None) -> tuple[str, str]:
     is_root = agent.get("parentId") is None
     max_steps = int(engine_cfg.maxStepsPerAgent)
     resume_round = int(agent.get("resumeCount") or 0)
@@ -2976,7 +3298,7 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
         "binary data. Omit arrays that have no items."
     )
     system += (
-        f" {_EVIDENCE_CLOSURE_GUIDE} {UNTRUSTED_DATA_POLICY} {authorization_guidance(engine_cfg)}"
+        f" {_EVIDENCE_CLOSURE_GUIDE} {COGNITIVE_CORE_GUIDE} {UNTRUSTED_DATA_POLICY} {authorization_guidance(engine_cfg)}"
     )
     if resume_info:
         system += " This is a resumed attempt of the same run; continue from the existing findings and graph."
@@ -3073,6 +3395,8 @@ def _agent_final_prompt(agent: dict[str, Any], target: TargetConfig, goal: str,
         "programContext": program_context or {},
         "leads": leads_info or [],
         "recentObservations": observations_info or [],
+        "cognitive": cognitive or {},
+        "budget": budget or {},
         "leadBoardNote": (
             "Leads are the primary unit of work: falsifiable hypotheses with impact, testPlan, "
             "priority, owner, attempts/blockers and dependsOn — not fixed bug classes. Create/update "
@@ -3340,6 +3664,65 @@ class RunEngine:
                 continue
         return delivered
 
+    def _complete_operator_task(self, run_id: str, target_id: str, task_id: int,
+                                agent: dict[str, Any], text: str, *, status: str = "completed") -> None:
+        """Mark a delivered operator task answered/acknowledged by the receiving agent."""
+        try:
+            task = self.db.get_run_task(task_id) or {}
+            if str(task.get("status") or "") in ("completed", "failed", "cancelled"):
+                return
+            excerpt = _clip_text(text or "Acknowledged by agent.", 1400)
+            result = f"Answered by {agent.get('name') or 'agent'} ({agent.get('id') or ''}): {excerpt}"
+            self.db.update_run_task(task_id, status=status, result=result[:2000])
+            self.db.add_action(
+                run_id=run_id, target_id=target_id, agent_id=agent.get("id"), tool="operator.task",
+                category="message",
+                label=f"Operator task #{task_id} {status} by {agent.get('name') or 'agent'}",
+                arguments={"taskId": task_id, "operator": True, "agentId": agent.get("id"),
+                           "agentName": agent.get("name"), "status": status},
+                result={"status": status, "taskId": task_id, "agentId": agent.get("id"),
+                        "response": excerpt[:600]},
+                output_text=result[:700], ok=(status == "completed"),
+            )
+            self._event(
+                run_id, target_id, None,
+                "operator.task.completed" if status == "completed" else f"operator.task.{status}",
+                f"[Operator task #{task_id} {status}] {agent.get('name') or 'agent'}: {excerpt[:240]}"[:900],
+                {"targetId": target_id, "taskId": task_id, "agentId": agent.get("id"),
+                 "agentName": agent.get("name"), "status": status, "response": excerpt[:600]},
+            )
+        except Exception:
+            pass
+
+    def _finalize_operator_tasks(self, run_id: str, target_id: str, status: str, note: str = "") -> None:
+        """Never leave delivered operator tasks dangling when a target ends or fails."""
+        try:
+            tasks = self.db.list_run_tasks(run_id, limit=200, target_id=target_id)
+        except Exception:
+            return
+        for task in tasks:
+            if str(task.get("status") or "") != "delivered":
+                continue
+            task_status = "completed" if status == "completed" else (
+                "cancelled" if status == "stopped" else "failed")
+            reason = _clip_text(note or f"Target ended with status {status} before task acknowledgement.", 900)
+            current_result = str(task.get("result") or "")
+            if not current_result:
+                current_result = f"Run ended ({status}) before agent acknowledgement: {reason}"
+            try:
+                self.db.update_run_task(
+                    int(task["id"]), status=task_status, result=current_result[:2000],
+                    error=None if task_status == "completed" else reason[:1000],
+                )
+                self._event(
+                    run_id, target_id, None, f"operator.task.{task_status}",
+                    f"[Operator task #{task['id']} {task_status} at target finish] {reason[:240]}"[:900],
+                    {"targetId": target_id, "taskId": task["id"], "status": task_status,
+                     "agentId": task.get("agentId"), "agentName": task.get("agentName")},
+                )
+            except Exception:
+                continue
+
     def submit_operator_task(self, run_id: str, task: str, *, target_id: str | None = None,
                              agent_id: str | None = None, auto_resume: bool = False) -> dict[str, Any] | None:
         """Assign a live operator task to an agent; queue it for the next active turn."""
@@ -3531,6 +3914,7 @@ class RunEngine:
                     "hardcodedRule": effective_data_rule(cfg.engine),
                     "leadCount": len(leads_now_all),
                     "observationCount": len(observations_now_all),
+                    "cognitive": self.db.cognitive_summary(run_id),
                     "leadsByStatus": {
                         st: sum(1 for l in leads_now_all if l.get("status") == st)
                         for st in _LEAD_STATUSES
@@ -3889,6 +4273,8 @@ class RunEngine:
 
         messages_log: list[dict[str, Any]] = []
         inboxes: dict[str, list[dict[str, Any]]] = {}
+        cognitive_plan_pending: dict[str, bool] = {}
+        cognitive_budget_warned: set[str] = set()
         agent_tool_hints: dict[str, str] = {}
         auto_preloaded_recorded: set[str] = set()
         skill_library = SkillLibrary()
@@ -4305,6 +4691,7 @@ class RunEngine:
                     },
                 },
                 "observationCount": len(observations_now),
+                "cognitive": self.db.cognitive_summary(run_id, tid),
                 "sandboxInventory": copy.deepcopy(sandbox_inventory) if sandbox_inventory else {},
                 "skillCallCount": state["skill_calls"],
                 "knowledgeActionCount": state["knowledge_actions"],
@@ -4325,6 +4712,7 @@ class RunEngine:
             return out
 
         def finish(status: str, summary: dict[str, Any], message: str) -> tuple[str, dict[str, Any]]:
+            self._finalize_operator_tasks(run_id, tid, status, message)
             self.db.finish_run_target(run_id, tid, status, summary=summary)
             finish_payload: dict[str, Any] = {
                 "targetId": tid, "status": status, "error": summary.get("error"),
@@ -4413,6 +4801,72 @@ class RunEngine:
                     except (TypeError, ValueError):
                         continue
             return _evidence_index_payload(actions, tid, cited_action_ids=cited, limit=limit)
+
+        def cognitive_digest() -> dict[str, Any]:
+            """Compact scientific-loop state for prompts: observations, portfolio, pending experiments."""
+            try:
+                obs_all = self.db.list_cognitive_observations(run_id=run_id, target_id=tid, limit=120)
+                hyps_all = self.db.list_cognitive_hypotheses(run_id=run_id, target_id=tid, limit=200)
+                exps_all = self.db.list_cognitive_experiments(run_id=run_id, target_id=tid, limit=200)
+                plans = self.db.list_cognitive_plan_reviews(run_id=run_id, target_id=tid, limit=3)
+            except Exception:
+                return {}
+            active = [h for h in hyps_all if h.get("status") in ("open", "testing")]
+            pending = [e for e in exps_all if e.get("status") in ("planned", "running")]
+            resolved = [h for h in hyps_all if h.get("status") in ("supported", "refuted")][:4]
+            recent_obs = list(reversed(obs_all[-10:]))
+            return {
+                "summary": {
+                    "observations": len(obs_all), "hypotheses": len(hyps_all),
+                    "openHypotheses": len(active),
+                    "supportedHypotheses": sum(1 for h in hyps_all if h.get("status") == "supported"),
+                    "refutedHypotheses": sum(1 for h in hyps_all if h.get("status") == "refuted"),
+                    "parkedHypotheses": sum(1 for h in hyps_all if h.get("status") == "parked"),
+                    "experiments": len(exps_all), "pendingExperiments": len(pending),
+                    "planReviews": len(plans),
+                },
+                "observations": [{
+                    "id": o.get("id"), "surface": _clip_text(o.get("surface") or "", 120),
+                    "summary": _clip_text(o.get("summary") or "", 260),
+                    "deltaType": o.get("deltaType"), "surprise": o.get("surprise"),
+                } for o in recent_obs[:8]],
+                "activeHypotheses": [{
+                    "id": h.get("id"), "observationId": h.get("observationId"),
+                    "title": _clip_text(h.get("title") or "", 160),
+                    "status": h.get("status"), "confidence": h.get("confidence"),
+                    "uncertainty": h.get("uncertainty"),
+                    "impact": _clip_text(h.get("impact") or "", 180),
+                    "testPlan": _clip_text(h.get("testPlan") or "", 220),
+                    "killCriteria": _clip_text(h.get("killCriteria") or "", 160),
+                    "owner": h.get("agentName") or "",
+                } for h in active[:14]],
+                "recentlyResolvedHypotheses": [{
+                    "id": h.get("id"), "title": _clip_text(h.get("title") or "", 140),
+                    "status": h.get("status"), "confidence": h.get("confidence"),
+                } for h in resolved],
+                "pendingExperiments": [{
+                    "id": e.get("id"), "hypothesisId": e.get("hypothesisId"),
+                    "title": _clip_text(e.get("title") or "", 150),
+                    "test": _clip_text(e.get("test") or "", 240),
+                    "expectedIfTrue": _clip_text(e.get("expectedIfTrue") or "", 180),
+                    "expectedIfFalse": _clip_text(e.get("expectedIfFalse") or "", 180),
+                    "technique": e.get("technique"), "status": e.get("status"),
+                } for e in pending[:10]],
+                "recentExperiments": [{
+                    "id": e.get("id"), "hypothesisId": e.get("hypothesisId"),
+                    "title": _clip_text(e.get("title") or "", 140),
+                    "status": e.get("status"), "verdict": e.get("verdict"),
+                    "result": _clip_text(e.get("result") or "", 220),
+                } for e in exps_all[:6]],
+                "lastPlanReview": plans[0] if plans else None,
+                "protocol": (
+                    "Scientific loop: record observations[] (baseline vs observed delta) → create "
+                    "2–3 competing hypotheses[] per important observation (impact, uncertainty, "
+                    "testPlan, killCriteria) → plan experiments[] with expectedIfTrue/expectedIfFalse "
+                    "BEFORE testing, then complete them with observed result + verdict → update/refute "
+                    "hypotheses → planReview when planReviewDue."
+                ),
+            }
 
         def record_observation(agent: dict[str, Any], step_no: int, tool: str,
                                action_id: int | None, input_preview: str, *,
@@ -5058,6 +5512,264 @@ class RunEngine:
                               result={"ok": False, "action": action, "error": err},
                               event_type="lead.action.rejected",
                               message=f"[{agent['name']}] lead action rejected: {err}", error=err)
+            return results
+
+        def process_cognitive_actions(agent: dict[str, Any], parsed: dict[str, Any],
+                                      step_no: int, *, finalize: bool = False) -> dict[str, Any]:
+            """Apply observations / competing hypotheses / experiments / plan reviews from a turn."""
+            results: dict[str, Any] = {
+                "observations": [], "hypotheses": [], "experiments": [], "planReview": None,
+            }
+            obs_items = parsed.get("observations") or []
+            hyp_items = parsed.get("hypotheses") or []
+            exp_items = parsed.get("experiments") or []
+            plan_item = parsed.get("planReview") or {}
+            if not (obs_items or hyp_items or exp_items or plan_item):
+                return results
+
+            def log_cog(tool: str, label: str, args: dict[str, Any], result: dict[str, Any],
+                        message: str, event_type: str, severity: str = "info") -> int:
+                aid = self.db.add_action(
+                    run_id=run_id, target_id=tid, agent_id=agent["id"], tool=tool,
+                    category="cognition", label=label[:300], arguments=args,
+                    result=result, output_text=message[:700], ok=True,
+                )
+                self._event(
+                    run_id, tid, None, event_type, message[:900],
+                    {"targetId": tid, "actionId": aid, "agentId": agent["id"],
+                     "agentName": agent["name"], "step": step_no, "finalize": bool(finalize),
+                     **({"severity": severity} if severity != "info" else {})},
+                )
+                return aid
+
+            def _resolve_hyp(ref: str) -> dict[str, Any] | None:
+                ref = str(ref or "").strip()
+                if not ref:
+                    return None
+                row = self.db.get_cognitive_hypothesis(ref)
+                if row:
+                    return row
+                for h in self.db.list_cognitive_hypotheses(run_id=run_id, target_id=tid, limit=1000):
+                    if str(h.get("id") or "").startswith(ref):
+                        return h
+                return None
+
+            def _resolve_exp(ref: str) -> dict[str, Any] | None:
+                ref = str(ref or "").strip()
+                if not ref:
+                    return None
+                row = self.db.get_cognitive_experiment(ref)
+                if row:
+                    return row
+                for e in self.db.list_cognitive_experiments(run_id=run_id, target_id=tid, limit=1000):
+                    if str(e.get("id") or "").startswith(ref):
+                        return e
+                return None
+
+            # ---- observations
+            created_obs_ids: list[str] = []
+            for item in obs_items:
+                obs = self.db.create_cognitive_observation(
+                    run_id=run_id, target_id=tid, agent_id=agent["id"], agent_name=agent["name"],
+                    surface=item.get("surface") or "", summary=item.get("summary") or "",
+                    detail=item.get("detail") or "", baseline=item.get("baseline") or "",
+                    observed=item.get("observed") or "", delta_type=item.get("deltaType") or "",
+                    surprise=item.get("surprise") or "medium",
+                    evidence_action_ids=item.get("evidenceActionIds") or [],
+                )
+                created_obs_ids.append(obs["id"])
+                args = {"agentId": agent["id"], "agentName": agent["name"],
+                        "agentRole": agent.get("role") or "", "step": step_no,
+                        "finalize": bool(finalize), **item}
+                result = {"observationId": obs["id"], "observation": obs}
+                log_cog(
+                    "cognition.observe",
+                    f"{agent['name']} · observation {obs['id']}: {_clip_text(item.get('summary'), 100)}",
+                    args, result,
+                    f"[{agent['name']}] observation {obs['id']} ({_clip_text(item.get('surface'), 80)}): "
+                    f"{_clip_text(item.get('summary'), 240)}",
+                    "observation.recorded",
+                    severity="high" if item.get("surprise") == "high" else "info",
+                )
+                results["observations"].append(obs)
+
+            # ---- hypotheses (competing explanations)
+            for item in hyp_items:
+                action = item.get("action") or "create"
+                existing = _resolve_hyp(item.get("id") or "") if action == "update" else None
+                if action == "update" and existing is None:
+                    self._event(
+                        run_id, tid, None, "hypothesis.update.rejected",
+                        f"[{agent['name']}] hypothesis update rejected: unknown id {item.get('id')}"[:900],
+                        {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                         "step": step_no, "id": item.get("id")},
+                    )
+                    continue
+                if existing is None:
+                    obs_id = str(item.get("observationId") or "").strip()
+                    if not obs_id and len(created_obs_ids) == 1:
+                        obs_id = created_obs_ids[0]
+                    hyp = self.db.create_cognitive_hypothesis(
+                        run_id=run_id, target_id=tid, agent_id=agent["id"], agent_name=agent["name"],
+                        observation_id=obs_id, title=item.get("title") or "",
+                        explanation=item.get("explanation") or "", impact=item.get("impact") or "",
+                        uncertainty=item.get("uncertainty") or "medium",
+                        test_plan=item.get("testPlan") or "",
+                        kill_criteria=item.get("killCriteria") or "",
+                        status=item.get("status") or "open",
+                        confidence=item.get("confidence") or "low",
+                        evidence=item.get("evidence") or "",
+                    )
+                    event_type = "hypothesis.created"
+                    verb = "created"
+                else:
+                    fields: dict[str, Any] = {}
+                    for key in ("observationId", "title", "explanation", "impact", "uncertainty",
+                                "testPlan", "killCriteria", "status", "confidence", "evidence"):
+                        if item.get(key) is not None and str(item.get(key)).strip() != "":
+                            fields[key] = item[key]
+                    hyp = self.db.update_cognitive_hypothesis(existing["id"], **fields) or existing
+                    event_type = "hypothesis.updated"
+                    verb = "updated"
+                args = {"agentId": agent["id"], "agentName": agent["name"],
+                        "agentRole": agent.get("role") or "", "step": step_no,
+                        "finalize": bool(finalize), **item}
+                log_cog(
+                    "cognition.hypothesis",
+                    f"{agent['name']} · hypothesis {verb} {hyp['id']}: {_clip_text(hyp.get('title'), 100)}",
+                    args, {"hypothesis": hyp},
+                    f"[{agent['name']}] hypothesis {hyp['id']} {verb} ({hyp.get('status')}): "
+                    f"{_clip_text(hyp.get('title'), 200)}",
+                    event_type,
+                )
+                results["hypotheses"].append(hyp)
+
+            # ---- experiments (plan with predictions before testing, complete with verdict)
+            for item in exp_items:
+                action = item.get("action") or "plan"
+                existing = _resolve_exp(item.get("id") or "") if action in ("complete", "update") else None
+                if action in ("complete", "update") and existing is None:
+                    self._event(
+                        run_id, tid, None, "experiment.update.rejected",
+                        f"[{agent['name']}] experiment {action} rejected: unknown id {item.get('id')}"[:900],
+                        {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                         "step": step_no, "id": item.get("id")},
+                    )
+                    continue
+                if existing is None:
+                    hyp_id = str(item.get("hypothesisId") or "").strip()
+                    if not hyp_id and isinstance(item.get("hypothesisIds"), list):
+                        hyp_id = next((str(x) for x in item.get("hypothesisIds") if str(x).strip()), "")
+                    verdict = item.get("verdict") or ""
+                    status = item.get("status") or (
+                        ("completed" if verdict in ("supports", "refutes") else "inconclusive")
+                        if verdict else "planned"
+                    )
+                    exp = self.db.create_cognitive_experiment(
+                        run_id=run_id, target_id=tid, agent_id=agent["id"], agent_name=agent["name"],
+                        hypothesis_id=hyp_id, title=item.get("title") or "",
+                        test=item.get("test") or "",
+                        expected_if_true=item.get("expectedIfTrue") or "",
+                        expected_if_false=item.get("expectedIfFalse") or "",
+                        technique=item.get("technique") or "",
+                        endpoint=item.get("endpoint") or "",
+                        parameters=item.get("parameters") or [],
+                        status=status, result=item.get("result") or "",
+                        observed=item.get("observed") or "", verdict=verdict,
+                        evidence_action_ids=item.get("evidenceActionIds") or [],
+                    )
+                    event_type = "experiment.planned" if status in ("planned", "running") else "experiment.completed"
+                    verb = "planned" if status in ("planned", "running") else "completed"
+                else:
+                    fields: dict[str, Any] = {}
+                    for key in ("hypothesisId", "title", "test", "expectedIfTrue", "expectedIfFalse",
+                                "technique", "endpoint", "parameters", "status", "result", "observed",
+                                "verdict", "evidenceActionIds"):
+                        if item.get(key) is not None and (not isinstance(item.get(key), str) or item.get(key).strip() != ""):
+                            fields[key] = item[key]
+                    if action == "complete":
+                        fields.setdefault("status", "completed")
+                        if fields.get("verdict") == "inconclusive" and "status" not in item:
+                            fields["status"] = "inconclusive"
+                    exp = self.db.update_cognitive_experiment(existing["id"], **fields) or existing
+                    event_type = "experiment.completed" if exp.get("status") in ("completed", "inconclusive") else "experiment.updated"
+                    verb = "completed" if event_type == "experiment.completed" else "updated"
+                args = {"agentId": agent["id"], "agentName": agent["name"],
+                        "agentRole": agent.get("role") or "", "step": step_no,
+                        "finalize": bool(finalize), **item}
+                log_cog(
+                    "cognition.experiment",
+                    f"{agent['name']} · experiment {verb} {exp['id']}: {_clip_text(exp.get('title') or exp.get('test'), 100)}",
+                    args, {"experiment": exp},
+                    f"[{agent['name']}] experiment {exp['id']} {verb} (status={exp.get('status')}, "
+                    f"verdict={exp.get('verdict') or 'n/a'}): {_clip_text(exp.get('title') or exp.get('test'), 180)}",
+                    event_type,
+                )
+                results["experiments"].append(exp)
+                # Verdict updates the linked hypothesis so the portfolio reflects the evidence.
+                verdict = str(exp.get("verdict") or "").strip().lower()
+                if verdict in ("supports", "refutes") and exp.get("hypothesisId"):
+                    linked = _resolve_hyp(str(exp["hypothesisId"]))
+                    if linked and linked.get("status") not in ("parked", "merged"):
+                        new_status = "supported" if verdict == "supports" else "refuted"
+                        ev_extra = (f"\n[experiment {exp['id']} {verdict}] "
+                                    f"{_clip_text(exp.get('title') or exp.get('test') or '', 160)}: "
+                                    f"{_clip_text(exp.get('result') or exp.get('observed') or '', 500)}")
+                        new_evidence = ((linked.get("evidence") or "") + ev_extra).strip()[:5000]
+                        updated = self.db.update_cognitive_hypothesis(
+                            linked["id"], status=new_status,
+                            confidence="high" if verdict == "supports" else "medium",
+                            evidence=new_evidence,
+                        )
+                        if updated:
+                            self._event(
+                                run_id, tid, None, "hypothesis.updated",
+                                f"[{agent['name']}] hypothesis {updated['id']} → {new_status} by experiment {exp['id']}: "
+                                f"{_clip_text(updated.get('title'), 160)}"[:900],
+                                {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                                 "step": step_no, "hypothesisId": updated["id"],
+                                 "status": new_status, "experimentId": exp["id"],
+                                 "verdict": verdict},
+                            )
+
+            # ---- plan review
+            if plan_item:
+                saved_plan = self.db.save_cognitive_plan_review(
+                    run_id=run_id, target_id=tid, agent_id=agent["id"], agent_name=agent["name"],
+                    step=step_no, summary=plan_item.get("summary") or "",
+                    next_tests=plan_item.get("nextTests") or [],
+                    decisions=plan_item.get("decisions") or [],
+                )
+                applied_decisions: list[dict[str, Any]] = []
+                for decision in plan_item.get("decisions") or []:
+                    hyp = _resolve_hyp(str(decision.get("hypothesisId") or ""))
+                    if not hyp:
+                        continue
+                    dec = str(decision.get("decision") or "").lower()
+                    if dec in ("park", "kill"):
+                        upd = self.db.update_cognitive_hypothesis(hyp["id"], status="parked")
+                    elif dec == "merge":
+                        upd = self.db.update_cognitive_hypothesis(hyp["id"], status="merged")
+                    elif dec in ("deepen", "verify") and hyp.get("status") == "open":
+                        upd = self.db.update_cognitive_hypothesis(hyp["id"], status="testing")
+                    else:
+                        upd = hyp
+                    applied_decisions.append({
+                        "hypothesisId": hyp["id"], "decision": dec,
+                        "status": (upd or hyp).get("status"), "reason": decision.get("reason") or "",
+                    })
+                results["planReview"] = {**saved_plan, "appliedDecisions": applied_decisions}
+                args = {"agentId": agent["id"], "agentName": agent["name"],
+                        "agentRole": agent.get("role") or "", "step": step_no,
+                        "finalize": bool(finalize), **plan_item}
+                log_cog(
+                    "cognition.plan_review",
+                    f"{agent['name']} · plan review: {_clip_text(plan_item.get('summary'), 110)}",
+                    args, {"planReview": results["planReview"]},
+                    f"[{agent['name']}] plan review: {_clip_text(plan_item.get('summary'), 300)} · "
+                    f"decisions={len(applied_decisions)} nextTests={len(plan_item.get('nextTests') or [])}",
+                    "plan.review",
+                )
             return results
 
         def record_knowledge_items(agent: dict[str, Any], step_no: int,
@@ -6026,6 +6738,12 @@ class RunEngine:
 
                 max_steps = int(engine_cfg.maxStepsPerAgent)
                 step_no = 0
+                used_tokens = int(((self.db.get_agent(agent["id"]) or agent).get("tokenUsage") or {}).get("totalTokens") or 0)
+                try:
+                    agent_budget = int(getattr(
+                        engine_cfg, "rootTokenBudget" if agent.get("parentId") is None else "childTokenBudget", 0) or 0)
+                except Exception:
+                    agent_budget = 0
                 while max_steps <= 0 or step_no < max_steps - 1:
                     step_no += 1
                     if should_halt():
@@ -6048,6 +6766,56 @@ class RunEngine:
                     existing = self.db.list_findings(target_id=tid, limit=1000)
                     roster = self.db.list_agents(run_id=run_id, target_id=tid, attempt=attempt)
                     inbox_now, recent_now = take_inbox(agent["id"])
+                    fresh_budget_agent = self.db.get_agent(agent["id"]) or agent
+                    used_tokens = int(((fresh_budget_agent.get("tokenUsage") or {}).get("totalTokens") or 0))
+                    is_root_agent = agent.get("parentId") is None
+                    try:
+                        agent_budget = int(getattr(
+                            engine_cfg, "rootTokenBudget" if is_root_agent else "childTokenBudget", 0) or 0)
+                    except Exception:
+                        agent_budget = 0
+                    budget_warning = ""
+                    if agent_budget > 0 and used_tokens >= agent_budget:
+                        cap_msg = (
+                            f"Token budget reached ({used_tokens}/{agent_budget} tokens); agent parked for "
+                            "efficiency. Summarize and park unfinished lines; do not start new long-running branches."
+                        )
+                        self.db.finish_agent(agent["id"], "completed" if is_root_agent else "stopped",
+                                             summary=cap_msg[:2000])
+                        self.db.add_action(
+                            run_id=run_id, target_id=tid, agent_id=agent["id"], tool="agent.budget",
+                            category="budget", label=f"{agent['name']} · token budget reached",
+                            arguments={"agentId": agent["id"], "agentName": agent["name"],
+                                       "agentRole": agent["role"], "step": step_no,
+                                       "tokensUsed": used_tokens, "tokenBudget": agent_budget},
+                            result={"status": "budget_exhausted", "tokensUsed": used_tokens,
+                                    "tokenBudget": agent_budget},
+                            output_text=cap_msg[:600], ok=True,
+                        )
+                        self._event(
+                            run_id, tid, None, "agent.budget_exhausted",
+                            f"[{agent['name']}] {cap_msg}"[:900],
+                            {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                             "role": agent["role"], "step": step_no, "tokensUsed": used_tokens,
+                             "tokenBudget": agent_budget, "root": is_root_agent},
+                        )
+                        return self.db.get_agent(agent["id"]) or agent
+                    if agent_budget > 0 and used_tokens >= int(agent_budget * 0.8):
+                        pct_used = int(used_tokens * 100 / max(1, agent_budget))
+                        budget_warning = f"used {used_tokens}/{agent_budget} tokens ({pct_used}%)"
+                        if agent["id"] not in cognitive_budget_warned:
+                            cognitive_budget_warned.add(agent["id"])
+                            push_notice(
+                                agent["id"], "budget_warning",
+                                "Token budget warning: " + budget_warning
+                                + ". Finish the current experiment and park/avoid new long-running branches.",
+                            )
+                    budget_info = {"tokensUsed": used_tokens, "tokenBudget": agent_budget,
+                                   "warning": budget_warning}
+                    plan_every = int(getattr(engine_cfg, "planEverySteps", 0) or 0)
+                    if plan_every > 0 and (step_no == 1 or step_no % plan_every == 0):
+                        cognitive_plan_pending[agent["id"]] = True
+                    plan_due = bool(cognitive_plan_pending.get(agent["id"]))
                     with lock:
                         can_spawn = (
                             (engine_cfg.maxDepth <= 0 or agent["depth"] < engine_cfg.maxDepth)
@@ -6087,6 +6855,7 @@ class RunEngine:
                         prior_context=prior_context, resume_info=resume_info,
                         program_context=program_context,
                         leads_info=leads_digest(), observations_info=observations_digest(),
+                        cognitive=cognitive_digest(), plan_review_due=plan_due, budget=budget_info,
                     )
                     if tool_hint:
                         system += (
@@ -6196,6 +6965,10 @@ class RunEngine:
                             "skills": parsed["skills"],
                             "knowledge": parsed["knowledge"],
                             "links": parsed["links"],
+                            "observations": parsed.get("observations") or [],
+                            "hypotheses": parsed.get("hypotheses") or [],
+                            "experiments": parsed.get("experiments") or [],
+                            "planReview": parsed.get("planReview") or {},
                             "warnings": parsed.get("warnings") or [],
                             "done": parsed["done"],
                             "summary": parsed["summary"],
@@ -6211,6 +6984,10 @@ class RunEngine:
                             "skillCount": len(parsed["skills"]),
                             "knowledgeCount": len(parsed["knowledge"]),
                             "linkCount": len(parsed["links"]),
+                            "observationCount": len(parsed.get("observations") or []),
+                            "hypothesisCount": len(parsed.get("hypotheses") or []),
+                            "experimentCount": len(parsed.get("experiments") or []),
+                            "planReview": bool(parsed.get("planReview")),
                             "warningCount": len(parsed.get("warnings") or []),
                             "done": parsed["done"], "thought": parsed["thought"][:2000],
                             "summary": parsed["summary"][:2000],
@@ -6237,11 +7014,35 @@ class RunEngine:
                          "skillCount": len(parsed["skills"]),
                          "knowledgeCount": len(parsed["knowledge"]),
                          "linkCount": len(parsed["links"]),
+                         "observationCount": len(parsed.get("observations") or []),
+                         "hypothesisCount": len(parsed.get("hypotheses") or []),
+                         "experimentCount": len(parsed.get("experiments") or []),
+                         "planReview": bool(parsed.get("planReview")),
                          "warnings": parsed.get("warnings") or [],
                          "done": parsed["done"],
                          "provider": step_result.provider, "model": step_result.model,
                          "durationMs": step_result.duration_ms, "usage": step_result.usage()},
                     )
+                    if parsed.get("planReview"):
+                        cognitive_plan_pending[agent["id"]] = False
+                    elif plan_due:
+                        push_notice(
+                            agent["id"], "plan_review_required",
+                            "Plan review was due this step but planReview was missing. Include a non-empty "
+                            "planReview object (summary, decisions for existing hypotheses, ranked nextTests) "
+                            "in your next response.",
+                        )
+                    for inbox_item in (inbox_now or []):
+                        if (isinstance(inbox_item, dict) and inbox_item.get("kind") == "operator_task"
+                                and inbox_item.get("taskId")):
+                            ack_text = (
+                                str(parsed.get("summary") or "").strip()
+                                if parsed.get("done") else str(parsed.get("thought") or "").strip()
+                            ) or "Acknowledged by agent."
+                            self._complete_operator_task(
+                                run_id, tid, int(inbox_item["taskId"]), agent, ack_text,
+                                status="completed",
+                            )
                     if parsed.get("warnings"):
                         self._event(
                             run_id, tid, None, "agent.warning",
@@ -6255,7 +7056,7 @@ class RunEngine:
                         "summary": str(parsed.get("summary") or "")[:500], "done": parsed["done"],
                         "spawned": [], "mcp": [], "sandbox": [], "findings": [], "leads": [],
                         "messages": parsed["messages"], "skills": [],
-                        "knowledge": [], "links": [],
+                        "knowledge": [], "links": [], "cognitive": {},
                         "warnings": parsed.get("warnings") or [],
                     }
 
@@ -6620,6 +7421,15 @@ class RunEngine:
                     lead_results = process_lead_actions(agent, parsed.get("leads") or [], step_no)
                     step_record["leads"].extend(lead_results)
 
+                    # ---- tool: Cognitive Core (observations → hypotheses → experiments → plan review)
+                    cognitive_results = process_cognitive_actions(agent, parsed, step_no)
+                    step_record["cognitive"] = {
+                        "observations": [o.get("id") for o in cognitive_results.get("observations") or []],
+                        "hypotheses": [h.get("id") for h in cognitive_results.get("hypotheses") or []],
+                        "experiments": [e.get("id") for e in cognitive_results.get("experiments") or []],
+                        "planReviewId": (cognitive_results.get("planReview") or {}).get("id"),
+                    }
+
                     # ---- tool: record knowledge graph entities/links
                     record_knowledge_items(agent, step_no, parsed["knowledge"], parsed["links"], step_record)
 
@@ -6773,6 +7583,7 @@ class RunEngine:
                     prior_context=prior_context, resume_info=resume_info,
                     roster=roster_final, program_context=program_context,
                     leads_info=leads_digest(), observations_info=observations_digest(),
+                    cognitive=cognitive_digest(), budget={"tokensUsed": used_tokens, "tokenBudget": agent_budget},
                 )
                 final_result = None
                 parsed_final: dict[str, Any] | None = None
@@ -6966,6 +7777,20 @@ class RunEngine:
                 final_step_record["leads"] = process_lead_actions(
                     agent, parsed_final.get("leads") or [], step_no, finalize=True,
                 )
+                final_cog = process_cognitive_actions(agent, parsed_final, step_no, finalize=True)
+                final_step_record["cognitive"] = {
+                    "observations": [o.get("id") for o in final_cog.get("observations") or []],
+                    "hypotheses": [h.get("id") for h in final_cog.get("hypotheses") or []],
+                    "experiments": [e.get("id") for e in final_cog.get("experiments") or []],
+                    "planReviewId": (final_cog.get("planReview") or {}).get("id"),
+                }
+                for inbox_item in (inbox_now or []):
+                    if (isinstance(inbox_item, dict) and inbox_item.get("kind") == "operator_task"
+                            and inbox_item.get("taskId")):
+                        self._complete_operator_task(
+                            run_id, tid, int(inbox_item["taskId"]), agent,
+                            str(parsed_final.get("summary") or "Acknowledged by agent."), status="completed",
+                        )
                 record_knowledge_items(agent, step_no, parsed_final["knowledge"], parsed_final["links"],
                                        final_step_record)
                 merge_agent_coverage(agent, parsed_final["coverage"], finalize=True)

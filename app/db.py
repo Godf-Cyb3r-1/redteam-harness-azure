@@ -366,6 +366,84 @@ CREATE TABLE IF NOT EXISTS observations (
 );
 CREATE INDEX IF NOT EXISTS idx_observations_run ON observations(run_id, id);
 CREATE INDEX IF NOT EXISTS idx_observations_target ON observations(target_id, id);
+
+-- Cognitive Core: structured observations, competing hypotheses, discriminating experiments and plan reviews.
+CREATE TABLE IF NOT EXISTS cognitive_observations (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  agent_id TEXT,
+  agent_name TEXT NOT NULL DEFAULT '',
+  surface TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  baseline TEXT NOT NULL DEFAULT '',
+  observed TEXT NOT NULL DEFAULT '',
+  delta_type TEXT NOT NULL DEFAULT '',
+  surprise TEXT NOT NULL DEFAULT 'medium',
+  evidence_actions_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cog_obs_run ON cognitive_observations(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_cog_obs_target ON cognitive_observations(target_id, created_at);
+CREATE TABLE IF NOT EXISTS cognitive_hypotheses (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  observation_id TEXT NOT NULL DEFAULT '',
+  agent_id TEXT,
+  agent_name TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  explanation TEXT NOT NULL DEFAULT '',
+  impact TEXT NOT NULL DEFAULT '',
+  uncertainty TEXT NOT NULL DEFAULT 'medium',
+  test_plan TEXT NOT NULL DEFAULT '',
+  kill_criteria TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open',
+  confidence TEXT NOT NULL DEFAULT 'low',
+  evidence TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cog_hyp_run ON cognitive_hypotheses(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_cog_hyp_target ON cognitive_hypotheses(target_id, status);
+CREATE TABLE IF NOT EXISTS cognitive_experiments (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  hypothesis_id TEXT NOT NULL DEFAULT '',
+  agent_id TEXT,
+  agent_name TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  test TEXT NOT NULL DEFAULT '',
+  expected_if_true TEXT NOT NULL DEFAULT '',
+  expected_if_false TEXT NOT NULL DEFAULT '',
+  technique TEXT NOT NULL DEFAULT '',
+  endpoint TEXT NOT NULL DEFAULT '',
+  parameters_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'planned',
+  result TEXT NOT NULL DEFAULT '',
+  observed TEXT NOT NULL DEFAULT '',
+  verdict TEXT NOT NULL DEFAULT '',
+  evidence_actions_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cog_exp_run ON cognitive_experiments(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_cog_exp_target ON cognitive_experiments(target_id, status);
+CREATE TABLE IF NOT EXISTS cognitive_plan_reviews (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  agent_id TEXT,
+  agent_name TEXT NOT NULL DEFAULT '',
+  step INTEGER,
+  summary TEXT NOT NULL DEFAULT '',
+  next_tests_json TEXT NOT NULL DEFAULT '[]',
+  decisions_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cog_plan_run ON cognitive_plan_reviews(run_id, id);
 """
 
 
@@ -1991,6 +2069,348 @@ class Database:
                 (run_id,),
             ).fetchall()
         return {str(r["agent_id"]): self._usage_totals_from_row(r) for r in rows}
+
+    # ------------------------------------------------------------------ cognitive core
+    @staticmethod
+    def _cog_obs_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"], "runId": row["run_id"], "targetId": row["target_id"],
+            "agentId": row["agent_id"], "agentName": row["agent_name"],
+            "surface": row["surface"], "summary": row["summary"], "detail": row["detail"],
+            "baseline": row["baseline"], "observed": row["observed"],
+            "deltaType": row["delta_type"], "surprise": row["surprise"],
+            "evidenceActionIds": _unjson(row["evidence_actions_json"], []),
+            "createdAt": row["created_at"],
+        }
+
+    @staticmethod
+    def _cog_hyp_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"], "runId": row["run_id"], "targetId": row["target_id"],
+            "observationId": row["observation_id"], "agentId": row["agent_id"],
+            "agentName": row["agent_name"], "title": row["title"],
+            "explanation": row["explanation"], "impact": row["impact"],
+            "uncertainty": row["uncertainty"], "testPlan": row["test_plan"],
+            "killCriteria": row["kill_criteria"], "status": row["status"],
+            "confidence": row["confidence"], "evidence": row["evidence"],
+            "createdAt": row["created_at"], "updatedAt": row["updated_at"],
+        }
+
+    @staticmethod
+    def _cog_exp_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"], "runId": row["run_id"], "targetId": row["target_id"],
+            "hypothesisId": row["hypothesis_id"], "agentId": row["agent_id"],
+            "agentName": row["agent_name"], "title": row["title"], "test": row["test"],
+            "expectedIfTrue": row["expected_if_true"], "expectedIfFalse": row["expected_if_false"],
+            "technique": row["technique"], "endpoint": row["endpoint"],
+            "parameters": _unjson(row["parameters_json"], []), "status": row["status"],
+            "result": row["result"], "observed": row["observed"], "verdict": row["verdict"],
+            "evidenceActionIds": _unjson(row["evidence_actions_json"], []),
+            "createdAt": row["created_at"], "updatedAt": row["updated_at"],
+        }
+
+    @staticmethod
+    def _cog_plan_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]), "runId": row["run_id"], "targetId": row["target_id"],
+            "agentId": row["agent_id"], "agentName": row["agent_name"], "step": row["step"],
+            "summary": row["summary"], "nextTests": _unjson(row["next_tests_json"], []),
+            "decisions": _unjson(row["decisions_json"], []), "createdAt": row["created_at"],
+        }
+
+    def create_cognitive_observation(self, *, run_id: str, target_id: str, agent_id: str | None,
+                                     agent_name: str = "", surface: str = "", summary: str,
+                                     detail: str = "", baseline: str = "", observed: str = "",
+                                     delta_type: str = "", surprise: str = "medium",
+                                     evidence_action_ids: list[int] | None = None) -> dict[str, Any]:
+        obs_id = f"obs-{secrets_token_hex()[:12]}"
+        ts = now_iso()
+        with self.session() as c:
+            c.execute(
+                """INSERT INTO cognitive_observations(id,run_id,target_id,agent_id,agent_name,surface,
+                   summary,detail,baseline,observed,delta_type,surprise,evidence_actions_json,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (obs_id, run_id, target_id, agent_id, str(agent_name or "")[:120],
+                 str(surface or "")[:400], str(summary or "")[:800], str(detail or "")[:6000],
+                 str(baseline or "")[:1500], str(observed or "")[:2500], str(delta_type or "")[:120],
+                 str(surprise or "medium")[:20], _j(evidence_action_ids or []), ts),
+            )
+            row = c.execute("SELECT * FROM cognitive_observations WHERE id=?", (obs_id,)).fetchone()
+        return self._cog_obs_row(row)
+
+    def get_cognitive_observation(self, obs_id: str) -> dict[str, Any] | None:
+        with self.session() as c:
+            row = c.execute("SELECT * FROM cognitive_observations WHERE id=?", (obs_id,)).fetchone()
+        return self._cog_obs_row(row) if row else None
+
+    def list_cognitive_observations(self, *, run_id: str | None = None, target_id: str | None = None,
+                                    limit: int = 100, newest_first: bool = False) -> list[dict[str, Any]]:
+        cap = max(1, min(int(limit or 100), 1000))
+        where: list[str] = []
+        params: list[Any] = []
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if target_id:
+            where.append("target_id=?")
+            params.append(target_id)
+        sql = "SELECT * FROM cognitive_observations"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?" if newest_first else " ORDER BY created_at ASC, rowid ASC LIMIT ?"
+        params.append(cap)
+        with self.session() as c:
+            rows = c.execute(sql, params).fetchall()
+        return [self._cog_obs_row(r) for r in rows]
+
+    def create_cognitive_hypothesis(self, *, run_id: str, target_id: str, agent_id: str | None,
+                                    agent_name: str = "", observation_id: str = "", title: str,
+                                    explanation: str = "", impact: str = "", uncertainty: str = "medium",
+                                    test_plan: str = "", kill_criteria: str = "", status: str = "open",
+                                    confidence: str = "low", evidence: str = "") -> dict[str, Any]:
+        hyp_id = f"hyp-{secrets_token_hex()[:12]}"
+        ts = now_iso()
+        with self.session() as c:
+            c.execute(
+                """INSERT INTO cognitive_hypotheses(id,run_id,target_id,observation_id,agent_id,agent_name,
+                   title,explanation,impact,uncertainty,test_plan,kill_criteria,status,confidence,evidence,
+                   created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (hyp_id, run_id, target_id, str(observation_id or "")[:80], agent_id,
+                 str(agent_name or "")[:120], str(title or "")[:400], str(explanation or "")[:5000],
+                 str(impact or "")[:1500], str(uncertainty or "medium")[:20], str(test_plan or "")[:3000],
+                 str(kill_criteria or "")[:1500], str(status or "open")[:30],
+                 str(confidence or "low")[:20], str(evidence or "")[:5000], ts, ts),
+            )
+            row = c.execute("SELECT * FROM cognitive_hypotheses WHERE id=?", (hyp_id,)).fetchone()
+        return self._cog_hyp_row(row)
+
+    def get_cognitive_hypothesis(self, hyp_id: str) -> dict[str, Any] | None:
+        with self.session() as c:
+            row = c.execute("SELECT * FROM cognitive_hypotheses WHERE id=?", (hyp_id,)).fetchone()
+        return self._cog_hyp_row(row) if row else None
+
+    def update_cognitive_hypothesis(self, hyp_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {"observation_id": "observationId", "title": "title", "explanation": "explanation",
+                   "impact": "impact", "uncertainty": "uncertainty", "test_plan": "testPlan",
+                   "kill_criteria": "killCriteria", "status": "status", "confidence": "confidence",
+                   "evidence": "evidence"}
+        sets: list[str] = []
+        params: list[Any] = []
+        for src, key in allowed.items():
+            camel = key if key in ("observationId", "testPlan", "killCriteria") else None
+            val = None
+            if camel and camel in fields:
+                val = fields.get(camel)
+            elif key in fields:
+                val = fields.get(key)
+            elif src in fields:
+                val = fields.get(src)
+            if val is None:
+                continue
+            sets.append(f"{src}=?")
+            if src == "observation_id":
+                params.append(str(val)[:80])
+            elif src in ("uncertainty", "status", "confidence"):
+                params.append(str(val)[:30])
+            elif src in ("title", "impact", "kill_criteria"):
+                params.append(str(val)[:1500] if src != "title" else str(val)[:400])
+            elif src == "explanation":
+                params.append(str(val)[:5000])
+            else:
+                params.append(str(val)[:5000])
+        if not sets:
+            return self.get_cognitive_hypothesis(hyp_id)
+        sets.append("updated_at=?")
+        params.append(now_iso())
+        params.append(hyp_id)
+        with self.session() as c:
+            c.execute(f"UPDATE cognitive_hypotheses SET {', '.join(sets)} WHERE id=?", params)
+            row = c.execute("SELECT * FROM cognitive_hypotheses WHERE id=?", (hyp_id,)).fetchone()
+        return self._cog_hyp_row(row) if row else None
+
+    def list_cognitive_hypotheses(self, *, run_id: str | None = None, target_id: str | None = None,
+                                  status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        cap = max(1, min(int(limit or 200), 1000))
+        where: list[str] = []
+        params: list[Any] = []
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if target_id:
+            where.append("target_id=?")
+            params.append(target_id)
+        if status:
+            where.append("status=?")
+            params.append(status)
+        sql = "SELECT * FROM cognitive_hypotheses"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY updated_at DESC, rowid DESC LIMIT ?"
+        params.append(cap)
+        with self.session() as c:
+            rows = c.execute(sql, params).fetchall()
+        return [self._cog_hyp_row(r) for r in rows]
+
+    def create_cognitive_experiment(self, *, run_id: str, target_id: str, agent_id: str | None,
+                                    agent_name: str = "", hypothesis_id: str = "", title: str = "",
+                                    test: str = "", expected_if_true: str = "", expected_if_false: str = "",
+                                    technique: str = "", endpoint: str = "", parameters: list[Any] | None = None,
+                                    status: str = "planned", result: str = "", observed: str = "",
+                                    verdict: str = "", evidence_action_ids: list[int] | None = None) -> dict[str, Any]:
+        exp_id = f"exp-{secrets_token_hex()[:12]}"
+        ts = now_iso()
+        with self.session() as c:
+            c.execute(
+                """INSERT INTO cognitive_experiments(id,run_id,target_id,hypothesis_id,agent_id,agent_name,
+                   title,test,expected_if_true,expected_if_false,technique,endpoint,parameters_json,status,
+                   result,observed,verdict,evidence_actions_json,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (exp_id, run_id, target_id, str(hypothesis_id or "")[:80], agent_id,
+                 str(agent_name or "")[:120], str(title or "")[:400], str(test or "")[:4000],
+                 str(expected_if_true or "")[:1500], str(expected_if_false or "")[:1500],
+                 str(technique or "")[:200], str(endpoint or "")[:400], _j(parameters or []),
+                 str(status or "planned")[:30], str(result or "")[:4000], str(observed or "")[:2500],
+                 str(verdict or "")[:30], _j(evidence_action_ids or []), ts, ts),
+            )
+            row = c.execute("SELECT * FROM cognitive_experiments WHERE id=?", (exp_id,)).fetchone()
+        return self._cog_exp_row(row)
+
+    def get_cognitive_experiment(self, exp_id: str) -> dict[str, Any] | None:
+        with self.session() as c:
+            row = c.execute("SELECT * FROM cognitive_experiments WHERE id=?", (exp_id,)).fetchone()
+        return self._cog_exp_row(row) if row else None
+
+    def update_cognitive_experiment(self, exp_id: str, **fields: Any) -> dict[str, Any] | None:
+        column_map = {
+            "hypothesis_id": "hypothesisId", "title": "title", "test": "test",
+            "expected_if_true": "expectedIfTrue", "expected_if_false": "expectedIfFalse",
+            "technique": "technique", "endpoint": "endpoint", "parameters": "parameters",
+            "status": "status", "result": "result", "observed": "observed", "verdict": "verdict",
+            "evidence_action_ids": "evidenceActionIds",
+        }
+        sets: list[str] = []
+        params: list[Any] = []
+        for col, camel in column_map.items():
+            if camel in fields:
+                val = fields.get(camel)
+            elif col in fields:
+                val = fields.get(col)
+            else:
+                continue
+            if val is None:
+                continue
+            if col == "parameters":
+                sets.append("parameters_json=?")
+                params.append(_j(val if isinstance(val, list) else [val]))
+            elif col == "evidence_action_ids":
+                sets.append("evidence_actions_json=?")
+                params.append(_j(val if isinstance(val, list) else []))
+            elif col in ("hypothesis_id", "technique", "endpoint", "status", "verdict"):
+                limit = 80 if col in ("hypothesis_id", "status", "verdict") else 400
+                sets.append(f"{col}=?")
+                params.append(str(val)[:limit])
+            elif col in ("expected_if_true", "expected_if_false"):
+                sets.append(f"{col}=?")
+                params.append(str(val)[:1500])
+            else:
+                sets.append(f"{col}=?")
+                params.append(str(val)[:4000] if col in ("title", "test", "result") else str(val)[:2500])
+        if not sets:
+            return self.get_cognitive_experiment(exp_id)
+        sets.append("updated_at=?")
+        params.append(now_iso())
+        params.append(exp_id)
+        with self.session() as c:
+            c.execute(f"UPDATE cognitive_experiments SET {', '.join(sets)} WHERE id=?", params)
+            row = c.execute("SELECT * FROM cognitive_experiments WHERE id=?", (exp_id,)).fetchone()
+        return self._cog_exp_row(row) if row else None
+
+    def list_cognitive_experiments(self, *, run_id: str | None = None, target_id: str | None = None,
+                                   hypothesis_id: str | None = None, status: str | None = None,
+                                   limit: int = 200) -> list[dict[str, Any]]:
+        cap = max(1, min(int(limit or 200), 1000))
+        where: list[str] = []
+        params: list[Any] = []
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if target_id:
+            where.append("target_id=?")
+            params.append(target_id)
+        if hypothesis_id:
+            where.append("hypothesis_id=?")
+            params.append(hypothesis_id)
+        if status:
+            where.append("status=?")
+            params.append(status)
+        sql = "SELECT * FROM cognitive_experiments"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(cap)
+        with self.session() as c:
+            rows = c.execute(sql, params).fetchall()
+        return [self._cog_exp_row(r) for r in rows]
+
+    def save_cognitive_plan_review(self, *, run_id: str, target_id: str, agent_id: str | None,
+                                   agent_name: str = "", step: int | None = None, summary: str = "",
+                                   next_tests: list[Any] | None = None,
+                                   decisions: list[Any] | None = None) -> dict[str, Any]:
+        with self.session() as c:
+            cur = c.execute(
+                """INSERT INTO cognitive_plan_reviews(run_id,target_id,agent_id,agent_name,step,summary,
+                   next_tests_json,decisions_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (run_id, target_id, agent_id, str(agent_name or "")[:120], step,
+                 str(summary or "")[:4000], _j(next_tests or []), _j(decisions or []), now_iso()),
+            )
+            row = c.execute("SELECT * FROM cognitive_plan_reviews WHERE id=?", (cur.lastrowid,)).fetchone()
+        return self._cog_plan_row(row)
+
+    def list_cognitive_plan_reviews(self, *, run_id: str | None = None, target_id: str | None = None,
+                                    limit: int = 50) -> list[dict[str, Any]]:
+        cap = max(1, min(int(limit or 50), 500))
+        where: list[str] = []
+        params: list[Any] = []
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if target_id:
+            where.append("target_id=?")
+            params.append(target_id)
+        sql = "SELECT * FROM cognitive_plan_reviews"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(cap)
+        with self.session() as c:
+            rows = c.execute(sql, params).fetchall()
+        return [self._cog_plan_row(r) for r in rows]
+
+    def cognitive_summary(self, run_id: str, target_id: str | None = None) -> dict[str, Any]:
+        def count(table: str, where_extra: str = "", params_extra: tuple[Any, ...] = ()) -> int:
+            sql = f"SELECT COUNT(*) AS n FROM {table} WHERE run_id=?"
+            params: list[Any] = [run_id]
+            if target_id:
+                sql += " AND target_id=?"
+                params.append(target_id)
+            if where_extra:
+                sql += " AND " + where_extra
+                params.extend(params_extra)
+            with self.session() as c:
+                return int(c.execute(sql, params).fetchone()["n"])
+        return {
+            "runId": run_id, "targetId": target_id,
+            "observations": count("cognitive_observations"),
+            "hypotheses": count("cognitive_hypotheses"),
+            "openHypotheses": count("cognitive_hypotheses", "status IN ('open','testing')"),
+            "supportedHypotheses": count("cognitive_hypotheses", "status='supported'"),
+            "refutedHypotheses": count("cognitive_hypotheses", "status='refuted'"),
+            "experiments": count("cognitive_experiments"),
+            "plannedExperiments": count("cognitive_experiments", "status IN ('planned','running')"),
+            "completedExperiments": count("cognitive_experiments", "status IN ('completed','inconclusive')"),
+            "planReviews": count("cognitive_plan_reviews"),
+        }
 
 
 def _duration_ms(start: str | None, end: str | None) -> int | None:

@@ -569,11 +569,31 @@ def create_app(config: AppConfig) -> FastAPI:
     def get_run_trace(run_id: str) -> dict[str, Any]:
         run = run_detail(run_id)
         actions = db.list_actions(run_id)
+        try:
+            cognitive_summary = db.cognitive_summary(run_id)
+        except Exception:
+            cognitive_summary = {}
         return {"run": run, "agents": run["agents"], "actions": actions,
                 "tools": summarize_run_tools(run, actions, run["agents"]),
                 "leads": db.list_leads(run_id=run_id, limit=1000),
                 "observations": db.list_observations(run_id=run_id, limit=500),
+                "cognitive": cognitive_summary,
                 "findings": db.list_run_findings(run_id)}
+
+    @app.get("/api/runs/{run_id}/cognitive")
+    def get_run_cognitive(run_id: str, targetId: str | None = Query(default=None),
+                          limit: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:
+        if db.get_run(run_id) is None:
+            raise HTTPException(404, f"Run '{run_id}' not found.")
+        return {
+            "runId": run_id,
+            "targetId": targetId,
+            "summary": db.cognitive_summary(run_id, targetId),
+            "observations": db.list_cognitive_observations(run_id=run_id, target_id=targetId, limit=limit),
+            "hypotheses": db.list_cognitive_hypotheses(run_id=run_id, target_id=targetId, limit=limit),
+            "experiments": db.list_cognitive_experiments(run_id=run_id, target_id=targetId, limit=limit),
+            "planReviews": db.list_cognitive_plan_reviews(run_id=run_id, target_id=targetId, limit=min(limit, 100)),
+        }
 
     @app.get("/api/runs/{run_id}/tools")
     def get_run_tools(run_id: str) -> dict[str, Any]:
