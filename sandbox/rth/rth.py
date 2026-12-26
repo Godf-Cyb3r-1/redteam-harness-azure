@@ -26,6 +26,82 @@ class RthError(RuntimeError):
     pass
 
 
+class BatchResult:
+    """Result of a workbench batch: iterable over response rows AND dict-like for metadata.
+
+    Common LLM script patterns all work:
+        for r in res: r.get("status")         # iterates response row dicts
+        res[0]["bodyPreview"]
+        res.summary / res["summary"]          # metadata
+        res.results / res["results"]          # row list
+    """
+
+    def __init__(self, doc: dict[str, Any]) -> None:
+        self._doc = doc or {}
+
+    @property
+    def raw(self) -> dict[str, Any]:
+        return self._doc
+
+    @property
+    def results(self) -> list[dict[str, Any]]:
+        rows = self._doc.get("results")
+        return rows if isinstance(rows, list) else []
+
+    @property
+    def summary(self) -> dict[str, Any]:
+        s = self._doc.get("summary")
+        return s if isinstance(s, dict) else {}
+
+    @property
+    def vars(self) -> dict[str, Any]:
+        v = self._doc.get("vars")
+        return v if isinstance(v, dict) else {}
+
+    @property
+    def phases(self) -> list[dict[str, Any]]:
+        ph = self._doc.get("phases")
+        return ph if isinstance(ph, list) else []
+
+    @property
+    def ok(self) -> bool:
+        return bool(self._doc.get("ok"))
+
+    def __iter__(self):
+        return iter(self.results)
+
+    def __len__(self) -> int:
+        return len(self.results)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self.results[key]
+        if isinstance(key, slice):
+            return self.results[key]
+        return self._doc[key]
+
+    def __contains__(self, key) -> bool:
+        return key in self._doc
+
+    def get(self, key: str, default=None):
+        return self._doc.get(key, default)
+
+    def keys(self):
+        return self._doc.keys()
+
+    def items(self):
+        return self._doc.items()
+
+    def values(self):
+        return self._doc.values()
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._doc)
+
+    def __repr__(self) -> str:
+        return f"BatchResult(requests={len(self.results)}, summary={self.summary!r})"
+
+
 def _binary() -> str:
     return os.environ.get("RTH_BIN", "rth")
 
@@ -86,17 +162,19 @@ class Workbench:
         Request fields: name, method, url, headers, body, session, timeoutMs.
         Use {{var}} placeholders and an ``extract`` map ({var: {from, json|header|regex}})
         for chained multi-phase plans, or call batch() repeatedly from Python.
+        Returns BatchResult: iterate `for r in res:` for row dicts, or access
+        res.summary / res.vars / res.results / res["summary"].
         """
         plan: dict[str, Any] = {"requests": list(requests or [])}
         if extract:
             plan["extract"] = extract
         if base_url:
             plan["baseUrl"] = base_url
-        return self.run(plan, timeout=timeout)
+        return BatchResult(self.run(plan, timeout=timeout))
 
-    def phases(self, phases: list[dict[str, Any]], *, timeout: float = 180.0) -> dict[str, Any]:
+    def phases(self, phases: list[dict[str, Any]], *, timeout: float = 180.0) -> BatchResult:
         """Run multi-phase plan with templating/extraction across phases."""
-        return self.run({"phases": list(phases or [])}, timeout=timeout)
+        return BatchResult(self.run({"phases": list(phases or [])}, timeout=timeout))
 
 
 def summarize(result: dict[str, Any], *, max_rows: int = 60, max_preview: int = 240) -> str:

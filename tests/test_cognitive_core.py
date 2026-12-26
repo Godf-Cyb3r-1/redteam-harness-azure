@@ -436,6 +436,7 @@ def test_rth_script_action_end_to_end(lab_server, make_app, fake_llm):
     stdout = scripts[0]["result"]["stdout"]
     assert "requests=1" in stdout and "200" in stdout, stdout
     assert "BYSTATUS {'200': 1}" in stdout, stdout
+    assert "ROW 200 root" in stdout, stdout
     types = {e["type"] for e in run_events(client, run_id)}
     assert "script.started" in types and "script.run" in types
 

@@ -261,8 +261,10 @@ _SCRIPT_ITEM_SCHEMA: dict[str, Any] = {
                 "Python script executed in the agent sandbox. Use the Rust-backed rth workbench for "
                 "multi-request probes: `from rth import Workbench, summarize`; "
                 "`wb = Workbench(scope='<scope>')`; `res = wb.batch([{...}, ...])`; `print(summarize(res))`. "
-                "Requests support method/url/headers/body/session/timeoutMs and {{var}} placeholders; "
-                "batch() returns status/headers/bodyPreview/bodySha256/artifact and full body is in artifacts. "
+                "batch() returns a BatchResult: `for r in res:` iterates row dicts with "
+                "status/headers/bodyPreview/bodySha256/artifact, and `res.summary` / `res['summary']` / "
+                "`res.results` give metadata; full response body is stored in the artifact file. "
+                "Requests support method/url/headers/body/session/timeoutMs and {{var}} placeholders. "
                 "Use `wb.phases([...])` with extract {var:{from,json|header|regex}} for chained requests. "
                 "Print only a compact summary/deltas so stdout stays useful."
             ),

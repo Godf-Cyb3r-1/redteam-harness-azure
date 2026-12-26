@@ -344,6 +344,8 @@ def _fake_agent(server: Any, user: dict[str, Any]) -> dict[str, Any]:
                 f"wb = Workbench(scope={host!r}, base_url={origin!r})\n"
                 "res = wb.batch([{'name': 'root', 'url': '/'}])\n"
                 "print(summarize(res))\n"
+                "for row in res:\n"
+                "    print('ROW', row.get('status'), row.get('name'))\n"
                 "print('BYSTATUS', res['summary']['byStatus'])\n"
             )
             out["script"] = [{"name": "probe", "code": code, "timeoutSeconds": 30}]
