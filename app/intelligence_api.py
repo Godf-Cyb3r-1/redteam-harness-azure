@@ -102,6 +102,31 @@ def register_routes(app: Any, db: Any, settings: Any = None) -> None:
         return {"investigationId": investigation_id,
                 "verifications": intelligence.verification_history(db, investigation_id)}
 
+    @app.post("/api/targets/{target_id}/application-graph/workflows")
+    def ingest_workflow(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        wf = payload.get("workflow") if isinstance(payload.get("workflow"), dict) else payload
+        if not isinstance(wf, dict) or not (wf.get("operations") or wf.get("states")):
+            raise HTTPException(400, "Workflow payload needs operations or states.")
+        return intelligence.ingest_workflow(db, target_id, wf, source=str(payload.get("source") or "operator"))
+
+    @app.get("/api/targets/{target_id}/invariants")
+    def list_invariants(target_id: str) -> dict[str, Any]:
+        invs = intelligence.list_invariants(db, target_id)
+        return {"targetId": target_id, "invariants": invs, "count": len(invs)}
+
+    @app.post("/api/targets/{target_id}/invariants/generate")
+    def generate_invariants(target_id: str) -> dict[str, Any]:
+        invs = intelligence.generate_invariants(db, target_id)
+        return {"targetId": target_id, "invariants": invs, "count": len(invs)}
+
+    @app.post("/api/targets/{target_id}/investigations/generate-plans")
+    def generate_plans(target_id: str) -> dict[str, Any]:
+        return intelligence.generate_investigation_plans(db, target_id)
+
+    @app.get("/api/targets/{target_id}/discovery-efficiency")
+    def discovery_efficiency(target_id: str) -> dict[str, Any]:
+        return intelligence.discovery_efficiency_report(db, target_id)
+
     @app.get("/api/targets/{target_id}/coverage-intelligence")
     def coverage_intelligence(target_id: str) -> dict[str, Any]:
         return intelligence.coverage_summary(db, target_id)

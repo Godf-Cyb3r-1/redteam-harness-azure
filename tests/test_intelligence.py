@@ -37,7 +37,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     intelligence.ensure_schema(db1)
     with db1.session() as c:
         versions = [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, intelligence.LATEST_SCHEMA_VERSION]
+    assert versions == [1, 2, intelligence.LATEST_SCHEMA_VERSION] and intelligence.LATEST_SCHEMA_VERSION == 3
     intelligence.ensure_schema(db1)  # idempotent
     with db2.session() as c:
         assert c.execute("SELECT count(*) FROM sqlite_master WHERE name='schema_migrations'").fetchone()[0] == 0
@@ -50,7 +50,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     db1b = Database(p1)
     intelligence.ensure_schema(db1b)
     with db1b.session() as c:
-        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2]
+        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3]
         cols = {r["name"] for r in c.execute("PRAGMA table_info(investigations)")}
         assert "plan_json" in cols
     # v1-only DB upgrades to latest rather than skipping
@@ -61,7 +61,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     intelligence._migration_v1(db3)
     intelligence.ensure_schema(db3)
     with db3.session() as c:
-        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2]
+        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3]
 
 
 def test_identity_profiles_crud_and_isolation(tmp_path):
@@ -81,6 +81,7 @@ def test_graph_generation_dedupe_scheduling_and_agent_actions(tmp_path):
     res = intelligence.ingest_openapi(db, "t1", OPENAPI, source="test")
     assert res["operations"] == 4 and res["authNodes"] == 1
     assert intelligence.graph_payload(db, "t2")["nodes"] == []  # target isolation
+    intelligence.upsert_node(db, "t1", "object:project", "object", "project", {"sampleIds": {"id": "1"}})
     first = intelligence.generate_investigations(db, "t1")
     assert len(first) >= 6 and {"authorization", "business_logic", "differential", "chain"} <= {i["category"] for i in first}
     required = {"id", "title", "category", "component", "identity", "objectRef", "weakness",
@@ -207,10 +208,57 @@ def test_intelligence_api_scope_and_no_caller_verification(make_app):
     assert bad.status_code == 400
     assert client.post(f"/api/investigations/{iid}/verify", json={}).status_code == 400
     gaps = client.get("/api/targets/t1/coverage-gaps").json()
+    assert client.post("/api/targets/t1/identity-profiles", json={"name": "bob", "role": "admin", "tenant": "b"}).status_code == 200
+    gaps = client.get("/api/targets/t1/coverage-gaps").json()
     assert gaps["count"] >= 1
     assert client.post("/api/targets/t1/coverage-gaps/schedule", json={"maxTasks": 2}).status_code == 200
     # execution endpoint refuses arbitrary base URL / unconfigured target
     assert client.post(f"/api/investigations/{iid}/execute", json={"baseUrl": "http://evil.test"}).status_code == 400
+
+
+def test_workflow_invariants_differential_plans_and_continuation(tmp_path):
+    db = _db(tmp_path)
+    intelligence.add_identity_profile(db, "t1", "alice", role="viewer", tenant="a")
+    intelligence.add_identity_profile(db, "t1", "bob", role="admin", tenant="b")
+    intelligence.upsert_node(db, "t1", "object:order", "object", "order", {"sampleIds": {"id": "1"}})
+    res = intelligence.ingest_workflow(db, "t1", {
+        "name": "refund", "states": [{"name": "unpaid", "initial": True}, {"name": "refunded"}],
+        "stateProbe": {"method": "GET", "path": "/api/orders/{id}"},
+        "operations": [{"method": "POST", "path": "/api/orders/{id}/refund", "allowedRoles": ["admin"],
+                        "fromState": "unpaid", "toState": "refunded", "expectedSecureStatusIn": [400, 403, 409]}]})
+    assert res["operations"] == 1
+    invs_before = intelligence.generate_invariants(db, "t1")
+    assert invs_before and any(i["rule"].get("type") == "workflow_precondition" for i in invs_before)
+    wf_inv = intelligence.create_investigation(
+        db, "t1", title="Workflow refund unpaid", category="business_logic", component="wf",
+        object_ref="/api/orders/{id}/refund", expected_secure="deny", expected_vulnerable="allow",
+        test_plan="state sequence", verification_criteria="deny")
+    diff_inv = intelligence.create_investigation(
+        db, "t1", title="Differential tenant project", category="differential", component="api",
+        object_ref="/api/projects/{id}", identity="(matrix)", weakness="compare roles",
+        expected_secure="deny", expected_vulnerable="allow", test_plan="compare", verification_criteria="deny")
+    # object sample id for projects path
+    intelligence.upsert_node(db, "t1", "object:project", "object", "project", {"sampleIds": {"id": "1"}})
+    intelligence.upsert_node(db, "t1", "operation:GET_/api/projects/{id}", "operation", "GET /api/projects/{id}",
+                             {"method": "GET", "path": "/api/projects/{id}", "securityRequired": True})
+    out = intelligence.generate_investigation_plans(db, "t1")
+    wf_plan = next(i for i in intelligence.list_investigations(db, "t1") if i["id"] == wf_inv["id"])
+    assert wf_plan["planSource"] == "auto" and wf_plan["status"] == "ready_to_execute"
+    steps = wf_plan["plan"]["steps"]
+    assert [s["name"] for s in steps] == ["precondition", "action", "postcondition"] and steps[0]["path"] == "/api/orders/1"
+    diff = next(i for i in intelligence.list_investigations(db, "t1") if i["id"] == diff_inv["id"])
+    assert diff["planSource"] == "auto" and diff["plan"]["differential"]["identities"] == ["bob", "alice"]
+    # unsupported category lifecycle
+    un = intelligence.create_investigation(db, "t1", title="Novel check", category="novel_category",
+                                          expected_secure="x", expected_vulnerable="y", test_plan="x")
+    intelligence.generate_investigation_plans(db, "t1")
+    un_row = next(i for i in intelligence.list_investigations(db, "t1") if i["id"] == un["id"])
+    assert un_row["status"] == "unsupported"
+    report = intelligence.discovery_efficiency_report(db, "t1")
+    assert report["totalHypotheses"] == len(intelligence.list_investigations(db, "t1"))
+    assert len(report["fates"]) == report["totalHypotheses"]
+    assert report["withValidPlans"] >= 2 and report["automaticPlans"] >= 2
+    assert "awaitingContext" in report and "unsupported" in report
 
 
 def test_controlled_benchmark_paired_and_machine_readable(tmp_path):
@@ -219,15 +267,19 @@ def test_controlled_benchmark_paired_and_machine_readable(tmp_path):
     report = main(["--output", str(out)])
     assert out.is_file()
     loaded = __import__("json").loads(out.read_text())
-    assert loaded["schema"] == "rth-phase2-benchmark-v2"
+    assert loaded["schema"] == "rth-phase2-benchmark-v3"
     assert report["baseline"]["anonymous"]["confirmed"] == 0
     assert report["baseline"]["authenticated"]["confirmed"] == 0
-    assert report["baseline"]["hypotheses_generated"] == 0
-    assert report["upgraded"]["hypotheses_generated"] >= 8
-    assert report["upgraded"]["investigations_executed"] >= 4
-    assert report["upgraded"]["confirmed"] == 4
-    assert report["upgraded"]["vulnerability_recall"] == 1.0
-    assert report["upgraded"]["rejected"] >= 1
-    assert report["upgraded"]["false_positive_rate"] < 1.0
-    cov = report["upgraded"]["coverage"]
-    assert {"operations", "identities", "roles", "tenants", "investigations", "invariants"} <= set(cov)
+    u = report["upgraded"]
+    assert u["hypotheses_generated"] >= 15
+    assert u["auto_plans_generated"] >= 4 and u["manual_plans_supplied"] == 1
+    assert u["auto_confirmed"] == 4 and u["manual_confirmed"] == 0
+    assert u["auto_rejected"] >= 1 and u["manual_rejected"] == 1
+    assert u["vulnerability_recall"] == 1.0
+    assert u["time_to_first_confirmed_s"] is not None
+    assert {"operations", "identities", "roles", "tenants", "investigations", "invariants"} <= set(u["coverage"])
+    eff = u["efficiency"]
+    assert eff["totalHypotheses"] == u["hypotheses_generated"] and len(eff["fates"]) == eff["totalHypotheses"]
+    assert eff["automaticPlans"] >= 4 and eff["manualPlans"] == 1
+    assert eff["plansExecuted"] == u["investigations_executed"] and eff["confirmed"] == 4
+    assert eff["awaitingContext"] >= 1

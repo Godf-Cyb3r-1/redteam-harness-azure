@@ -18,7 +18,7 @@ _OPS = ("get", "post", "put", "patch", "delete", "head", "options")
 _WRITE_METHODS = {"post", "put", "patch", "delete"}
 _AUTH_HINTS = ("auth", "login", "token", "session", "oauth", "key", "security")
 _SCHEMA_LOCK = threading.Lock()
-LATEST_SCHEMA_VERSION = 2
+LATEST_SCHEMA_VERSION = 3
 
 
 def open_db_connection(db: Database):
@@ -184,9 +184,26 @@ def _migration_v2(db: Database) -> None:
         c.execute("CREATE INDEX IF NOT EXISTS idx_execution_inv ON execution_runs(investigation_id)")
 
 
+def _migration_v3(db: Database) -> None:
+    with db.session() as c:
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(investigations)").fetchall()}
+        for name, ddl in (("parent_id", "TEXT NOT NULL DEFAULT ''"), ("invariant_id", "TEXT NOT NULL DEFAULT ''"),
+                          ("verification_status", "TEXT NOT NULL DEFAULT ''"),
+                          ("plan_source", "TEXT NOT NULL DEFAULT 'none'")):
+            if name not in cols:
+                c.execute(f"ALTER TABLE investigations ADD COLUMN {name} {ddl}")
+        c.execute("""CREATE TABLE IF NOT EXISTS invariants (
+            id TEXT PRIMARY KEY, target_id TEXT NOT NULL, statement TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'inferred', confidence TEXT NOT NULL DEFAULT 'medium',
+            scope_json TEXT NOT NULL DEFAULT '{}', rule_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'candidate', created_at TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_invariants_target ON invariants(target_id)")
+
+
 _MIGRATIONS = [
     (1, "identity profiles, app graph, investigations, coverage, verification records", _migration_v1),
     (2, "structured investigation plans and execution evidence records", _migration_v2),
+    (3, "lifecycle/plan provenance, invariants and workflow intelligence", _migration_v3),
 ]
 
 
@@ -409,7 +426,8 @@ def _upsert_investigation(db: Database, target_id: str, *, title: str, category:
                           test_plan: str = "", verification_criteria: str = "", assumptions: list[str] | None = None,
                           priority: int = 50, confidence: str = "low", info_gain: int = 50,
                           fingerprint: str | None = None, source: str = "generator",
-                          plan: dict[str, Any] | None = None) -> dict[str, Any]:
+                          plan: dict[str, Any] | None = None, plan_source: str | None = None,
+                          parent_id: str = "", invariant_id: str = "") -> dict[str, Any]:
     fp = fingerprint or hashlib.sha256(
         f"{title}|{category}|{component}|{identity}|{object_ref}|{weakness}".encode()
     ).hexdigest()[:24]
@@ -422,13 +440,14 @@ def _upsert_investigation(db: Database, target_id: str, *, title: str, category:
         c.execute(
             """INSERT INTO investigations(id,target_id,fingerprint,title,category,component,identity,object_ref,
                weakness,supporting_evidence,assumptions_json,expected_secure,expected_vulnerable,test_plan,
-               verification_criteria,priority,confidence,info_gain,status,history_json,plan_json,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               verification_criteria,priority,confidence,info_gain,status,history_json,plan_json,parent_id,invariant_id,plan_source,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (inv_id, target_id, fp, title[:400], category[:60], component[:300], identity[:200], object_ref[:300],
              weakness[:1000], supporting_evidence[:2000], _jdump(assumptions or []), expected_secure[:1000],
              expected_vulnerable[:1000], test_plan[:2000], verification_criteria[:1000], int(priority),
              confidence[:30], int(info_gain), "open", _jdump([{"at": ts, "event": "created", "source": source}]),
-             _jdump(plan or {}), ts, ts),
+             _jdump(plan or {}), str(parent_id or ""), str(invariant_id or ""),
+             str(plan_source or ("auto" if plan else "none")), ts, ts),
         )
         row = c.execute("SELECT * FROM investigations WHERE id=?", (inv_id,)).fetchone()
     return _inv_row(row)
@@ -445,6 +464,10 @@ def _inv_row(row: Any) -> dict[str, Any]:
         "testPlan": row["test_plan"], "verificationCriteria": row["verification_criteria"],
         "priority": row["priority"], "confidence": row["confidence"], "infoGain": row["info_gain"],
         "status": row["status"], "plan": _jload(row["plan_json"], {}),
+        "parentId": row["parent_id"] if "parent_id" in row.keys() else "",
+        "invariantId": row["invariant_id"] if "invariant_id" in row.keys() else "",
+        "verificationStatus": row["verification_status"] if "verification_status" in row.keys() else "",
+        "planSource": row["plan_source"] if "plan_source" in row.keys() else "none",
         "history": _jload(row["history_json"], []),
         "createdAt": row["created_at"], "updatedAt": row["updated_at"],
     }
@@ -533,7 +556,7 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
                 verification_criteria="HTTP status/body/state differs for unauthorized identity in a way that demonstrates protected access or change.",
                 assumptions=["Path parameter identifies an ownership- or tenant-scoped object", "A valid identity/session can be supplied by the operator"],
                 priority=85 if props.get("securityRequired") else 70, confidence="medium", info_gain=80,
-                plan=_auto_auth_plan(path, method, profiles) if props.get("securityRequired") and method != "POST" else {})
+                plan={})
         if method.lower() in _WRITE_METHODS:
             add(title=f"Business-logic/state-transition bypass on {method} {path}", category="business_logic",
                 component=component_label, identity="(role/state matrix)",
@@ -603,7 +626,14 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
                 assumptions=["Operations share the same underlying data object"],
                 priority=70, confidence="medium", info_gain=70)
     refresh_coverage(db, target_id)
-    return generated
+    new_ids = {g["id"] for g in generated}
+    try:
+        from .plan_generator import generate_missing_plans
+        generate_missing_plans(db, target_id)
+    except Exception:
+        pass
+    refreshed = {i["id"]: i for i in list_investigations(db, target_id)}
+    return [refreshed.get(i["id"], i) for i in generated]
 
 
 # ------------------------------------------------------------------ verification
@@ -651,14 +681,17 @@ def refresh_coverage(db: Database, target_id: str) -> None:
                 rows[("tenants", p["tenant"])] = ("mapped", f"profile {p['name']}")
         for inv in invs:
             status = inv["status"]
-            cov = {"open": "mapped", "confirmed": "verified", "probable": "tested",
-                   "inconclusive": "tested", "rejected": "tested"}.get(status, "mapped")
+            cov = {"open": "mapped", "plan_generation_required": "mapped", "awaiting_context": "mapped",
+                   "ready_to_execute": "mapped", "executing": "mapped", "verification_required": "tested",
+                   "verified": "verified", "completed": "tested", "confirmed": "verified",
+                   "probable": "tested", "inconclusive": "tested", "rejected": "tested",
+                   "unsupported": "mapped", "blocked": "mapped"}.get(status, "mapped")
             rows[("hypotheses", inv["category"] or "uncategorized")] = (cov, f"status={status}")
             rows[("investigations", inv["category"] or "uncategorized")] = (cov, f"status={status}")
         # invariants covered by category generators
         cats = {i["category"] for i in invs}
         for cat in cats:
-            rows[("invariants", cat)] = ("tested" if any(i["status"] in ("confirmed", "probable", "rejected") and i["category"] == cat for i in invs) else "mapped", "generated")
+            rows[("invariants", cat)] = ("tested" if any(i["status"] in ("verified", "rejected", "inconclusive", "verification_required") and i["category"] == cat for i in invs) else "mapped", "generated")
         for (dim, key), (status, detail) in rows.items():
             c.execute(
                 """INSERT INTO coverage_cells(target_id,dimension,entity_key,status,detail,updated_at)
@@ -681,7 +714,7 @@ def coverage_summary(db: Database, target_id: str) -> dict[str, Any]:
             "note": "Relationship/workflow/invariant coverage is tracked separately from asset counts."}
 
 
-ALLOWED_AGENT_INVESTIGATION_STATUSES = {"open", "testing", "execution_requested", "inconclusive"}
+ALLOWED_AGENT_INVESTIGATION_STATUSES = {"open", "testing", "plan_generation_required", "awaiting_context", "ready_to_execute", "execution_requested", "inconclusive", "blocked"}
 
 def apply_agent_intel_action(db: Database, target_id: str, agent_id: str, item: dict[str, Any]) -> dict[str, Any]:
     """Apply a bounded agent-contributed intelligence action.
@@ -916,6 +949,193 @@ def schedule_from_coverage(db: Database, target_id: str, *, max_tasks: int = 12)
     return {"targetId": target_id, "gapsFound": len(gaps), "created": len(created), "investigations": created}
 
 
+# ------------------------------------------------------------------ workflow & invariant intelligence
+def ingest_workflow(db: Database, target_id: str, workflow: dict[str, Any], *, source: str = "operator") -> dict[str, Any]:
+    """Persist a structured workflow model: states, operations, preconditions, postconditions, roles, invariants."""
+    ensure_schema(db)
+    name = str(workflow.get("name") or "workflow")[:120]
+    wf_key = _node_kind_key("workflow", name)
+    upsert_node(db, target_id, wf_key, "workflow", name, {"workflow": workflow}, source=source,
+                confidence="observed" if source != "inferred" else "inferred")
+    states = workflow.get("states") if isinstance(workflow.get("states"), list) else []
+    for st in states:
+        st_name = str(st.get("name") if isinstance(st, dict) else st)
+        if st_name:
+            sk = _node_kind_key("state", f"{name}.{st_name}")
+            upsert_node(db, target_id, sk, "state", st_name,
+                        {"workflow": name, "initial": bool(isinstance(st, dict) and st.get("initial"))},
+                        source=source, confidence="observed")
+            upsert_edge(db, target_id, wf_key, sk, "has_state", source=source, confidence="observed")
+    ops = workflow.get("operations") if isinstance(workflow.get("operations"), list) else []
+    for op in ops:
+        if not isinstance(op, dict): continue
+        method, path = str(op.get("method") or "POST").upper(), str(op.get("path") or "")
+        node_key = _node_kind_key("operation", f"{method} {path}")
+        props = {"method": method, "path": path, "workflow": name,
+                 "allowedRoles": op.get("allowedRoles") or op.get("roles") or [],
+                 "fromState": str(op.get("fromState") or ""), "toState": str(op.get("toState") or ""),
+                 "preconditions": op.get("preconditions") or [], "postconditions": op.get("postconditions") or [],
+                 "expectedSecureStatusIn": op.get("expectedSecureStatusIn") or [401, 403, 409]}
+        upsert_node(db, target_id, node_key, "operation", f"{method} {path}", props, source=source, confidence="observed")
+        upsert_edge(db, target_id, wf_key, node_key, "has_operation", source=source, confidence="observed")
+        if op.get("fromState"):
+            upsert_edge(db, target_id, _node_kind_key("state", f"{name}.{op['fromState']}"),
+                        node_key, "transitions_to", source=source, confidence="observed")
+        if op.get("toState"):
+            upsert_edge(db, target_id, node_key, _node_kind_key("state", f"{name}.{op['toState']}"),
+                        "results_in", source=source, confidence="inferred")
+    refresh_coverage(db, target_id)
+    return {"workflow": wf_key, "states": len(states), "operations": len(ops)}
+
+
+def register_invariant(db: Database, target_id: str, statement: str, *, source: str = "inferred",
+                       confidence: str = "medium", scope: dict[str, Any] | None = None,
+                       rule: dict[str, Any] | None = None) -> dict[str, Any]:
+    ensure_schema(db)
+    inv_id = "invr-" + hashlib.sha256(f"{target_id}|{statement}".encode()).hexdigest()[:12]
+    with db.session() as c:
+        c.execute("""INSERT OR IGNORE INTO invariants(id,target_id,statement,source,confidence,scope_json,rule_json,status,created_at)
+                     VALUES(?,?,?,?,?,?,?,?,?)""",
+                  (inv_id, target_id, statement[:1000], source, confidence, _jdump(scope or {}),
+                   _jdump(rule or {}), "candidate", now_iso()))
+        row = c.execute("SELECT * FROM invariants WHERE id=?", (inv_id,)).fetchone()
+    return {"id": row["id"], "statement": row["statement"], "source": row["source"],
+            "confidence": row["confidence"], "scope": _jload(row["scope_json"], {}),
+            "rule": _jload(row["rule_json"], {}), "status": row["status"]}
+
+
+def list_invariants(db: Database, target_id: str) -> list[dict[str, Any]]:
+    ensure_schema(db)
+    with db.session() as c:
+        rows = c.execute("SELECT * FROM invariants WHERE target_id=? ORDER BY id", (target_id,)).fetchall()
+    return [{"id": r["id"], "statement": r["statement"], "source": r["source"],
+             "confidence": r["confidence"], "scope": _jload(r["scope_json"], {}),
+             "rule": _jload(r["rule_json"], {}), "status": r["status"]} for r in rows]
+
+
+def generate_invariants(db: Database, target_id: str) -> list[dict[str, Any]]:
+    """Derive candidate security invariants from graph operations + workflow models."""
+    graph = graph_payload(db, target_id)
+    out: list[dict[str, Any]] = []
+    for n in graph["nodes"]:
+        if n["kind"] == "operation":
+            props = n["properties"] or {}
+            if "{" in str(props.get("path") or ""):
+                out.append(register_invariant(
+                    db, target_id,
+                    f"Object operation {props.get('method')} {props.get('path')} must enforce ownership authorization.",
+                    source="inferred", confidence="medium",
+                    scope={"operation": n["key"], "path": props.get("path")},
+                    rule={"type": "object_authorization", "expectSecureStatusIn": [401, 403, 404]}))
+            if props.get("workflow") and str(props.get("method") or "").lower() in _WRITE_METHODS:
+                out.append(register_invariant(
+                    db, target_id,
+                    f"Workflow operation {props.get('method')} {props.get('path')} must enforce preconditions and allowed roles.",
+                    source="documented" if props.get("preconditions") else "inferred", confidence="medium",
+                    scope={"operation": n["key"], "workflow": props.get("workflow")},
+                    rule={"type": "workflow_precondition", "preconditions": props.get("preconditions") or [],
+                          "allowedRoles": props.get("allowedRoles") or [],
+                          "expectSecureStatusIn": props.get("expectedSecureStatusIn") or [401, 403, 409]}))
+    # cross-interface invariant
+    res_ops: dict[str, list[str]] = {}
+    for e in graph["edges"]:
+        if e["relation"] == "operates_on":
+            res_ops.setdefault(e["to"], []).append(e["from"])
+    for res, ops in res_ops.items():
+        if len(ops) > 1:
+            out.append(register_invariant(
+                db, target_id, f"All operations on resource {res.split(':',1)[-1]} must enforce consistent authorization.",
+                source="inferred", confidence="medium", scope={"resource": res, "operations": ops},
+                rule={"type": "cross_interface_consistency"}))
+    return out
+
+
+def generate_investigation_plans(db: Database, target_id: str) -> dict[str, Any]:
+    from .plan_generator import generate_missing_plans
+    return generate_missing_plans(db, target_id)
+
+
+def discovery_efficiency_report(db: Database, target_id: str) -> dict[str, Any]:
+    ensure_schema(db)
+    invs = list_investigations(db, target_id)
+    with db.session() as c:
+        execs = c.execute("SELECT count(*) n FROM execution_runs WHERE target_id=?", (target_id,)).fetchone()["n"]
+        vers = c.execute("SELECT status,count(*) n FROM verification_records WHERE target_id=? GROUP BY status", (target_id,)).fetchall()
+    fates = []
+    for i in invs:
+        plan = i.get("plan") or {}
+        reasons = []
+        if not plan.get("steps"):
+            if i["category"] in ("business_logic", "workflow"):
+                reasons.append("requires workflow/state context or explicit precondition model")
+            elif i["category"] in ("authorization",) and not i["planSource"]:
+                reasons.append("missing required object identifiers or identity profiles")
+            else:
+                reasons.append("no auto-plan support for this category/context")
+        fates.append({"id": i["id"], "title": i["title"], "category": i["category"],
+                      "status": i["status"], "planSource": i["planSource"],
+                      "executable": bool(plan.get("steps")), "verificationStatus": i["verificationStatus"],
+                      "reasons": reasons})
+    from collections import Counter
+    status_counts = Counter(i["status"] for i in invs)
+    return {
+        "targetId": target_id, "totalHypotheses": len(invs),
+        "withContext": sum(1 for i in invs if i["supportingEvidence"] or i["component"]),
+        "withValidPlans": sum(1 for i in invs if (i.get("plan") or {}).get("steps")),
+        "automaticPlans": sum(1 for i in invs if i["planSource"] == "auto"),
+        "manualPlans": sum(1 for i in invs if i["planSource"] == "manual"),
+        "plansExecuted": int(execs),
+        "executionsCompleted": int(execs),
+        "confirmed": sum(int(r["n"]) for r in vers if r["status"] == "confirmed"),
+        "probable": sum(int(r["n"]) for r in vers if r["status"] == "probable"),
+        "rejected": sum(int(r["n"]) for r in vers if r["status"] == "rejected"),
+        "inconclusive": sum(int(r["n"]) for r in vers if r["status"] == "inconclusive"),
+        "unsupported": status_counts.get("unsupported", 0),
+        "awaitingContext": status_counts.get("awaiting_context", 0),
+        "blocked": status_counts.get("blocked", 0),
+        "fates": fates,
+    }
+
+
+def continue_investigation(db: Database, investigation_id: str, *, verification_status: str,
+                           execution_id: int | None = None) -> dict[str, Any] | None:
+    """Evidence-driven continuation: insufficient evidence creates one revised child hypothesis;
+    contradictory/rejected evidence is recorded with reason; no blind retries."""
+    ensure_schema(db)
+    with db.session() as c:
+        inv = c.execute("SELECT * FROM investigations WHERE id=?", (investigation_id,)).fetchone()
+        if inv is None:
+            return None
+        existing_child = c.execute("SELECT id FROM investigations WHERE parent_id=? LIMIT 1", (investigation_id,)).fetchone()
+    if existing_child is not None:
+        return {"created": False, "reason": "follow-up already exists", "childId": existing_child["id"]}
+    if verification_status not in ("inconclusive", "probable"):
+        return {"created": False, "reason": "no follow-up required for " + verification_status}
+    child = create_investigation(
+        db, inv["target_id"],
+        title=f"Follow-up ({verification_status}): refine {inv['title']}",
+        category=inv["category"] if inv["category"] in ("authorization", "differential", "business_logic") else "differential",
+        component=inv["component"], identity=inv["identity"], object_ref=inv["object_ref"],
+        weakness=f"Previous test {verification_status}; need additional context or a different identity/object/state.",
+        supporting_evidence=f"Parent {investigation_id} execution {execution_id} status {verification_status}",
+        expected_secure=inv["expected_secure"], expected_vulnerable=inv["expected_vulnerable"],
+        test_plan="Generate a revised executable plan using new context/identity/state evidence.",
+        verification_criteria=inv["verification_criteria"], priority=int(inv["priority"]),
+        confidence="low", info_gain=min(100, int(inv["info_gain"]) + 10),
+        fingerprint=f"followup|{investigation_id}", parent_id=investigation_id,
+        source="continuation")
+    # try to auto-plan the follow-up
+    try:
+        from .plan_generator import generate_missing_plans
+        generate_missing_plans(db, inv["target_id"])
+    except Exception:
+        pass
+    with db.session() as c:
+        child_row = c.execute("SELECT status,plan_source,plan_json FROM investigations WHERE id=?", (child["id"],)).fetchone()
+    return {"created": True, "childId": child["id"], "status": child_row["status"] if child_row else "plan_generation_required",
+            "planSource": child_row["plan_source"] if child_row else "none"}
+
+
 # ------------------------------------------------------------------ prompt context
 def context_brief(db: Database, target_id: str) -> dict[str, Any]:
     """Compact context packet for agents (no raw secrets except declared testing profiles)."""
@@ -940,7 +1160,7 @@ def context_brief(db: Database, target_id: str) -> dict[str, Any]:
         "topInvestigations": [
             {k: inv.get(k) for k in ("id", "title", "category", "status", "priority", "expectedSecure",
                                      "expectedVulnerable", "testPlan", "verificationCriteria")}
-            for inv in invs if inv["status"] in ("open", "inconclusive", "probable")
+            for inv in invs if inv["status"] in ("open", "plan_generation_required", "awaiting_context", "ready_to_execute", "verification_required", "inconclusive")
         ][:25],
         "coverage": coverage_summary(db, target_id),
     }

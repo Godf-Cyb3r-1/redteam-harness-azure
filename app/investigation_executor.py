@@ -158,6 +158,8 @@ def execute_investigation(db: Database, investigation_id: str, *, base_url: str,
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Invalid base_url")
     profiles = intelligence.list_identity_profiles(db, inv["target_id"])
+    with db.session() as c:
+        c.execute("UPDATE investigations SET status='executing', updated_at=? WHERE id=?", (now_iso(), investigation_id))
     timeout = float(plan.get("timeoutSeconds") or timeout_seconds)
     timeout = max(1.0, min(timeout, 60.0))
     first = _run_plan_once(base_url, plan, profiles, timeout)
@@ -206,7 +208,7 @@ def execute_investigation(db: Database, investigation_id: str, *, base_url: str,
         history.append({"at": executed_at, "event": "execution", "executionId": exec_id,
                         "integrityHash": integrity})
         c.execute("UPDATE investigations SET status=?, history_json=?, updated_at=? WHERE id=?",
-                  ("testing", _canonical(history[-100:]), executed_at, investigation_id))
+                  ("verification_required", _canonical(history[-100:]), executed_at, investigation_id))
     return {"executionId": exec_id, "investigationId": investigation_id, "integrityHash": integrity,
             "steps": first["steps"], "cleanup": first["cleanup"], "assertions": assertions_summary,
             "manifest": manifest}
@@ -256,9 +258,14 @@ def verify_execution(db: Database, investigation_id: str, execution_id: int) -> 
         history = intelligence._jload(inv["history_json"], [])
         history.append({"at": ts, "event": f"verification:{status}", "executionId": execution_id,
                         "reason": reason})
-        c.execute("UPDATE investigations SET status=?, history_json=?, updated_at=? WHERE id=?",
-                  (status, _canonical(history[-100:]), ts, investigation_id))
+        inv_status = {"confirmed": "verified", "probable": "verification_required",
+                      "rejected": "rejected", "inconclusive": "inconclusive"}.get(status, "inconclusive")
+        c.execute("UPDATE investigations SET status=?, verification_status=?, history_json=?, updated_at=? WHERE id=?",
+                  (inv_status, status, _canonical(history[-100:]), ts, investigation_id))
+    continuation = intelligence.continue_investigation(db, investigation_id, verification_status=status,
+                                                       execution_id=execution_id)
     intelligence.refresh_coverage(db, ex["target_id"])
     return {"investigationId": investigation_id, "executionId": execution_id, "status": status,
+            "investigationStatus": inv_status,
             "reason": reason, "integrityHash": ex["integrity_hash"], "replayConsistent": replay_ok,
-            "verifiedAt": ts}
+            "continuation": continuation, "verifiedAt": ts}
