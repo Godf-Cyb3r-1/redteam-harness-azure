@@ -1,0 +1,264 @@
+"""Generic bounded investigation executor for structured plans.
+
+Plan format (stored in investigations.plan_json):
+{
+  "steps": [
+    {"name":"action", "identity":"alice-viewer", "method":"GET", "path":"/api/projects/1",
+     "headers":{}, "body":null,
+     "expect_secure": {"status_in":[401,403,404]}}
+  ],
+  "cleanup": [ ...same step shape... ],
+  "replay": true,
+  "timeoutSeconds": 10,
+  "maxSteps": 20
+}
+A step with expect_secure defines the secure behavior. If that expectation fails the
+executed behavior is a security violation candidate; verification only confirms after
+integrity-checked execution + successful replay.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from . import intelligence
+from .db import Database, now_iso
+
+
+def _canonical(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _profile_headers(profiles: list[dict[str, Any]], name: str | None) -> tuple[dict[str, str], str | None]:
+    if not name:
+        return {}, None
+    for p in profiles:
+        if p.get("name") == name:
+            headers = {str(k): str(v) for k, v in (p.get("headers") or {}).items()}
+            cookies = p.get("cookies") or {}
+            if cookies and "Cookie" not in headers and "cookie" not in headers:
+                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+            return headers, name
+    return {}, name
+
+
+def _http_step(base_url: str, step: dict[str, Any], profiles: list[dict[str, Any]],
+               timeout: float) -> dict[str, Any]:
+    method = str(step.get("method") or "GET").upper()
+    path = str(step.get("path") or "/")
+    if "://" in path:
+        raise ValueError("absolute URLs are not allowed in investigation steps; use path only")
+    url = base_url.rstrip("/") + "/" + path.lstrip("/")
+    headers, ident = _profile_headers(profiles, step.get("identity"))
+    for k, v in (step.get("headers") or {}).items():
+        headers[str(k)] = str(v)
+    body = step.get("body")
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode() if not isinstance(body, str) else body.encode()
+        if not any(k.lower() == "content-type" for k in headers):
+            headers["Content-Type"] = "application/json"
+    req = Request(url, data=data, headers=headers, method=method)
+    started = time.monotonic()
+    status = None
+    text = ""
+    error = ""
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            text = resp.read(4000).decode("utf-8", "replace")
+    except HTTPError as exc:
+        status = int(exc.code)
+        try:
+            text = exc.read(4000).decode("utf-8", "replace")
+        except Exception:
+            text = ""
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"[:300]
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    result = {
+        "name": str(step.get("name") or f"step-{method}-{path}"),
+        "identity": ident, "request": {"method": method, "path": path, "headers": sorted(headers.keys()),
+                                       "body": body},
+        "response": {"status": status, "body": text, "sha256": _sha(text), "length": len(text)},
+        "elapsedMs": elapsed_ms, "error": error,
+    }
+    return result
+
+
+def _eval_expect(expect: dict[str, Any], resp: dict[str, Any]) -> tuple[bool, list[str]]:
+    reasons: list[str] = []
+    status = resp["response"]["status"]
+    body = resp["response"]["body"]
+    if status is None:
+        return False, ["request failed before receiving a response"]
+    ok = True
+    if "status_in" in expect and status not in [int(x) for x in expect["status_in"]]:
+        ok = False; reasons.append(f"status {status} not in expected secure statuses {expect['status_in']}")
+    if "status_not_in" in expect and status in [int(x) for x in expect["status_not_in"]]:
+        ok = False; reasons.append(f"status {status} matched forbidden secure status {expect['status_not_in']}")
+    if "body_contains" in expect and str(expect["body_contains"]) not in body:
+        ok = False; reasons.append(f"response body missing required token {expect['body_contains']!r}")
+    if "body_not_contains" in expect and str(expect["body_not_contains"]) in body:
+        ok = False; reasons.append(f"response body contains forbidden token {expect['body_not_contains']!r}")
+    if "json_equals" in expect and isinstance(expect["json_equals"], dict):
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = None
+        if not isinstance(parsed, dict) or any(parsed.get(k) != v for k, v in expect["json_equals"].items()):
+            ok = False; reasons.append(f"JSON fields did not equal {expect['json_equals']}")
+    return ok, reasons
+
+
+def _run_plan_once(base_url: str, plan: dict[str, Any], profiles: list[dict[str, Any]],
+                   timeout: float) -> dict[str, Any]:
+    steps = plan.get("steps") if isinstance(plan.get("steps"), list) else []
+    cleanup = plan.get("cleanup") if isinstance(plan.get("cleanup"), list) else []
+    results: list[dict[str, Any]] = []
+    assertions: list[dict[str, Any]] = []
+    for step in steps[:int(plan.get("maxSteps") or 20)]:
+        if not isinstance(step, dict):
+            continue
+        res = _http_step(base_url, step, profiles, timeout)
+        results.append(res)
+        expect = step.get("expect_secure") if isinstance(step.get("expect_secure"), dict) else None
+        if expect:
+            ok, reasons = _eval_expect(expect, res)
+            assertions.append({"step": res["name"], "expect": expect, "secureHolds": ok,
+                               "reasons": reasons})
+    cleanup_results: list[dict[str, Any]] = []
+    for step in cleanup[:10]:
+        if isinstance(step, dict):
+            cleanup_results.append(_http_step(base_url, step, profiles, timeout))
+    return {"steps": results, "cleanup": cleanup_results, "assertions": assertions}
+
+
+def execute_investigation(db: Database, investigation_id: str, *, base_url: str,
+                          timeout_seconds: float = 10.0) -> dict[str, Any]:
+    """Execute an investigation's structured plan twice (plus cleanup) and persist evidence."""
+    intelligence.ensure_schema(db)
+    with db.session() as c:
+        inv = c.execute("SELECT * FROM investigations WHERE id=?", (investigation_id,)).fetchone()
+    if inv is None:
+        raise ValueError(f"Investigation '{investigation_id}' not found")
+    plan = intelligence._jload(inv["plan_json"], {})
+    if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list) or not plan.get("steps"):
+        raise ValueError("Investigation has no structured execution plan.")
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Invalid base_url")
+    profiles = intelligence.list_identity_profiles(db, inv["target_id"])
+    timeout = float(plan.get("timeoutSeconds") or timeout_seconds)
+    timeout = max(1.0, min(timeout, 60.0))
+    first = _run_plan_once(base_url, plan, profiles, timeout)
+    replay_enabled = bool(plan.get("replay", True))
+    second = _run_plan_once(base_url, plan, profiles, timeout) if replay_enabled else {"steps": [], "cleanup": [], "assertions": []}
+    # Integrity manifest covers all request/response artifacts.
+    manifest = []
+    for pass_name, run in (("initial", first), ("replay", second)):
+        for item in run["steps"] + run["cleanup"]:
+            manifest.append({
+                "pass": pass_name, "name": item["name"],
+                "request": item["request"],
+                "responseStatus": item["response"]["status"],
+                "responseSha256": item["response"]["sha256"],
+                "length": item["response"]["length"],
+                "error": item["error"],
+            })
+    integrity = _sha(_canonical({"plan": plan, "manifest": manifest}))
+    # Security violation observed iff a secure expectation failed.
+    substantive = [a for a in first["assertions"]]
+    observed_secure_holds = bool(substantive) and all(a["secureHolds"] for a in substantive)
+    vulnerability_observed = bool(substantive) and any(not a["secureHolds"] for a in substantive)
+    if replay_enabled and second["assertions"]:
+        replay_ok = [a["secureHolds"] for a in second["assertions"]] == [a["secureHolds"] for a in substantive]
+    else:
+        replay_ok = False
+    assertions_summary = {
+        "evaluated": len(substantive), "secureHolds": observed_secure_holds,
+        "vulnerabilityObserved": vulnerability_observed,
+        "replayEnabled": replay_enabled, "replayConsistent": replay_ok,
+        "failed": [a for a in substantive if not a["secureHolds"]],
+    }
+    executed_at = now_iso()
+    with db.session() as c:
+        cur = c.execute(
+            """INSERT INTO execution_runs(target_id,investigation_id,base_url,plan_json,steps_json,
+               assertions_json,replay_json,artifact_manifest_json,integrity_hash,status,error,executed_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (inv["target_id"], investigation_id, base_url, _canonical(plan), _canonical(first["steps"]),
+             _canonical(assertions_summary), _canonical(second), _canonical(manifest), integrity,
+             "completed" if substantive else "error",
+             "" if substantive else "plan had no expect_secure assertions", executed_at),
+        )
+        exec_id = int(cur.lastrowid)
+        history = intelligence._jload(inv["history_json"], [])
+        history.append({"at": executed_at, "event": "execution", "executionId": exec_id,
+                        "integrityHash": integrity})
+        c.execute("UPDATE investigations SET status=?, history_json=?, updated_at=? WHERE id=?",
+                  ("testing", _canonical(history[-100:]), executed_at, investigation_id))
+    return {"executionId": exec_id, "investigationId": investigation_id, "integrityHash": integrity,
+            "steps": first["steps"], "cleanup": first["cleanup"], "assertions": assertions_summary,
+            "manifest": manifest}
+
+
+def verify_execution(db: Database, investigation_id: str, execution_id: int) -> dict[str, Any]:
+    """Independent deterministic verification from a persisted execution only."""
+    intelligence.ensure_schema(db)
+    with db.session() as c:
+        inv = c.execute("SELECT * FROM investigations WHERE id=?", (investigation_id,)).fetchone()
+        ex = c.execute("SELECT * FROM execution_runs WHERE id=? AND investigation_id=?", (execution_id, investigation_id)).fetchone()
+    if inv is None:
+        raise ValueError(f"Investigation '{investigation_id}' not found")
+    if ex is None:
+        raise ValueError("Execution evidence not found for this investigation.")
+    plan = intelligence._jload(ex["plan_json"], {})
+    manifest = intelligence._jload(ex["artifact_manifest_json"], [])
+    expected_integrity = _sha(_canonical({"plan": plan, "manifest": manifest}))
+    integrity_ok = expected_integrity == ex["integrity_hash"]
+    assertions = intelligence._jload(ex["assertions_json"], {})
+    replay_ok = bool(assertions.get("replayConsistent"))
+    vulnerable = bool(assertions.get("vulnerabilityObserved"))
+    executed_ok = ex["status"] == "completed" and bool(assertions.get("evaluated"))
+    artifacts_ok = bool(manifest) and all(m.get("responseSha256") for m in manifest)
+    if not executed_ok or not integrity_ok:
+        status, reason = "inconclusive", "Execution incomplete or artifact integrity check failed."
+    elif vulnerable and replay_ok and artifacts_ok:
+        status, reason = "confirmed", "Secure expectation failed on initial and replay executions with integrity-checked artifacts."
+    elif vulnerable and artifacts_ok:
+        status, reason = "probable", "Secure expectation failed initially but replay did not reproduce consistently."
+    elif not vulnerable:
+        status, reason = "rejected", "Secure expectations held; hypothesized vulnerability not observed."
+    else:
+        status, reason = "inconclusive", "Evidence insufficient for classification."
+    ts = now_iso()
+    with db.session() as c:
+        c.execute(
+            """INSERT INTO verification_records(target_id,investigation_id,expected_behavior,actual_behavior,
+               assertion_passed,reproducible,artifact_hash,status,reason,evidence_json,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (ex["target_id"], investigation_id, str(inv["expected_secure"] or "")[:1500],
+             str(inv["expected_vulnerable"] or "")[:1500],
+             1 if vulnerable else 0, 1 if replay_ok else 0, ex["integrity_hash"], status, reason,
+             _canonical({"executionId": execution_id, "assertions": assertions, "integrityHash": ex["integrity_hash"]}),
+             ts),
+        )
+        history = intelligence._jload(inv["history_json"], [])
+        history.append({"at": ts, "event": f"verification:{status}", "executionId": execution_id,
+                        "reason": reason})
+        c.execute("UPDATE investigations SET status=?, history_json=?, updated_at=? WHERE id=?",
+                  (status, _canonical(history[-100:]), ts, investigation_id))
+    intelligence.refresh_coverage(db, ex["target_id"])
+    return {"investigationId": investigation_id, "executionId": execution_id, "status": status,
+            "reason": reason, "integrityHash": ex["integrity_hash"], "replayConsistent": replay_ok,
+            "verifiedAt": ts}

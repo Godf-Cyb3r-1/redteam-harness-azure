@@ -809,7 +809,7 @@ def create_app(config: AppConfig) -> FastAPI:
         payload["target"] = target.public_dict() if target else None
         return payload
 
-    intelligence_api.register_routes(app, db)
+    intelligence_api.register_routes(app, db, settings)
 
     # ------------------------------------------------------------------ console (built SPA, optional)
     dist_dir = (settings.config.base_dir / "console" / "dist").resolve()

@@ -9,7 +9,7 @@ from fastapi import Body, HTTPException
 from . import intelligence
 
 
-def register_routes(app: Any, db: Any) -> None:
+def register_routes(app: Any, db: Any, settings: Any = None) -> None:
     @app.get("/api/targets/{target_id}/identity-profiles")
     def list_profiles(target_id: str) -> dict[str, Any]:
         return {"targetId": target_id, "profiles": intelligence.list_identity_profiles(db, target_id)}
@@ -57,22 +57,45 @@ def register_routes(app: Any, db: Any) -> None:
         return {"targetId": target_id, "generated": len(items),
                 "investigations": intelligence.list_investigations(db, target_id)}
 
+    @app.post("/api/investigations/{investigation_id}/execute")
+    def execute_investigation(investigation_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        from .investigation_executor import execute_investigation as run_exec
+        with db.session() as c:
+            row = c.execute("SELECT target_id FROM investigations WHERE id=?", (investigation_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Investigation not found.")
+        target = settings.config.target(row["target_id"]) if settings is not None else None
+        if target is None:
+            raise HTTPException(400, "Investigation target is not configured; refusing arbitrary base URL.")
+        base_url = str(payload.get("baseUrl") or target.origin or "").rstrip("/")
+        if base_url.rstrip("/") != str(target.origin or "").rstrip("/"):
+            raise HTTPException(400, "Execution baseUrl must match the configured target origin.")
+        try:
+            return run_exec(db, investigation_id, base_url=base_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.post("/api/investigations/{investigation_id}/verify")
     def verify_investigation(investigation_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        forbidden = {"assertionPassed", "reproducible", "artifactHash", "expectedBehavior", "actualBehavior"}
+        if forbidden & set(payload.keys()):
+            raise HTTPException(400, "Caller-supplied assertions are not accepted; execute the investigation plan first.")
+        execution_id = payload.get("executionId")
+        if execution_id is None:
+            raise HTTPException(400, "executionId is required: verification only uses persisted execution evidence.")
         try:
-            result = intelligence.verify_investigation(
-                db, investigation_id,
-                expected_behavior=str(payload.get("expectedBehavior") or payload.get("expected") or ""),
-                actual_behavior=str(payload.get("actualBehavior") or payload.get("actual") or ""),
-                assertion_passed=payload.get("assertionPassed") if isinstance(payload.get("assertionPassed"), bool) else None,
-                reproducible=bool(payload.get("reproducible")),
-                artifact_hash=str(payload.get("artifactHash") or ""),
-                evidence=payload.get("evidence") if isinstance(payload.get("evidence"), dict) else {},
-                notes=str(payload.get("notes") or ""),
-            )
-        except ValueError as exc:
-            raise HTTPException(404, str(exc)) from exc
-        return result
+            return intelligence.verify_investigation(db, investigation_id, execution_id=int(execution_id))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(404 if isinstance(exc, ValueError) else 400, str(exc)) from exc
+
+    @app.get("/api/targets/{target_id}/coverage-gaps")
+    def coverage_gaps(target_id: str) -> dict[str, Any]:
+        gaps = intelligence.coverage_gaps(db, target_id)
+        return {"targetId": target_id, "gaps": gaps, "count": len(gaps)}
+
+    @app.post("/api/targets/{target_id}/coverage-gaps/schedule")
+    def schedule_coverage(target_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        return intelligence.schedule_from_coverage(db, target_id, max_tasks=int(payload.get("maxTasks") or 12))
 
     @app.get("/api/investigations/{investigation_id}/verifications")
     def get_verifications(investigation_id: str) -> dict[str, Any]:

@@ -276,6 +276,30 @@ _SCRIPT_ITEM_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_INTEL_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": [
+            "add_node", "add_edge", "record_identity_observation", "create_investigation",
+            "update_investigation", "request_execution", "record_discrepancy"]},
+        "nodeKey": {"type": "string"}, "kind": {"type": "string"}, "name": {"type": "string"},
+        "properties": {"type": "object"},
+        "srcKey": {"type": "string"}, "dstKey": {"type": "string"}, "relation": {"type": "string"},
+        "role": {"type": "string"}, "tenant": {"type": "string"}, "observation": {"type": "string"},
+        "title": {"type": "string"}, "category": {"type": "string"}, "component": {"type": "string"},
+        "identity": {"type": "string"}, "objectRef": {"type": "string"}, "weakness": {"type": "string"},
+        "evidence": {"type": "string"}, "expectedSecure": {"type": "string"},
+        "expectedVulnerable": {"type": "string"}, "observed": {"type": "string"},
+        "testPlan": {"type": "string"}, "verificationCriteria": {"type": "string"},
+        "priority": {"type": "number"}, "confidence": {"type": "string"}, "infoGain": {"type": "number"},
+        "id": {"type": "string"}, "status": {"type": "string"},
+        "plan": {"type": "object"},
+        "evidenceActionId": {"type": "integer"}, "observedFact": {"type": "boolean"},
+    },
+    "required": ["action"],
+    "additionalProperties": True,
+}
+
 _FINDING_ITEM_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -587,6 +611,13 @@ AGENT_STEP_SCHEMA: dict[str, Any] = {
                 "workbench. One script can execute many concurrent HTTP requests, compare baselines, chain "
                 "{{vars}} across phases and print compact deltas. Prefer this over many single curl steps."
             ),
+        },
+        "intel": {
+            "type": "array", "items": _INTEL_ITEM_SCHEMA,
+            "description": ("Structured application-intelligence actions: add observed graph nodes/edges, "
+                            "record identity/role observations, create/update investigations, record "
+                            "expected-vs-observed discrepancies, request execution of an investigation plan. "
+                            "Only the independent executor verifier can confirm findings."),
         },
         "findings": {"type": "array", "items": _FINDING_ITEM_SCHEMA},
         "done": {"type": "boolean"},
@@ -2196,6 +2227,27 @@ def _validate_agent_final(data: Any, *, warnings: list[str] | None = None) -> di
     }
 
 
+def _validate_intel_actions(raw: Any, *, warnings: list[str] | None = None) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _warn(warnings, "LLM agent 'intel' was not an array; ignored.")
+        return []
+    allowed = {"add_node", "add_edge", "record_identity_observation", "create_investigation",
+               "update_investigation", "request_execution", "record_discrepancy"}
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            _warn(warnings, f"intel item #{i} was not an object; skipped.")
+            continue
+        action = str(item.get("action") or "").strip()
+        if action not in allowed:
+            _warn(warnings, f"intel item #{i} has unsupported action '{action}'; skipped.")
+            continue
+        out.append(item)
+    return out
+
+
 def _validate_agent_step(data: Any, *, extra_tools: dict[str, Any] | None = None,
                          warnings: list[str] | None = None,
                          max_sandbox_seconds: int | float | None = None) -> dict[str, Any]:
@@ -2255,6 +2307,7 @@ def _validate_agent_step(data: Any, *, extra_tools: dict[str, Any] | None = None
         "hypotheses": _normalize_cognitive_hypotheses(data.get("hypotheses"), owner="LLM agent", warnings=warns),
         "experiments": _normalize_cognitive_experiments(data.get("experiments"), owner="LLM agent", warnings=warns),
         "planReview": _normalize_plan_review(data.get("planReview"), owner="LLM agent", warnings=warns),
+        "intel": _validate_intel_actions(_list_field("intel"), warnings=warns),
         "warnings": warns,
     }
 
@@ -8187,6 +8240,32 @@ class RunEngine:
                         "experiments": [e.get("id") for e in cognitive_results.get("experiments") or []],
                         "planReviewId": (cognitive_results.get("planReview") or {}).get("id"),
                     }
+                    intel_results: list[dict[str, Any]] = []
+                    for intel_item in parsed.get("intel") or []:
+                        if should_halt():
+                            raise _AgentStopped()
+                        intel_res = intelligence.apply_agent_intel_action(
+                            self.db, tid, agent["id"], intel_item,
+                        )
+                        intel_results.append(intel_res)
+                        self.db.add_action(
+                            run_id=run_id, target_id=tid, agent_id=agent["id"], tool="intel.action",
+                            category="intel", label=f"{agent['name']} · intel {intel_item.get('action')}",
+                            arguments={"agentId": agent["id"], "agentName": agent["name"],
+                                       "step": step_no, "item": intel_item},
+                            result=_storeable_result(intel_res),
+                            output_text=json.dumps(intel_res, ensure_ascii=False, default=str)[:600],
+                            ok=bool(intel_res.get("ok")),
+                            error=None if intel_res.get("ok") else str(intel_res.get("error") or ""),
+                        )
+                        self._event(
+                            run_id, tid, None, "intel.action",
+                            f"[{agent['name']}] intel {intel_item.get('action')} "
+                            f"{'ok' if intel_res.get('ok') else 'rejected: ' + str(intel_res.get('error') or '')}"[:900],
+                            {"targetId": tid, "agentId": agent["id"], "agentName": agent["name"],
+                             "step": step_no, "action": intel_item.get("action"), "result": intel_res},
+                        )
+                    step_record["intel"] = intel_results
 
                     # ---- tool: record knowledge graph entities/links
                     record_knowledge_items(agent, step_no, parsed["knowledge"], parsed["links"], step_record)
