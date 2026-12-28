@@ -600,6 +600,18 @@ class BrowserObserver:
             boundary = _boundary_fields(body_obj)
             if boundary:
                 props["observedBoundaryFields"] = boundary
+            tenant_obs, owner_obs = discovery.extract_boundary_metadata(body_obj)
+            if tenant_obs:
+                props["tenant"] = tenant_obs
+            if owner_obs:
+                props["owner"] = owner_obs
+            state_obs = discovery.extract_observed_state(body_obj)
+            if state_obs:
+                props["observedState"] = state_obs
+                props["state"] = {x["field"]: x["value"] for x in state_obs}
+            props["observedSource"] = "browser"
+            props["resourcePath"] = norm
+            props.setdefault("resource", norm.strip("/").split("/")[-1] if norm.strip("/") else "root")
             intelligence.upsert_node(self.db, self.target_id, obj_key, "object", norm, props,
                                      source="browser", confidence="observed")
             intelligence.upsert_edge(self.db, self.target_id, op_key, obj_key, "browser_observed_object",

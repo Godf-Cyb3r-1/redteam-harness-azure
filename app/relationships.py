@@ -195,6 +195,10 @@ def ingest_authorization_policy(db: Database, target_id: str, policy: dict[str, 
                 props[key] = str(rule[key])
         if rule.get("tenantScoped") is not None:
             props["tenantScoped"] = bool(rule.get("tenantScoped"))
+        ownership = rule.get("ownership") or rule.get("ownershipRequired")
+        if ownership:
+            props["ownership"] = str(ownership)
+            props["ownershipRequirement"] = str(ownership)
         if isinstance(rule.get("objectAccessRules"), list):
             props["objectAccessRules"] = rule["objectAccessRules"]
         intelligence.upsert_node(db, target_id, rk, "resource", norm, props,

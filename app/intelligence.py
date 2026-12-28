@@ -440,23 +440,80 @@ def ingest_openapi(db: Database, target_id: str, spec: dict[str, Any], *, source
             if m not in _OPS or not isinstance(op, dict):
                 continue
             op_key = _node_kind_key("operation", f"{m.upper()} {path}")
+            from . import conditions as _cond
             params = []
             for p in [*(path_item.get("parameters") or []), *(op.get("parameters") or [])]:
-                if isinstance(p, dict) and p.get("name"):
-                    params.append({"name": p.get("name"), "in": p.get("in"), "required": bool(p.get("required"))})
+                if not isinstance(p, dict) or not p.get("name"):
+                    continue
+                pschema = p.get("schema") if isinstance(p.get("schema"), dict) else {}
+                if not pschema and isinstance(p.get("content"), dict):
+                    for _media in p["content"].values():
+                        if isinstance(_media, dict) and isinstance(_media.get("schema"), dict):
+                            pschema = _media["schema"]; break
+                p_enum = pschema.get("enum") if isinstance(pschema.get("enum"), list) else p.get("enum")
+                params.append({
+                    "name": str(p.get("name")), "in": str(p.get("in") or "query"),
+                    "required": bool(p.get("required")),
+                    "type": pschema.get("type") or p.get("type") or "",
+                    "enum": list(p_enum[:20]) if isinstance(p_enum, list) else [],
+                    "default": pschema.get("default", p.get("default")),
+                    "example": pschema.get("example", p.get("example")),
+                    "description": str(p.get("description") or "")[:200],
+                })
             body_fields: list[str] = []
+            body_inputs: list[dict[str, Any]] = []
             rb = op.get("requestBody") if isinstance(op.get("requestBody"), dict) else {}
             try:
-                schema = rb.get("content", {}).get("application/json", {}).get("schema", {})
+                content = rb.get("content", {}) if isinstance(rb.get("content"), dict) else {}
+                media = content.get("application/json") or next((v for v in content.values() if isinstance(v, dict)), {})
+                schema = media.get("schema", {}) if isinstance(media, dict) else {}
                 if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+                    required_names = set(str(x) for x in (schema.get("required") or []))
                     body_fields = list(schema["properties"].keys())[:40]
+                    def _collect_body(props_obj: Any, prefix: str = "", depth: int = 0) -> None:
+                        if not isinstance(props_obj, dict) or depth > 2 or len(body_inputs) >= 40:
+                            return
+                        for fname, fschema in list(props_obj.items())[:40]:
+                            if len(body_inputs) >= 40:
+                                break
+                            fname = str(fname)
+                            field_path = f"{prefix}.{fname}" if prefix else fname
+                            fs = fschema if isinstance(fschema, dict) else {}
+                            b_inp = _cond.normalize_input({
+                                "field": field_path, "in": "body", "required": fname in required_names or "*" in required_names,
+                                "type": fs.get("type") or "", "enum": fs.get("enum"),
+                                "default": fs.get("default"), "example": fs.get("example"),
+                                "source": source, "confidence": "documented",
+                                "evidence": {"method": m.upper(), "path": str(path), "field": field_path,
+                                             "source": source},
+                            }, default_source=source, default_confidence="documented")
+                            if b_inp is not None:
+                                body_inputs.append(b_inp)
+                            if isinstance(fs.get("properties"), dict):
+                                _collect_body(fs["properties"], field_path, depth + 1)
+                    _collect_body(schema["properties"])
             except Exception:
                 body_fields = []
             sec = op.get("security", spec.get("security"))
+            op_inputs: list[dict[str, Any]] = []
+            for p in params:
+                in_loc = p["in"] if p["in"] in _cond.INPUT_DIMENSIONS else "query"
+                inp = _cond.normalize_input({
+                    "field": p["name"], "in": in_loc, "required": p["required"],
+                    "type": p["type"], "enum": p["enum"], "default": p["default"],
+                    "example": p["example"], "description": p["description"],
+                    "source": source, "confidence": "documented",
+                    "evidence": {"method": m.upper(), "path": str(path), "parameter": p["name"],
+                                 "in": p["in"], "source": source},
+                }, default_source=source, default_confidence="documented")
+                if inp is not None:
+                    op_inputs.append(inp)
+            op_inputs = _cond.merge_inputs(op_inputs, body_inputs)
             props = {
                 "method": m.upper(), "path": str(path), "sourceRoute": str(raw_path),
                 "operationId": str(op.get("operationId") or ""),
-                "parameters": params, "bodyFields": body_fields,
+                "parameters": params, "bodyFields": body_fields, "bodySchema": body_inputs,
+                "inputs": op_inputs,
                 "securityRequired": bool(sec), "security": sec if isinstance(sec, list) else [],
                 "responses": sorted([str(k) for k in (op.get("responses") or {}).keys()]) if isinstance(op.get("responses"), dict) else [],
                 "workflow": bool(str(op.get("x-workflow") or path).lower().count("workflow")),
@@ -464,6 +521,9 @@ def ingest_openapi(db: Database, target_id: str, spec: dict[str, Any], *, source
             }
             upsert_node(db, target_id, op_key, "operation", f"{m.upper()} {path}", props,
                         source=source, confidence="observed", evidence_action_id=evidence_action_id)
+            for _inp in op_inputs:
+                _cond.persist_input(db, target_id, _inp, operation_key=op_key,
+                                    evidence_action_id=evidence_action_id)
             upsert_edge(db, target_id, comp_key, op_key, "exposes_operation", source=source,
                         confidence="observed", evidence_action_id=evidence_action_id)
             upsert_edge(db, target_id, op_key, resource_key, "operates_on", source=source,
@@ -628,6 +688,7 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
     """Deterministic, graph-driven hypothesis generation (Authorization, differential,
     business-logic/state, invariant and cross-component)."""
     from .discovery import normalize_path as _normalize_path
+    from . import conditions as _cond_mod
     graph = graph_payload(db, target_id)
     nodes = {n["key"]: n for n in graph["nodes"]}
     profiles = list_identity_profiles(db, target_id)
@@ -646,6 +707,10 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
         _hay = f"{_inv.get('title') or ''} {_inv.get('object_ref') or _inv.get('objectRef') or ''} {_inv.get('component') or ''}".lower()
         for _op in ops:
             _p = _op.get("properties") or {}
+            # Condition-bearing operations may carry deeper multi-condition evidence;
+            # a simpler covered hypothesis must not suppress that distinct branch.
+            if _p.get("conditions"):
+                continue
             _lbl = f"{str(_p.get('method') or '').upper()} {_normalize_path(str(_p.get('path') or ''))}".lower()
             if _lbl in _hay or (str(_p.get('path') or '').lower() in _hay and str(_p.get('method') or '').lower() in _hay):
                 covered_ops.add(_lbl)
@@ -676,31 +741,47 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
         resource = resources[0] if resources else ""
         has_object = any((p.get("in") == "path") for p in params if isinstance(p, dict)) or "{" in path
         component_label = nodes.get(comp, {}).get("name") or comp or target_id
+        op_conditions = _cond_mod.merge_conditions([], props.get("conditions") or [])
+        cond_sig = _cond_mod.condition_signature(op_conditions) if op_conditions else ""
+        cond_boost = min(10, 2 + 2 * len(op_conditions)) if op_conditions else 0
+        condition_evidence = (
+            json.dumps({"evidence": f"Graph operation {method} {path} on component {component_label}",
+                        "conditionCount": len(op_conditions), "conditionSignature": cond_sig,
+                        "conditions": [{"kind": c.get("kind"), "dimension": c.get("dimension"),
+                                        "field": c.get("field"), "operator": c.get("operator"),
+                                        "value": c.get("value"), "source": c.get("source")}
+                                       for c in op_conditions]})
+            if op_conditions else None)
         evidence = f"Graph operation {method} {path} on component {component_label}"
+        if condition_evidence:
+            evidence = condition_evidence
         if method in ("GET", "POST", "PUT", "PATCH", "DELETE") and has_object:
             add(title=f"Object authorization bypass on {method} {path}", category="authorization",
                 component=component_label, identity="(any authenticated identity / cross-tenant)",
-                object_ref=resource or path, weakness="Operation accepts an object identifier; ownership/tenant/role enforcement must be checked.",
+                object_ref=resource or path,
+                weakness=("Operation accepts an object identifier; ownership/tenant/role enforcement must be checked."
+                          + (f" Conditions: {cond_sig}" if cond_sig else "")),
                 supporting_evidence=evidence,
                 expected_secure="A caller without ownership/role/tenant rights is denied or sees no protected data.",
                 expected_vulnerable="A foreign or lower-privileged identity can read/modify/act on another tenant's/owner's object.",
                 test_plan=f"Execute {method} {path} with two identities (different users/roles/tenants) and swap IDs/body fields; compare responses and state.",
                 verification_criteria="HTTP status/body/state differs for unauthorized identity in a way that demonstrates protected access or change.",
                 assumptions=["Path parameter identifies an ownership- or tenant-scoped object", "A valid identity/session can be supplied by the operator"],
-                priority=85 if props.get("securityRequired") else 70, confidence="medium", info_gain=80,
-                plan={})
+                priority=min(99, (85 if props.get("securityRequired") else 70) + cond_boost), confidence="medium" if not op_conditions else "high",
+                info_gain=80, plan={})
         if method.lower() in _WRITE_METHODS:
             add(title=f"Business-logic/state-transition bypass on {method} {path}", category="business_logic",
                 component=component_label, identity="(role/state matrix)",
                 object_ref=resource or path,
-                weakness="Write operation may omit a precondition, role check, quantity/amount validation or state transition guard.",
-                supporting_evidence=evidence + f"; body fields={body_fields}",
+                weakness=("Write operation may omit a precondition, role check, quantity/amount validation or state transition guard."
+                          + (f" Conditions: {cond_sig}" if cond_sig else "")),
+                supporting_evidence=evidence + ("" if op_conditions else f"; body fields={body_fields}"),
                 expected_secure="Invalid values/quantities and out-of-order transitions are rejected; role/state preconditions are enforced.",
                 expected_vulnerable="Negative/manipulated values, mass-assigned fields or skipped workflow states alter protected business outcome.",
                 test_plan=f"Send baseline valid {method} {path}; mutate body fields ({', '.join(body_fields[:8]) or 'schema fields'}), methods, content types and repeat/sequence requests; compare state and responses.",
                 verification_criteria="A malformed/unauthorized request succeeds (2xx/state change) where 4xx/denial is required.",
                 assumptions=["Endpoint mutates business state or accepts user-controlled values"],
-                priority=75, confidence="medium", info_gain=75)
+                priority=min(99, 75 + cond_boost), confidence="medium" if not op_conditions else "high", info_gain=75)
         # auth differential: securityRequired mismatch for same path
         if props.get("securityRequired") is False:
             add(title=f"Unauthenticated access differential on {method} {path}", category="differential",
@@ -721,6 +802,9 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
             method = str(props.get("method") or "").upper()
             path = str(props.get("path") or "")
             if f"{method} {_normalize_path(path)}".lower() in covered_ops:
+                continue
+            if props.get("conditions"):
+                # Structured condition-aware hypotheses cover this operation; avoid duplicate profile matrix noise.
                 continue
             if not (props.get("securityRequired") or method.lower() in _WRITE_METHODS):
                 continue
@@ -1149,7 +1233,38 @@ def ingest_workflow(db: Database, target_id: str, workflow: dict[str, Any], *, s
             props["allowedRoles"] = new_roles
         elif "allowedRoles" not in props:
             props["allowedRoles"] = []
+        from . import conditions as _cond
+        norm_inputs = _cond.merge_inputs(props.get("inputs"), op.get("inputs") or [])
+        if norm_inputs:
+            props["inputs"] = norm_inputs
+        raw_conds = []
+        for _c in (op.get("conditions") or []):
+            if not isinstance(_c, dict):
+                continue
+            _cc = dict(_c)
+            if not _cc.get("source"):
+                _cc["source"] = ("documented" if source in ("operator", "documentation", "documented", "manual")
+                                 else "source" if source == "source" else "inferred")
+            if not _cc.get("confidence"):
+                _cc["confidence"] = ("documented" if _cc["source"] == "documented"
+                                     else "source" if _cc["source"] == "source" else "inferred")
+            _cc.setdefault("evidence", {"source": source, "workflow": name, "operation": f"{method} {path}"})
+            raw_conds.append(_cc)
+        norm_conditions = _cond.merge_conditions(props.get("conditions"), raw_conds)
+        if norm_conditions:
+            props["conditions"] = norm_conditions
+        for key in ("setupOperations", "cleanupOperations", "stateField", "stateProbe"):
+            if op.get(key):
+                props[key] = op.get(key)
+        if workflow.get("setupOperations") and not props.get("setupOperations"):
+            props["setupOperations"] = workflow.get("setupOperations")
+        if workflow.get("cleanupOperations") and not props.get("cleanupOperations"):
+            props["cleanupOperations"] = workflow.get("cleanupOperations")
         upsert_node(db, target_id, node_key, "operation", f"{method} {path}", props, source=source, confidence="observed")
+        for _inp in norm_inputs:
+            _cond.persist_input(db, target_id, _inp, operation_key=node_key)
+        for _cnd in norm_conditions:
+            _cond.persist_condition(db, target_id, _cnd, operation_key=node_key, source_entity_key=wf_key)
         upsert_edge(db, target_id, wf_key, node_key, "has_operation", source=source, confidence="observed")
         if op.get("fromState"):
             upsert_edge(db, target_id, _node_kind_key("state", f"{name}.{op['fromState']}"),

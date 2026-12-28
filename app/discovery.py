@@ -6,8 +6,9 @@ import hashlib
 import json
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
-from . import intelligence
+from . import conditions as conditions_mod, intelligence
 from .db import Database, now_iso
 
 STATE_KEYS = ("status", "state", "stage", "phase", "workflowState", "lifecycle")
@@ -36,6 +37,143 @@ def normalize_path(path: str) -> str:
     return p
 
 
+
+_STATE_KEY_LOWER = {str(k).lower() for k in STATE_KEYS} | {"approval_status", "approvalstatus"}
+_TENANT_OBS_KEYS = {
+    "tenant", "tenantid", "tenant_id", "org", "orgid", "org_id", "organization",
+    "organizationid", "organization_id", "workspace", "workspaceid", "workspace_id",
+    "clinic", "clinicid", "clinic_id", "company", "companyid", "company_id",
+}
+_OWNER_OBS_KEYS = {
+    "owner", "ownerid", "owner_id", "user", "userid", "user_id",
+    "createdby", "created_by", "account", "account_id", "accountid",
+}
+
+
+def extract_observed_state(obj: Any, prefix: str = "", *, limit: int = 12) -> list[dict[str, Any]]:
+    """Recursively extract generic workflow/approval state field observations."""
+    out: list[dict[str, Any]] = []
+
+    def walk(value: Any, path: str) -> None:
+        if len(out) >= limit:
+            return
+        if isinstance(value, dict):
+            for k, v in value.items():
+                ks = str(k)
+                p = f"{path}.{ks}" if path else ks
+                if str(ks).lower() in _STATE_KEY_LOWER and isinstance(v, (str, int, float, bool)):
+                    out.append({"field": ks, "value": str(v)[:100], "path": p})
+                    if len(out) >= limit:
+                        return
+                elif isinstance(v, (dict, list)):
+                    walk(v, p)
+        elif isinstance(value, list):
+            for idx, v in enumerate(value[:10]):
+                walk(v, f"{path}[{idx}]")
+
+    walk(obj, prefix)
+    return out
+
+
+def extract_boundary_metadata(obj: Any) -> tuple[str, str]:
+    """Extract first observed tenant/owner scalar from a response body."""
+    tenant = ""
+    owner = ""
+
+    def walk(value: Any) -> None:
+        nonlocal tenant, owner
+        if tenant and owner:
+            return
+        if isinstance(value, dict):
+            for k, v in value.items():
+                kl = str(k).lower()
+                if isinstance(v, (str, int)) and not isinstance(v, bool):
+                    if not tenant and kl in _TENANT_OBS_KEYS:
+                        tenant = str(v)[:120]
+                    if not owner and kl in _OWNER_OBS_KEYS:
+                        owner = str(v)[:120]
+                elif isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(value, list):
+            for v in value[:10]:
+                walk(v)
+
+    walk(obj)
+    return tenant, owner
+
+
+def _parse_json_safe(value: Any) -> Any:
+    if isinstance(value, (dict, list)):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return json.loads(value)
+    except Exception:
+        return None
+
+
+def _collect_body_inputs(obj: Any, prefix: str = "", depth: int = 0, out: list[tuple[str, Any]] | None = None) -> list[tuple[str, Any]]:
+    if out is None:
+        out = []
+    if depth > 2 or len(out) >= 30:
+        return out
+    if isinstance(obj, dict):
+        for k, v in list(obj.items())[:30]:
+            field = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, (str, int, float, bool)) or v is None:
+                out.append((field, v))
+            elif isinstance(v, dict):
+                _collect_body_inputs(v, field, depth + 1, out)
+            else:
+                out.append((field, None))
+    return out
+
+
+def _merge_observed_inputs(existing: Any, observed: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    merged = conditions_mod.merge_inputs(existing or [], [])
+    changed: list[dict[str, Any]] = []
+    for raw in observed:
+        norm = conditions_mod.normalize_input(raw, default_source="observed", default_confidence="observed")
+        if norm is None:
+            continue
+        val = norm.get("observedValue")
+        match = next((x for x in merged
+                      if x.get("dimension") == norm.get("dimension") and x.get("field") == norm.get("field")), None)
+        if match is not None:
+            vals = list(match.get("observedValues") or [])
+            if val is not None and val not in vals:
+                vals.append(val)
+            if vals:
+                match["observedValues"] = vals[-10:]
+            if norm.get("source") == "observed" and not match.get("example"):
+                match["example"] = val
+            changed.append(match)
+        else:
+            if val is not None:
+                norm["observedValues"] = [val]
+                norm.pop("observedValue", None)
+            merged.append(norm)
+            changed.append(norm)
+    return merged, changed
+
+
+def _resource_from_path(raw_path: str, norm_path: str) -> tuple[str, str]:
+    raw_parts = [p for p in str(raw_path).split("?")[0].split("#")[0].split("/") if p]
+    norm_parts = [p for p in str(norm_path).split("/") if p]
+    if len(raw_parts) != len(norm_parts) or "{id}" not in norm_parts:
+        return "", ""
+    idx = norm_parts.index("{id}")
+    if idx == 0:
+        return "", ""
+    resource = norm_parts[idx - 1]
+    if resource in ("api", "ui-api", "legacy", "v1", "v2", "v3"):
+        return "", ""
+    concrete = raw_parts[idx]
+    if not re.match(r"^[A-Za-z0-9_.:-]{1,120}$", concrete):
+        return "", ""
+    return resource, concrete
+
 def record_interaction(db: Database, target_id: str, *, method: str, path: str, status: int | None,
                        identity: str = "", request_body: Any = None, response_excerpt: str = "",
                        evidence_action_id: int | None = None, source: str = "observation",
@@ -57,23 +195,120 @@ def record_interaction(db: Database, target_id: str, *, method: str, path: str, 
         rid = int(cur.lastrowid)
         row = c.execute("SELECT * FROM app_interactions WHERE id=?", (rid,)).fetchone()
     # record observed endpoint in graph as evidence provenance
-    op_key = intelligence._node_kind_key("operation", f"{row['method']} {normalize_path(row['path'])}")
+    norm_path = normalize_path(row["path"])
+    op_key = intelligence._node_kind_key("operation", f"{row['method']} {norm_path}")
     with db.session() as c:
         existing_row = c.execute("SELECT properties_json FROM app_nodes WHERE target_id=? AND node_key=?",
                                  (target_id, op_key)).fetchone()
     props = dict(intelligence._jload(existing_row["properties_json"], {}) if existing_row else {})
-    props.update({"method": row["method"], "path": normalize_path(row["path"]), "observed": True,
+    props.update({"method": row["method"], "path": norm_path, "observed": True,
                   "observedSuccess": bool(status and 200 <= int(status) < 300)})
     if identity:
         props.setdefault("securityRequired", True)
     props.setdefault("securityRequired", False)
-    intelligence.upsert_node(db, target_id, op_key, "operation", f"{row['method']} {normalize_path(row['path'])}",
+
+    # --- M8 runtime/browser input + state observation ---
+    observed_inputs: list[dict[str, Any]] = []
+    evidence = {"interactionId": rid, "method": row["method"], "path": norm_path,
+                "source": source, "identity": identity or "anonymous"}
+    if sequence_id:
+        evidence["sequenceId"] = sequence_id
+    try:
+        query = parse_qs(urlsplit(str(row["path"])).query, keep_blank_values=True)
+    except Exception:
+        query = {}
+    for name, vals in list(query.items())[:20]:
+        raw_val = vals[0] if vals else ""
+        observed_inputs.append({"field": name, "in": "query", "value": raw_val,
+                                "source": "observed", "confidence": "observed", "evidence": evidence})
+    body_obj = _parse_json_safe(request_body)
+    if isinstance(body_obj, dict):
+        for field, value in _collect_body_inputs(body_obj)[:20]:
+            observed_inputs.append({"field": field, "in": "body", "value": value,
+                                    "source": "observed", "confidence": "observed", "evidence": evidence})
+    existing_inputs = props.get("inputs") if isinstance(props.get("inputs"), list) else []
+    merged_inputs, changed_inputs = _merge_observed_inputs(existing_inputs, observed_inputs)
+    if merged_inputs:
+        props["inputs"] = merged_inputs
+    # Header/cookie material is intentionally not persisted as observed values.
+    resp_obj = _parse_json_safe(text)
+    state_obs = extract_observed_state(resp_obj) if resp_obj is not None else []
+    if state_obs:
+        prev_states = list(props.get("observedState") or [])
+        for item in state_obs:
+            if not any(p.get("field") == item["field"] and p.get("value") == item["value"]
+                       for p in prev_states if isinstance(p, dict)):
+                prev_states.append({**item, "interactionId": rid, "identity": identity or "anonymous"})
+        props["observedState"] = prev_states[-20:]
+    intelligence.upsert_node(db, target_id, op_key, "operation", f"{row['method']} {norm_path}",
                              props, source=f"interaction:{source}", confidence="observed",
                              evidence_action_id=evidence_action_id)
+    for inp in changed_inputs:
+        conditions_mod.persist_input(db, target_id, inp, operation_key=op_key,
+                                     evidence_action_id=evidence_action_id)
+    # Record concrete observed object context (tenant/owner/state) for boundary/state planning.
+    resource, concrete_id = _resource_from_path(str(row["path"]), norm_path)
+    if resp_obj is not None and (resource or isinstance(resp_obj, dict)):
+        tenant, owner = extract_boundary_metadata(resp_obj)
+        resp_ids: dict[str, Any] = {}
+        if isinstance(resp_obj, dict):
+            for k, v in resp_obj.items():
+                if isinstance(v, (str, int)) and not isinstance(v, bool) and (
+                        str(k).lower() in ("id", "uuid", "key") or str(k).lower().endswith("id")):
+                    resp_ids[str(k)] = v
+        sample_id = concrete_id
+        if not sample_id and isinstance(resp_obj, dict) and resp_obj.get("id") is not None:
+            sample_id = str(resp_obj.get("id"))
+        if sample_id and (resource or isinstance(resp_obj, dict)):
+            res_name = resource or "object"
+            obj_key = intelligence._node_kind_key("observed_object", f"observed:{res_name}:{sample_id}")
+            with db.session() as c:
+                erow = c.execute("SELECT properties_json FROM app_nodes WHERE target_id=? AND node_key=?",
+                                 (target_id, obj_key)).fetchone()
+            oprops = dict(intelligence._jload(erow["properties_json"], {}) if erow else {})
+            samples = [dict(x) for x in (oprops.get("samples") or []) if isinstance(x, dict)]
+            state_map = {x["field"]: x["value"] for x in state_obs} if state_obs else {}
+            sample = next((x for x in samples if str(x.get("id")) == str(sample_id)), None)
+            if sample is None:
+                sample = {"id": str(sample_id)}
+                samples.append(sample)
+            if tenant:
+                sample["tenant"] = tenant
+            if owner:
+                sample["owner"] = owner
+            if state_map:
+                sample["state"] = {**(sample.get("state") or {}), **state_map}
+            sample["lastInteractionId"] = rid
+            sample["observedPath"] = norm_path
+            if identity:
+                sample["identity"] = identity
+            oprops.update({
+                "resource": res_name, "resourcePath": norm_path, "observedPath": norm_path,
+                "observedSource": "runtime", "lastInteractionId": rid, "samples": samples[-50:],
+                "primarySampleId": str(sample_id),
+            })
+            if tenant:
+                oprops["tenant"] = tenant
+            if owner:
+                oprops["owner"] = owner
+            if state_map:
+                oprops["state"] = {**(oprops.get("state") or {}), **state_map}
+            intelligence.upsert_node(db, target_id, obj_key, "observed_object", res_name, oprops,
+                                     source="runtime-observation", confidence="observed",
+                                     evidence_action_id=evidence_action_id)
+            if isinstance(resp_obj, dict) and resp_ids:
+                oprops["responseIds"] = {**{str(k): str(v) for k, v in resp_ids.items()},
+                                          "id": str(sample_id)}
+                intelligence.upsert_node(db, target_id, obj_key, "observed_object", res_name, oprops,
+                                         source="runtime-observation", confidence="observed",
+                                         evidence_action_id=evidence_action_id)
+            intelligence.upsert_edge(db, target_id, op_key, obj_key, "observed_object",
+                                     properties={"interactionId": rid, "source": source},
+                                     source=source, confidence="observed")
     return {"id": rid, "targetId": target_id, "identity": row["identity"], "method": row["method"],
-            "path": row["path"], "normalizedPath": normalize_path(row["path"]), "status": row["status"],
-            "responseHash": digest, "evidenceActionId": evidence_action_id}
-
+            "path": row["path"], "normalizedPath": norm_path, "status": row["status"],
+            "responseHash": digest, "evidenceActionId": evidence_action_id,
+            "observedInputs": len(observed_inputs), "observedState": state_obs}
 
 def list_interactions(db: Database, target_id: str) -> list[dict[str, Any]]:
     intelligence.ensure_schema(db)
@@ -87,15 +322,9 @@ def _state_value(excerpt: str) -> tuple[str, str] | None:
         obj = json.loads(excerpt)
     except Exception:
         return None
-    if isinstance(obj, dict):
-        for k in STATE_KEYS:
-            if k in obj and isinstance(obj[k], (str, int, float, bool)):
-                return k, str(obj[k])
-        for v in obj.values():
-            if isinstance(v, dict):
-                for k in STATE_KEYS:
-                    if k in v and isinstance(v[k], (str, int, float, bool)):
-                        return k, str(v[k])
+    found = extract_observed_state(obj, limit=1)
+    if found:
+        return found[0]["field"], found[0]["value"]
     return None
 
 
@@ -151,6 +380,7 @@ def mine_workflows(db: Database, target_id: str, *, source: str = "mined:interac
         if not transitions:
             continue
         wf_name = re.sub(r"[^a-zA-Z0-9]+", "_", probe_path).strip("_") or "workflow"
+        state_fields = sorted({s[2] for s in state_obs})
         ops = []
         for rec in transitions.values():
             roles = []
@@ -169,7 +399,8 @@ def mine_workflows(db: Database, target_id: str, *, source: str = "mined:interac
         wf = {
             "name": f"mined_{wf_name}",
             "states": [{"name": s} for s in states],
-            "stateProbe": {"method": "GET", "path": probe_path},
+            "stateProbe": {"method": "GET", "path": probe_path,
+                           **({"stateField": state_fields[0]} if len(state_fields) == 1 else {})},
             "operations": ops,
             "provenance": {"source": source, "confidence": "inferred",
                            "evidenceInteractions": sorted({o["actionInteraction"] for op in ops for o in op["evidence"]})},

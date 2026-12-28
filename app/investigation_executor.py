@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from typing import Any
 from urllib.error import HTTPError
@@ -49,6 +50,68 @@ def _profile_headers(profiles: list[dict[str, Any]], name: str | None) -> tuple[
                 headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
             return headers, name
     return {}, name
+
+
+_SENSITIVE_RESPONSE_KEY_RE = re.compile(
+    r"(secret|password|passwd|token|api[_-]?key|email|ssn|credit[_-]?card|card[_-]?number|iban|"
+    r"salary|medical|cost|margin|private|access[_-]?key|session)",
+    re.I,
+)
+
+
+def _json_path_get(obj: Any, path: str) -> tuple[bool, Any]:
+    """Resolve a dotted JSON path with optional [index] segments."""
+    if not path:
+        return True, obj
+    cur = obj
+    for part in str(path).split("."):
+        if part == "":
+            continue
+        # handle key[index] or standalone [index]
+        m = re.match(r"^([^\[]*)(?:\[(\d+)\])?$", part)
+        if not m:
+            return False, None
+        key, idx = m.group(1), m.group(2)
+        if key:
+            if isinstance(cur, dict) and key in cur:
+                cur = cur[key]
+            elif isinstance(cur, list):
+                try:
+                    cur = cur[int(key)]
+                except Exception:
+                    return False, None
+            else:
+                return False, None
+        if idx is not None:
+            if isinstance(cur, list):
+                try:
+                    cur = cur[int(idx)]
+                except Exception:
+                    return False, None
+            else:
+                return False, None
+    return True, cur
+
+
+def _parse_json_body(body: Any) -> Any:
+    if isinstance(body, (dict, list)):
+        return body
+    try:
+        return json.loads(str(body or ""))
+    except Exception:
+        return None
+
+
+def _has_sensitive_response_field(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if _SENSITIVE_RESPONSE_KEY_RE.search(str(k)) and v not in (None, "", [], {}):
+                return True
+            if isinstance(v, (dict, list)) and _has_sensitive_response_field(v):
+                return True
+    elif isinstance(obj, list):
+        return any(_has_sensitive_response_field(x) for x in obj[:30])
+    return False
 
 
 def _http_step(base_url: str, step: dict[str, Any], profiles: list[dict[str, Any]],
@@ -117,6 +180,44 @@ def _eval_expect(expect: dict[str, Any], resp: dict[str, Any]) -> tuple[bool, li
             parsed = None
         if not isinstance(parsed, dict) or any(parsed.get(k) != v for k, v in expect["json_equals"].items()):
             ok = False; reasons.append(f"JSON fields did not equal {expect['json_equals']}")
+    parsed_obj = None
+    parsed_ready = False
+    def _parsed() -> Any:
+        nonlocal parsed_obj, parsed_ready
+        if not parsed_ready:
+            parsed_obj = _parse_json_body(body)
+            parsed_ready = True
+        return parsed_obj
+    if any(k in expect for k in ("json_path_exists", "json_path_absent", "json_path_equals", "json_path_not_equals")):
+        obj = _parsed()
+        paths_exists = expect.get("json_path_exists")
+        if paths_exists is not None:
+            paths = paths_exists if isinstance(paths_exists, list) else [paths_exists]
+            for p in paths:
+                found, val = _json_path_get(obj, str(p))
+                if not found or val is None:
+                    ok = False
+                    reasons.append(f"JSON path {p!r} missing or null")
+        paths_absent = expect.get("json_path_absent")
+        if paths_absent is not None:
+            paths = paths_absent if isinstance(paths_absent, list) else [paths_absent]
+            for p in paths:
+                found, val = _json_path_get(obj, str(p))
+                if found and val not in (None, "", [], {}):
+                    ok = False
+                    reasons.append(f"JSON path {p!r} unexpectedly present with value")
+        if isinstance(expect.get("json_path_equals"), dict):
+            for p, wanted in expect["json_path_equals"].items():
+                found, val = _json_path_get(obj, str(p))
+                if not found or val != wanted:
+                    ok = False
+                    reasons.append(f"JSON path {p!r} did not equal expected value")
+        if isinstance(expect.get("json_path_not_equals"), dict):
+            for p, unwanted in expect["json_path_not_equals"].items():
+                found, val = _json_path_get(obj, str(p))
+                if found and val == unwanted:
+                    ok = False
+                    reasons.append(f"JSON path {p!r} matched forbidden value")
     return ok, reasons
 
 
@@ -152,6 +253,16 @@ def _evaluate_impact(plan: dict[str, Any], first: dict[str, Any], failed_asserti
             found = [m for m in markers if m in body]
             demonstrated = bool(found)
             evidence["markersFound"] = found
+        elif impact.get("strict"):
+            found_ev = []
+            parsed = _parse_json_body(body)
+            for p in impact.get("evidenceJsonPaths") or []:
+                okp, val = _json_path_get(parsed, str(p))
+                if okp and val not in (None, "", [], {}):
+                    found_ev.append(p)
+            evidence["evidenceJsonPathsFound"] = found_ev
+            evidence["sensitiveResponseField"] = _has_sensitive_response_field(parsed)
+            demonstrated = bool(found_ev or evidence["sensitiveResponseField"])
         else:
             demonstrated = bool(isinstance(status, int) and 200 <= status < 300 and body.strip())
             evidence["fallback"] = "2xx non-empty body"
@@ -160,7 +271,20 @@ def _evaluate_impact(plan: dict[str, Any], first: dict[str, Any], failed_asserti
         post = steps.get(str(impact.get("postconditionStep") or "postcondition")) or {}
         pre_body = str(pre.get("response", {}).get("body") or "").strip()
         post_body = str(post.get("response", {}).get("body") or "").strip()
-        changed = bool(pre_body and post_body and pre_body != post_body)
+        state_field = str(impact.get("stateField") or "")
+        changed = False
+        if state_field:
+            pre_obj = _parse_json_body(pre_body)
+            post_obj = _parse_json_body(post_body)
+            pre_ok, pre_val = _json_path_get(pre_obj, state_field)
+            post_ok, post_val = _json_path_get(post_obj, state_field)
+            if pre_ok and post_ok and pre_val is not None and post_val is not None:
+                changed = bool(str(pre_val) != str(post_val))
+                evidence.update({"stateField": state_field, "preState": pre_val, "postState": post_val})
+            else:
+                evidence["stateFieldMissing"] = True
+        else:
+            changed = bool(pre_body and post_body and pre_body != post_body)
         demonstrated = bool(changed and failed_assertions)
         evidence.update({"precondition": pre_body[:300], "postcondition": post_body[:300], "stateChanged": changed})
     elif typ in ("tenant_boundary_violation", "ownership_boundary_violation"):
@@ -186,14 +310,40 @@ def _evaluate_impact(plan: dict[str, Any], first: dict[str, Any], failed_asserti
                     evidence["boundaryValues"] = vals[:5]
             except Exception:
                 pass
-        if not demonstrated and impact.get("require2xx", True):
+        if not demonstrated and impact.get("strict"):
+            parsed = _parse_json_body(body)
+            found_ev = []
+            for p in impact.get("evidenceJsonPaths") or []:
+                okp, val = _json_path_get(parsed, str(p))
+                if okp and val not in (None, "", [], {}):
+                    found_ev.append(p)
+            markers = [str(m) for m in (impact.get("markers") or []) if str(m)]
+            found_markers = [m for m in markers if m in body]
+            sensitive = _has_sensitive_response_field(parsed)
+            demonstrated = bool(found_ev or found_markers or sensitive)
+            evidence.update({"evidenceJsonPathsFound": found_ev, "markersFound": found_markers,
+                             "sensitiveResponseField": sensitive, "strict": True})
+        elif not demonstrated and impact.get("require2xx", True):
             demonstrated = bool(isinstance(status, int) and 200 <= status < 300 and body.strip())
     evidence["demonstrated"] = bool(demonstrated)
     return evidence
 
 
+def _step_for_pass(step: dict[str, Any], pass_name: str) -> dict[str, Any]:
+    if pass_name != "replay":
+        return step
+    replay = step.get("replay")
+    if not isinstance(replay, dict):
+        return step
+    merged = {k: v for k, v in step.items() if k != "replay"}
+    for key in ("identity", "method", "path", "headers", "body"):
+        if key in replay and replay.get(key) is not None:
+            merged[key] = replay[key]
+    return merged
+
+
 def _run_plan_once(base_url: str, plan: dict[str, Any], profiles: list[dict[str, Any]],
-                   timeout: float) -> dict[str, Any]:
+                   timeout: float, *, pass_name: str = "initial") -> dict[str, Any]:
     steps = plan.get("steps") if isinstance(plan.get("steps"), list) else []
     cleanup = plan.get("cleanup") if isinstance(plan.get("cleanup"), list) else []
     results: list[dict[str, Any]] = []
@@ -201,9 +351,10 @@ def _run_plan_once(base_url: str, plan: dict[str, Any], profiles: list[dict[str,
     for step in steps[:int(plan.get("maxSteps") or 20)]:
         if not isinstance(step, dict):
             continue
-        res = _http_step(base_url, step, profiles, timeout)
+        step_run = _step_for_pass(step, pass_name)
+        res = _http_step(base_url, step_run, profiles, timeout)
         results.append(res)
-        expect = step.get("expect_secure") if isinstance(step.get("expect_secure"), dict) else None
+        expect = step_run.get("expect_secure") if isinstance(step_run.get("expect_secure"), dict) else None
         if expect:
             ok, reasons = _eval_expect(expect, res)
             assertions.append({"step": res["name"], "expect": expect, "secureHolds": ok,
@@ -211,7 +362,7 @@ def _run_plan_once(base_url: str, plan: dict[str, Any], profiles: list[dict[str,
     cleanup_results: list[dict[str, Any]] = []
     for step in cleanup[:10]:
         if isinstance(step, dict):
-            cleanup_results.append(_http_step(base_url, step, profiles, timeout))
+            cleanup_results.append(_http_step(base_url, _step_for_pass(step, pass_name), profiles, timeout))
     return {"steps": results, "cleanup": cleanup_results, "assertions": assertions}
 
 
@@ -234,9 +385,10 @@ def execute_investigation(db: Database, investigation_id: str, *, base_url: str,
         c.execute("UPDATE investigations SET status='executing', updated_at=? WHERE id=?", (now_iso(), investigation_id))
     timeout = float(plan.get("timeoutSeconds") or timeout_seconds)
     timeout = max(1.0, min(timeout, 60.0))
-    first = _run_plan_once(base_url, plan, profiles, timeout)
+    first = _run_plan_once(base_url, plan, profiles, timeout, pass_name="initial")
     replay_enabled = bool(plan.get("replay", True))
-    second = _run_plan_once(base_url, plan, profiles, timeout) if replay_enabled else {"steps": [], "cleanup": [], "assertions": []}
+    second = (_run_plan_once(base_url, plan, profiles, timeout, pass_name="replay")
+              if replay_enabled else {"steps": [], "cleanup": [], "assertions": []})
     # Integrity manifest covers all request/response artifacts.
     manifest = []
     for pass_name, run in (("initial", first), ("replay", second)):
@@ -262,11 +414,20 @@ def execute_investigation(db: Database, investigation_id: str, *, base_url: str,
     impact_model = _evaluate_impact(plan, first, failed_assertions) if vulnerability_observed else {
         "type": "none", "demonstrated": False}
     impact_verified = bool(vulnerability_observed and impact_model.get("demonstrated"))
+    second_substantive = [a for a in second["assertions"]]
+    second_failed = [a for a in second_substantive if not a["secureHolds"]]
+    if replay_enabled and second_substantive and replay_ok and second_failed:
+        replay_impact_model = _evaluate_impact(plan, second, second_failed)
+    else:
+        replay_impact_model = {"type": "none", "demonstrated": False}
+    replay_impact_verified = bool(replay_impact_model.get("demonstrated"))
     assertions_summary = {
         "evaluated": len(substantive), "secureHolds": observed_secure_holds,
         "vulnerabilityObserved": vulnerability_observed, "impactVerified": impact_verified,
         "impactModel": impact_model,
         "replayEnabled": replay_enabled, "replayConsistent": replay_ok,
+        "replayImpactVerified": replay_impact_verified,
+        "replayImpactModel": replay_impact_model,
         "failed": failed_assertions,
     }
     # Untrusted intel references are recorded for traceability only and never alter verification criteria.
@@ -315,15 +476,19 @@ def verify_execution(db: Database, investigation_id: str, execution_id: int) -> 
     integrity_ok = expected_integrity == ex["integrity_hash"]
     assertions = intelligence._jload(ex["assertions_json"], {})
     replay_ok = bool(assertions.get("replayConsistent"))
+    replay_impact_ok = bool(assertions.get("replayImpactVerified"))
+    replay_enabled = bool(assertions.get("replayEnabled"))
     vulnerable = bool(assertions.get("vulnerabilityObserved"))
     impact_ok = bool(assertions.get("impactVerified"))
     executed_ok = ex["status"] == "completed" and bool(assertions.get("evaluated"))
     artifacts_ok = bool(manifest) and all(m.get("responseSha256") for m in manifest)
+    strict_replay_impact = bool(plan.get("multiCondition") or plan.get("replayPolicy") == "fresh-object")
+    replay_reproduced = replay_ok and (replay_impact_ok if (replay_enabled and strict_replay_impact) else True)
     if not executed_ok or not integrity_ok:
         status, reason = "inconclusive", "Execution incomplete or artifact integrity check failed."
     elif vulnerable and not impact_ok:
         status, reason = "inconclusive", "Secure expectation failed without demonstrated successful state/data impact (response mismatch alone is not confirmed)."
-    elif vulnerable and impact_ok and replay_ok and artifacts_ok:
+    elif vulnerable and impact_ok and replay_reproduced and artifacts_ok:
         status, reason = "confirmed", "Secure expectation failed with demonstrated impact on initial and replay executions with integrity-checked artifacts."
     elif vulnerable and impact_ok and artifacts_ok:
         status, reason = "probable", "Secure expectation failed with demonstrated impact initially but replay did not reproduce consistently."

@@ -18,7 +18,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import discovery, intelligence, relationships
+from . import conditions as conditions_mod, discovery, intelligence, relationships
 from .db import Database
 
 # --------------------------------------------------------------------------- patterns
@@ -208,6 +208,635 @@ def _sensitive_and_conditions(text: str, base_line: int) -> tuple[list[str], lis
     return sorted(sensitive), conditions
 
 
+# --------------------------------------------------------------------------- structured M8 extraction
+_STATE_FIELDS = set(discovery.STATE_KEYS) | {"workflowState", "lifecycle"}
+_ROLE_FIELDS = {"role", "roles", "role_name", "roleName"}
+_TENANT_FIELDS = set(relationships.TENANT_FIELDS)
+_OWNER_FIELDS = {"owner", "ownerId", "owner_id", "user", "userId", "user_id", "createdBy", "created_by"}
+
+
+def _condition_from_accessor(accessor: dict[str, Any] | None, operator: str, value: Any, *,
+                             file: str, line: int, function: str, route: str, method: str,
+                             lines: list[str]) -> dict[str, Any] | None:
+    if not accessor:
+        return None
+    snippet = lines[line - 1].strip()[:200] if 0 <= line - 1 < len(lines) else ""
+    evidence = {"file": file, "line": int(line), "function": function,
+                "route": route, "method": method, "snippet": snippet}
+    raw: dict[str, Any] = {
+        "kind": accessor.get("kind") or "input",
+        "dimension": accessor.get("dimension") or "query",
+        "field": accessor.get("field") or "",
+        "operator": operator,
+        "value": value,
+        "source": "source", "confidence": "source", "evidence": evidence,
+    }
+    if accessor.get("in"):
+        raw["in"] = accessor["in"]
+    return conditions_mod.normalize_condition(raw)
+
+
+def _accessor_for_field(field: str, base_kind: str = "", explicit_dim: str = "") -> dict[str, Any] | None:
+    lf = str(field or "").strip()
+    low = lf.lower()
+    if not lf:
+        return None
+    if low in _STATE_FIELDS:
+        return {"kind": "state", "dimension": "state", "field": lf}
+    if low in _ROLE_FIELDS:
+        return {"kind": "identity", "dimension": "role", "field": lf}
+    if lf in _TENANT_FIELDS or low in {x.lower() for x in _TENANT_FIELDS}:
+        return {"kind": "relation", "dimension": "tenant", "field": lf}
+    if lf in _OWNER_FIELDS or low in {x.lower() for x in _OWNER_FIELDS}:
+        return {"kind": "relation", "dimension": "owner", "field": lf}
+    if base_kind in ("input", "body", "query", "header", "path", "cookie") or explicit_dim:
+        dim = explicit_dim or (base_kind if base_kind in ("query", "body", "header", "path", "cookie") else "body")
+        return {"kind": "input", "dimension": dim, "in": dim, "field": lf}
+    return None
+
+
+def _py_literal(node: ast.AST) -> tuple[bool, Any]:
+    if isinstance(node, ast.Constant):
+        if node.value is None or isinstance(node.value, (str, int, float, bool)):
+            return True, node.value
+        return False, None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        ok, val = _py_literal(node.operand)
+        if ok and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return True, -val if isinstance(node.op, ast.USub) else val
+        return False, None
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        vals = []
+        for el in node.elts:
+            ok, val = _py_literal(el)
+            if not ok:
+                return False, None
+            vals.append(val)
+        return True, vals
+    return False, None
+
+
+def _py_expr_base_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Call):
+        return _py_expr_base_name(node.func)
+    return ""
+
+
+def _py_accessor(node: ast.AST, aliases: dict[str, dict[str, Any]], *,
+                 body_vars: set[str], query_vars: set[str], header_vars: set[str],
+                 path_vars: set[str]) -> dict[str, Any] | None:
+    if isinstance(node, ast.Name):
+        return dict(aliases[node.id]) if node.id in aliases else None
+    if isinstance(node, ast.Attribute):
+        attr = node.attr
+        base_name = _py_expr_base_name(node.value)
+        if attr in ("query_params", "args"):
+            return None
+        if attr in ("headers", "cookies", "json"):
+            return None
+        container = node.value
+        if isinstance(container, ast.Attribute) and _py_expr_base_name(container) in ("request", "req"):
+            if container.attr == "headers":
+                return {"kind": "input", "dimension": "header", "in": "header", "field": attr}
+            if container.attr in ("query_params", "args"):
+                return {"kind": "input", "dimension": "query", "in": "query", "field": attr}
+            if container.attr in ("cookies",):
+                return {"kind": "input", "dimension": "cookie", "in": "cookie", "field": attr}
+        if base_name in body_vars:
+            return _accessor_for_field(attr, "body")
+        # semantic attributes (role/status/owner/tenant) are recognized regardless of receiver
+        sem = _accessor_for_field(attr)
+        if sem and (sem["kind"] != "input" or base_name in query_vars or base_name in header_vars):
+            if base_name in query_vars and sem.get("dimension") in ("state", "role", "tenant", "owner"):
+                return sem
+            return sem
+        return None
+    if isinstance(node, ast.Subscript):
+        key = node.slice
+        if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+            return None
+        fld = key.value
+        base = node.value
+        base_name = _py_expr_base_name(base)
+        if base_name in body_vars:
+            return _accessor_for_field(fld, "body")
+        if base_name in query_vars:
+            return _accessor_for_field(fld, "query")
+        if base_name in header_vars:
+            return _accessor_for_field(fld, "header")
+        if isinstance(base, ast.Attribute) and base.attr in ("query_params", "args"):
+            return _accessor_for_field(fld, "query")
+        if isinstance(base, ast.Attribute) and base.attr == "headers":
+            return _accessor_for_field(fld, "header")
+        sem = _accessor_for_field(fld)
+        if sem:
+            return sem
+        if base_name in ("body", "data", "payload", "json", "form"):
+            return _accessor_for_field(fld, "body")
+        return None
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and fn.attr in ("get", "getlist"):
+            if not node.args:
+                return None
+            arg0 = node.args[0]
+            if not isinstance(arg0, ast.Constant) or not isinstance(arg0.value, str):
+                return None
+            fld = arg0.value
+            target = fn.value
+            target_name = _py_expr_base_name(target)
+            if target_name in body_vars:
+                return _accessor_for_field(fld, "body")
+            if target_name in query_vars:
+                return _accessor_for_field(fld, "query")
+            if target_name in header_vars:
+                return _accessor_for_field(fld, "header")
+            if isinstance(target, ast.Attribute):
+                if target.attr in ("query_params", "args"):
+                    return _accessor_for_field(fld, "query")
+                if target.attr == "headers":
+                    return _accessor_for_field(fld, "header")
+            if isinstance(target, ast.Call):
+                tbase = _py_expr_base_name(target.func)
+                if tbase in ("json", "get_json"):
+                    return _accessor_for_field(fld, "body")
+            sem = _accessor_for_field(fld)
+            if sem:
+                return sem
+            if target_name in ("body", "payload", "data"):
+                return _accessor_for_field(fld, "body")
+        return None
+    return None
+
+
+def _python_inputs_conditions(node: ast.FunctionDef | ast.AsyncFunctionDef, text: str, file: str,
+                              framework: str, route: str, method: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    lines = text.splitlines()
+    fn_name = getattr(node, "name", "handler")
+    route_params = set(re.findall(r"\{([^}/]+)\}", route or ""))
+    body_vars: set[str] = {"body", "payload", "data", "json_body", "data_json"}
+    query_vars: set[str] = {"query", "params", "query_params", "args"}
+    header_vars: set[str] = {"headers"}
+    path_vars: set[str] = set(route_params)
+    aliases: dict[str, dict[str, Any]] = {}
+    inputs: list[dict[str, Any]] = []
+
+    def add_input(raw: dict[str, Any]) -> None:
+        norm = conditions_mod.normalize_input(raw)
+        if norm is None:
+            return
+        prev = next((x for x in inputs if x.get("dimension") == norm.get("dimension")
+                     and x.get("field") == norm.get("field") and x.get("source") == norm.get("source")), None)
+        if prev is not None:
+            for k, v in norm.items():
+                if k not in ("kind", "dimension", "in", "field", "source", "confidence", "evidence") and v not in (None, "", []):
+                    if prev.get(k) in (None, "", []) or k in ("enum", "observedValue"):
+                        prev[k] = v
+            return
+        inputs.append(norm)
+
+    def handle_default(arg: ast.arg, default: ast.AST | None, annotation: ast.AST | None) -> None:
+        name = str(arg.arg or "")
+        if not name or name in ("self", "cls", "request", "req", "response", "background_tasks"):
+            return
+        line_no = int(getattr(arg, "lineno", node.lineno) or node.lineno)
+        evidence = {"file": file, "line": line_no, "function": fn_name, "route": route, "method": method,
+                    "snippet": lines[line_no - 1].strip()[:200] if 0 <= line_no - 1 < len(lines) else ""}
+        ann_name = ""
+        if isinstance(annotation, ast.Name):
+            ann_name = annotation.id
+        elif isinstance(annotation, ast.Attribute):
+            ann_name = annotation.attr
+        elif isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            ann_name = annotation.value
+        # Dependencies/request objects are not input parameters.
+        if isinstance(default, ast.Call):
+            fn = default.func
+            fn_name_default = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else ""
+            if fn_name_default == "Depends":
+                return
+            if fn_name_default in ("Query", "Header", "Body", "Path", "Form", "Cookie"):
+                dim = {"Query": "query", "Header": "header", "Body": "body", "Path": "path",
+                       "Form": "body", "Cookie": "cookie"}[fn_name_default]
+                val = None
+                if default.args:
+                    ok, val = _py_literal(default.args[0])
+                    if not ok:
+                        val = None
+                enum = None
+                required = None
+                alias = None
+                for kw in default.keywords or []:
+                    if kw.arg == "default":
+                        ok, val = _py_literal(kw.value)
+                        if not ok:
+                            val = None
+                    elif kw.arg == "enum":
+                        ok, ev = _py_literal(kw.value)
+                        if ok:
+                            enum = ev
+                    elif kw.arg == "required":
+                        ok, rv = _py_literal(kw.value)
+                        if ok:
+                            required = bool(rv)
+                    elif kw.arg == "alias":
+                        ok, av = _py_literal(kw.value)
+                        if ok and isinstance(av, str):
+                            alias = av
+                fld = alias or name
+                inp_type = ""
+                if ann_name in ("str", "int", "float", "bool"):
+                    inp_type = ann_name
+                raw = {"field": fld, "in": dim, "required": bool(required) if required is not None else val is None,
+                       "type": inp_type, "enum": enum, "default": val,
+                       "source": "source", "confidence": "source", "evidence": evidence}
+                add_input(raw)
+                aliases[name] = {"kind": "input", "dimension": dim, "in": dim, "field": fld}
+                if dim == "body":
+                    body_vars.add(name)
+                return
+        if name in route_params:
+            add_input({"field": name, "in": "path", "required": True, "source": "source",
+                       "confidence": "source", "evidence": evidence})
+            path_vars.add(name)
+            aliases[name] = {"kind": "input", "dimension": "path", "in": "path", "field": name}
+            return
+        # Request/response/db/payload-model-like args without a scalar annotation are not inferred.
+        if isinstance(annotation, ast.Name) and annotation.id in ("Request", "Response", "WebSocket", "UploadFile"):
+            return
+        if name in ("db", "session", "user", "current_user", "background", "background_tasks", "files"):
+            return
+        if ann_name in ("str", "int", "float", "bool") or (annotation is None and default is not None and not isinstance(default, ast.Call)):
+            ok, val = _py_literal(default) if default is not None else (True, None)
+            if not ok:
+                val = None
+            add_input({"field": name, "in": "query", "required": default is None,
+                       "type": ann_name if ann_name in ("str", "int", "float", "bool") else "",
+                       "default": val, "source": "source", "confidence": "source", "evidence": evidence})
+            aliases[name] = {"kind": "input", "dimension": "query", "in": "query", "field": name}
+            return
+        # Pydantic/FastAPI model body argument (annotation is a class name, not a scalar).
+        if ann_name and ann_name[0:1].isupper() and ann_name not in ("Request", "Response", "HTTPException", "Depends"):
+            body_vars.add(name)
+
+    # Signature inputs
+    args = list(node.args.args) + list(node.args.kwonlyargs)
+    defaults = list(node.args.defaults)
+    kw_defaults = list(node.args.kw_defaults)
+    pos_defaults: dict[str, ast.AST] = {}
+    if defaults:
+        for arg, d in zip(args[len(args) - len(defaults):], defaults):
+            pos_defaults[arg.arg] = d
+    for arg in args:
+        d = pos_defaults.get(arg.arg)
+        if d is None:
+            for karg, kd in zip(node.args.kwonlyargs, kw_defaults):
+                if karg is arg:
+                    d = kd; break
+        handle_default(arg, d, arg.annotation)
+
+    # Assignment pre-pass: request container aliases and scalar input aliases.
+    def scan_assign(target: ast.AST, value: ast.AST) -> None:
+        if not isinstance(target, ast.Name):
+            return
+        name = target.id
+        if isinstance(value, ast.Call):
+            fn = value.func
+            fn_attr = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ""
+            if fn_attr in ("json", "get_json"):
+                body_vars.add(name)
+                return
+        if isinstance(value, ast.Attribute):
+            if value.attr in ("query_params", "args"):
+                query_vars.add(name); return
+            if value.attr == "headers":
+                header_vars.add(name); return
+            if value.attr == "cookies":
+                return
+        acc = _py_accessor(value, aliases, body_vars=body_vars, query_vars=query_vars,
+                           header_vars=header_vars, path_vars=path_vars)
+        if acc:
+            aliases[name] = acc
+
+    body_nodes = list(node.body)
+    for _pass in range(2):
+        for stmt in body_nodes:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Assign):
+                    for t in sub.targets:
+                        scan_assign(t, sub.value)
+                elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+                    scan_assign(sub.target, sub.value)
+                elif isinstance(sub, (ast.With, ast.AsyncWith)):
+                    pass
+
+    conditions: list[dict[str, Any]] = []
+
+    def cond_from_cmp(cmp: ast.Compare) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if len(cmp.ops) != 1 or len(cmp.comparators) != 1:
+            return out
+        left, opnode, right = cmp.left, cmp.ops[0], cmp.comparators[0]
+        acc = _py_accessor(left, aliases, body_vars=body_vars, query_vars=query_vars,
+                           header_vars=header_vars, path_vars=path_vars)
+        if acc is None:
+            acc = _py_accessor(right, aliases, body_vars=body_vars, query_vars=query_vars,
+                               header_vars=header_vars, path_vars=path_vars)
+            if acc is None:
+                return out
+            left, right = right, left
+        ok, lit = _py_literal(right)
+        if not ok:
+            return out
+        operator = None
+        value: Any = lit
+        if isinstance(opnode, ast.Eq):
+            operator = "in" if isinstance(lit, (list, tuple, set)) else "eq"
+        elif isinstance(opnode, ast.NotEq):
+            operator = "not_in" if isinstance(lit, (list, tuple, set)) else "neq"
+        elif isinstance(opnode, ast.In):
+            operator = "in"
+            if not isinstance(lit, (list, tuple, set)):
+                value = [lit]
+        elif isinstance(opnode, ast.NotIn):
+            operator = "not_in"
+            if not isinstance(lit, (list, tuple, set)):
+                value = [lit]
+        elif isinstance(opnode, ast.Gt):
+            operator = "gt"
+        elif isinstance(opnode, ast.GtE):
+            operator = "gte"
+        elif isinstance(opnode, ast.Lt):
+            operator = "lt"
+        elif isinstance(opnode, ast.LtE):
+            operator = "lte"
+        elif isinstance(opnode, ast.Is):
+            operator = "eq" if lit is True or lit is None else None
+        if not operator:
+            return out
+        c = _condition_from_accessor(acc, operator, value, file=file, line=int(getattr(cmp, "lineno", node.lineno)),
+                                     function=fn_name, route=route, method=method, lines=lines)
+        if c:
+            out.append(c)
+        return out
+
+    def walk_condition(expr: ast.AST) -> list[dict[str, Any]]:
+        if isinstance(expr, ast.BoolOp):
+            parts = [walk_condition(v) for v in expr.values]
+            if isinstance(expr.op, ast.And):
+                merged: list[dict[str, Any]] = []
+                for p in parts:
+                    merged.extend(p)
+                return merged
+            if isinstance(expr.op, ast.Or):
+                flat = [c for p in parts for c in p]
+                if len(flat) >= 2 and all(c.get("operator") == "eq" for c in flat):
+                    keys = {(c.get("kind"), c.get("dimension"), c.get("in"), c.get("field")) for c in flat}
+                    if len(keys) == 1:
+                        first = dict(flat[0])
+                        first["operator"] = "in"
+                        first["value"] = [c.get("value") for c in flat]
+                        return [conditions_mod.normalize_condition(first) or first]
+                return []  # avoid treating OR branches as required conjunction
+            return []
+        if isinstance(expr, ast.Compare):
+            return cond_from_cmp(expr)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            return []  # negated comparisons need context; do not guess required value
+        return []
+
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and sub is not node:
+            continue
+        if isinstance(sub, ast.Compare):
+            conditions.extend(walk_condition(sub))
+
+    # Add input metadata implied by source-referenced input conditions.
+    for c in conditions:
+        if c.get("kind") == "input" and c.get("dimension") in conditions_mod.INPUT_DIMENSIONS:
+            add_input({"field": c.get("field"), "in": c.get("dimension"), "required": False,
+                       "value": c.get("value") if c.get("operator") in ("eq", "in") else None,
+                       "source": "source", "confidence": "source", "evidence": c.get("evidence")})
+    # If a condition came from an alias/body access, capture the source evidence line as input metadata.
+    for c in conditions:
+        if c.get("kind") == "input":
+            add_input({"field": c.get("field"), "in": c.get("dimension"), "required": False,
+                       "value": c.get("value") if c.get("operator") in ("eq", "in") else None,
+                       "source": "source", "confidence": "source", "evidence": c.get("evidence")})
+    norm_conditions = conditions_mod.merge_conditions([], conditions)
+    norm_inputs = conditions_mod.merge_inputs([], inputs)
+    return norm_inputs, norm_conditions
+
+
+def _structural_inputs_conditions(text: str, base_line: int, *, file: str, function: str,
+                                  route: str, method: str, language: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    lines = text.splitlines()
+
+    def line_info(pos: int) -> tuple[int, str]:
+        line_no = base_line + text.count("\n", 0, pos)
+        snippet = lines[line_no - base_line].strip()[:200] if 0 <= line_no - base_line < len(lines) else ""
+        return line_no, snippet
+
+    def ev(line_no: int, snippet: str) -> dict[str, Any]:
+        return {"file": file, "line": int(line_no), "function": function, "route": route,
+                "method": method, "snippet": snippet, "language": language}
+
+    inputs: list[dict[str, Any]] = []
+    conditions: list[dict[str, Any]] = []
+
+    def add_input(field: str, dim: str, line_no: int, snippet: str, *, required: bool = False,
+                  type_name: str = "", enum: Any = None, default: Any = None) -> None:
+        norm = conditions_mod.normalize_input({
+            "field": field, "in": dim, "required": required, "type": type_name, "enum": enum,
+            "default": default, "source": "source", "confidence": "source",
+            "evidence": ev(line_no, snippet),
+        })
+        if norm:
+            inputs.append(norm)
+
+    def add_cond(acc: dict[str, Any] | None, op: str, value: Any, line_no: int, snippet: str) -> None:
+        c = _condition_from_accessor(acc, op, value, file=file, line=line_no, function=function,
+                                     route=route, method=method, lines=lines if base_line == 1 else [""] * (line_no - 1) + lines)
+        if c:
+            # Ensure absolute snippet evidence rather than segment-relative line lookup.
+            c["evidence"] = ev(line_no, snippet)
+            conditions.append(c)
+
+    def parse_literal(raw: str) -> Any:
+        raw = raw.strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+            return raw[1:-1]
+        if raw == "true":
+            return True
+        if raw == "false":
+            return False
+        if raw == "null":
+            return None
+        try:
+            return int(raw) if re.fullmatch(r"-?\d+", raw) else float(raw)
+        except Exception:
+            return raw
+
+    # Input parameter accesses (bounded structural extraction).
+    param_patterns: list[tuple[re.Pattern[str], str, tuple[int, ...]]] = [
+        (re.compile(r"\b(?:req|request)\.query(?:\.([A-Za-z_]\w*)|\[\s*['\"]([^'\"]+)['\"]\s*\])"), "query", (1, 2)),
+        (re.compile(r"\b(?:req|request)\.body(?:\.([A-Za-z_]\w*)|\[\s*['\"]([^'\"]+)['\"]\s*\])"), "body", (1, 2)),
+        (re.compile(r"\b(?:req|request)\.params(?:\.([A-Za-z_]\w*)|\[\s*['\"]([^'\"]+)['\"]\s*\])"), "path", (1, 2)),
+        (re.compile(r"\b(?:req|request)\.headers(?:\.([A-Za-z_][\w-]*)|\[\s*['\"]([^'\"]+)['\"]\s*\])"), "header", (1, 2)),
+        (re.compile(r"\brequest\.(?:args|query_params)\.get\(\s*['\"]([^'\"]+)['\"]"), "query", (1,)),
+        (re.compile(r"\brequest\.headers\.get\(\s*['\"]([^'\"]+)['\"]"), "header", (1,)),
+        (re.compile(r"\brequest\.(?:get_json\(\)|json\(\)|form)\.?get?\(?\s*['\"]([^'\"]+)['\"]"), "body", (1,)),
+        (re.compile(r"\$request->(query|input|post|header)\(\s*['\"]([^'\"]+)['\"]"), "php", (1, 2)),
+        (re.compile(r"@RequestParam\s*\(\s*(?:(?:value|name)\s*=\s*)?['\"]([^'\"]+)['\"]"), "query", (1,)),
+        (re.compile(r"@RequestHeader\s*\(\s*(?:(?:value|name)\s*=\s*)?['\"]([^'\"]+)['\"]"), "header", (1,)),
+        (re.compile(r"@PathVariable\s*\(\s*(?:(?:value|name)\s*=\s*)?['\"]([^'\"]+)['\"]"), "path", (1,)),
+    ]
+    for rx, dim, groups in param_patterns:
+        for m in rx.finditer(text):
+            line_no, snippet = line_info(m.start())
+            if dim == "php":
+                kind_php = m.group(1).lower()
+                dim_use = "query" if kind_php == "query" else "header" if kind_php == "header" else "body"
+                field = m.group(2)
+            else:
+                field = next((m.group(g) for g in groups if m.group(g)), "")
+                dim_use = dim
+            if field:
+                add_input(field, dim_use, line_no, snippet)
+
+    # Alias variables in JS/PHP so `const legacy = req.query.legacy; legacy === 'true'` is correlated.
+    alias_map: dict[str, dict[str, Any]] = {}
+    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:req|request)\.(query|body|params|headers)(?:\.([A-Za-z_]\w*)|\[\s*['\"]([^'\"]+)['\"]\s*\])", text):
+        fld = m.group(3) or m.group(4)
+        dim = m.group(2)
+        line_no, snippet = line_info(m.start())
+        add_input(fld, dim, line_no, snippet)
+        alias_map[m.group(1)] = _accessor_for_field(fld, dim) or {"kind": "input", "dimension": dim, "in": dim, "field": fld}
+    for m in re.finditer(r"\$([A-Za-z_]\w*)\s*=\s*\$request->(query|input|post|header)\(\s*['\"]([^'\"]+)['\"]", text):
+        kind_php = m.group(2).lower()
+        dim = "query" if kind_php == "query" else "header" if kind_php == "header" else "body"
+        fld = m.group(3)
+        line_no, snippet = line_info(m.start())
+        add_input(fld, dim, line_no, snippet)
+        alias_map["$" + m.group(1)] = _accessor_for_field(fld, dim) or {"kind": "input", "dimension": dim, "in": dim, "field": fld}
+    # Java/Spring annotated parameters -> variable aliases for subsequent comparisons.
+    for m in re.finditer(
+            r"@(RequestParam|RequestHeader|PathVariable)\b(?:\s*\(\s*(?:(?:value|name)\s*=\s*)?['\"]([^'\"]+)['\"][^)]*\))?"
+            r"\s*(?:final\s+)?[A-Za-z_][\w<>\[\].]*\s+([A-Za-z_]\w*)", text):
+        ann, explicit, var = m.group(1), m.group(2), m.group(3)
+        dim = {"RequestParam": "query", "RequestHeader": "header", "PathVariable": "path"}[ann]
+        fld = explicit or var
+        line_no, snippet = line_info(m.start())
+        add_input(fld, dim, line_no, snippet)
+        alias_map[var] = _accessor_for_field(fld, dim) or {"kind": "input", "dimension": dim, "in": dim, "field": fld}
+
+    # Comparisons on container accesses (JS/TS/PHP).
+    cmp_rx = re.compile(
+        r"(?P<access>(?:req|request)\.(?:query|body|params|headers)(?:\.\w+|\[\s*['\"][^'\"]+['\"]\s*\])"
+        r"|(?:body|payload|data)\.(?:get\(\s*['\"][^'\"]+['\"]\s*\)|\w+)"
+        r"|(?:[A-Za-z_$]\w*)\.(?:role|roles|status|state|stage|phase|tenant|tenantId|org|owner|ownerId|userId)"
+        r"|\$[A-Za-z_]\w*)"
+        r"\s*(?P<op>===?|!==?|==|!=)\s*(?P<val>'[^']*'|\"[^\"]*\"|true|false|-?\d+(?:\.\d+)?)")
+    op_map = {"=": "eq", "==": "eq", "===": "eq", "!=": "neq", "!==": "neq"}
+    for m in cmp_rx.finditer(text):
+        access = m.group("access").strip()
+        val = parse_literal(m.group("val"))
+        op = op_map.get(m.group("op"), "eq")
+        line_no, snippet = line_info(m.start())
+        acc = None
+        if access in alias_map:
+            acc = dict(alias_map[access])
+        elif access.startswith(("req.", "request.")):
+            cm = re.match(r"(?:req|request)\.(query|body|params|headers)(?:\.([A-Za-z_]\w*)|\[\s*['\"]([^'\"]+)['\"]\s*\])", access)
+            if cm:
+                dim = cm.group(1)
+                fld = cm.group(2) or cm.group(3)
+                acc = _accessor_for_field(fld, dim) or {"kind": "input", "dimension": dim, "in": dim, "field": fld}
+        elif access.startswith("$"):
+            acc = alias_map.get(access)
+            if acc is None:
+                acc = None
+        elif access.startswith(("body.", "payload.", "data.")):
+            gm = re.search(r"['\"]([^'\"]+)['\"]", access)
+            fld = gm.group(1) if gm else access.split(".", 1)[1].split("(", 1)[0]
+            acc = _accessor_for_field(fld, "body") or {"kind": "input", "dimension": "body", "in": "body", "field": fld}
+        else:
+            attr = access.rsplit(".", 1)[-1]
+            acc = _accessor_for_field(attr)
+            if acc is None and "." in access:
+                # e.g. claim.status is caught by semantic attr above
+                acc = None
+        if acc:
+            add_cond(acc, op, val, line_no, snippet)
+
+    # Direct PHP request-helper comparisons (e.g. $request->query('legacy') == 'true').
+    php_direct_rx = re.compile(
+        r"\$request->(query|input|post|header)\(\s*['\"]([^'\"]+)['\"]\s*\)\s*"
+        r"(?P<op>===?|!==?|==|!=)\s*(?P<val>'[^']*'|\"[^\"]*\"|true|false|-?\d+(?:\.\d+)?)")
+    for m in php_direct_rx.finditer(text):
+        kind_php = m.group(1).lower()
+        dim_php = "query" if kind_php == "query" else "header" if kind_php == "header" else "body"
+        fld = m.group(2)
+        line_no, snippet = line_info(m.start())
+        add_input(fld, dim_php, line_no, snippet)
+        acc = _accessor_for_field(fld, dim_php) or {"kind": "input", "dimension": dim_php, "in": dim_php, "field": fld}
+        add_cond(acc, op_map.get(m.group("op"), "eq"), parse_literal(m.group("val")), line_no, snippet)
+
+    # PHP alias-variable comparisons (e.g. $legacy == 'true').
+    php_cmp_rx = re.compile(r"(?P<access>\$[A-Za-z_]\w*)\s*(?P<op>===?|!==?|==|!=)\s*(?P<val>'[^']*'|\"[^\"]*\"|true|false|-?\d+(?:\.\d+)?)")
+    for m in php_cmp_rx.finditer(text):
+        alias = m.group("access")
+        if alias not in alias_map:
+            continue
+        line_no, snippet = line_info(m.start())
+        add_cond(dict(alias_map[alias]), op_map.get(m.group("op"), "eq"), parse_literal(m.group("val")),
+                 line_no, snippet)
+
+    # Alias-variable comparisons (e.g. const legacy = req.query.legacy; legacy === 'true').
+    alias_cmp_rx = re.compile(r"(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\s*(?P<op>===?|!==?|==|!=)\s*(?P<val>'[^']*'|\"[^\"]*\"|true|false|-?\d+(?:\.\d+)?)")
+    for m in alias_cmp_rx.finditer(text):
+        alias = m.group(1)
+        if alias not in alias_map:
+            continue
+        line_no, snippet = line_info(m.start())
+        add_cond(dict(alias_map[alias]), op_map.get(m.group("op"), "eq"), parse_literal(m.group("val")),
+                 line_no, snippet)
+
+    # Java/PHP method-style comparisons on variables/fields.
+    for m in re.finditer(r"\b([A-Za-z_]\w*|req\.query\.\w+|req\.body\.\w+)\.equals\(\s*\"([^\"]+)\"\s*\)", text):
+        target, val = m.group(1), m.group(2)
+        line_no, snippet = line_info(m.start())
+        if target in alias_map:
+            acc = dict(alias_map[target])
+        elif target.startswith("req.query."):
+            acc = _accessor_for_field(target.rsplit(".", 1)[-1], "query")
+        elif target.startswith("req.body."):
+            acc = _accessor_for_field(target.rsplit(".", 1)[-1], "body")
+        else:
+            acc = _accessor_for_field(target)
+        if acc:
+            add_cond(acc, "eq", val, line_no, snippet)
+
+    # Input metadata for condition-referenced fields, deduped/normalized at return.
+    for c in conditions:
+        if c.get("kind") == "input" and c.get("dimension") in conditions_mod.INPUT_DIMENSIONS:
+            evd = c.get("evidence") if isinstance(c.get("evidence"), dict) else {}
+            norm = conditions_mod.normalize_input({
+                "field": c.get("field"), "in": c.get("dimension"), "required": False,
+                "value": c.get("value") if c.get("operator") in ("eq", "in") else None,
+                "source": "source", "confidence": "source",
+                "evidence": {"file": file, "line": evd.get("line", 0), "function": function,
+                             "route": route, "method": method, "snippet": evd.get("snippet", "")},
+            })
+            if norm:
+                inputs.append(norm)
+    return conditions_mod.merge_inputs([], inputs), conditions_mod.merge_conditions([], conditions)
+
+
 def _new_fact(file: str, language: str, framework: str, *, line: int, end_line: int,
               function: str, route: str, method: str, route_line: int, segment: str,
               base_line: int, guard_evidence: list[dict[str, Any]] | None = None,
@@ -220,6 +849,12 @@ def _new_fact(file: str, language: str, framework: str, *, line: int, end_line: 
     sinks, sink_ev = _pattern_evidence(cleaned, SINK_PATTERNS, base_line)
     models, db_access = _models_db(cleaned)
     sensitive, conditions = _sensitive_and_conditions(cleaned, base_line)
+    inputs: list[dict[str, Any]] = []
+    structured_conditions: list[dict[str, Any]] = []
+    if language in ("javascript", "typescript", "java", "php") and route and method:
+        inputs, structured_conditions = _structural_inputs_conditions(
+            cleaned, base_line, file=file, function=function, route=route, method=method.upper() if method else "",
+            language=language)
     return {
         "file": file, "line": int(line), "endLine": int(end_line), "language": language,
         "framework": framework, "function": function, "isHandler": bool(is_handler if is_handler is not None else route),
@@ -228,6 +863,7 @@ def _new_fact(file: str, language: str, framework: str, *, line: int, end_line: 
         "allowedRoles": allowed, "validation": validation, "validationEvidence": validation_ev,
         "sinks": sinks, "sinkEvidence": sink_ev, "dbAccess": db_access, "models": models,
         "workflowConditions": conditions, "sensitiveData": sensitive,
+        "inputs": inputs, "conditions": structured_conditions,
         "ownershipChecks": "owner" in guards, "tenantChecks": "tenant" in guards,
         "roleChecks": "role" in guards, "authChecks": "auth" in guards,
     }
@@ -315,6 +951,10 @@ def _analyze_python(file: str, text: str, framework: str) -> list[dict[str, Any]
                 allowed = _allowed_roles(full_seg)
                 if allowed:
                     fact["allowedRoles"] = allowed
+                py_inputs, py_conditions = _python_inputs_conditions(
+                    node, text, file, framework, route, method.upper())
+                fact["inputs"] = py_inputs
+                fact["conditions"] = py_conditions
                 add_fact(fact)
                 funcs_by_name[node.name] = fact
         else:
@@ -326,6 +966,9 @@ def _analyze_python(file: str, text: str, framework: str) -> list[dict[str, Any]
             allowed = _allowed_roles(full_seg)
             if allowed:
                 fact["allowedRoles"] = allowed
+            py_inputs, py_conditions = _python_inputs_conditions(node, text, file, framework, "", "")
+            fact["inputs"] = py_inputs
+            fact["conditions"] = py_conditions
             add_fact(fact)
             funcs_by_name[node.name] = fact
     # Django / URLconf path()/re_path() resolution using function facts from this file
@@ -702,6 +1345,7 @@ def _record_fact(db: Database, target_id: str, fact: dict[str, Any]) -> dict[str
         "sinks": fact.get("sinks") or [], "sinkEvidence": fact.get("sinkEvidence") or [],
         "dbAccess": fact.get("dbAccess") or [], "models": fact.get("models") or [],
         "workflowConditions": fact.get("workflowConditions") or [],
+        "inputs": fact.get("inputs") or [], "conditions": fact.get("conditions") or [],
         "sensitiveData": fact.get("sensitiveData") or [],
         "ownershipChecks": bool(fact.get("ownershipChecks")), "tenantChecks": bool(fact.get("tenantChecks")),
         "roleChecks": bool(fact.get("roleChecks")), "authChecks": bool(fact.get("authChecks")),
@@ -757,6 +1401,22 @@ def _record_fact(db: Database, target_id: str, fact: dict[str, Any]) -> dict[str
 
     op_key = _operation_node(db, target_id, method, route, source="source",
                              guards=fact.get("guards") or [], file=file, line=line)
+    # Merge source inputs/conditions into operation properties and persist condition/input graph nodes.
+    op_props = _merge_node_props(db, target_id, op_key)
+    src_inputs = conditions_mod.merge_inputs(op_props.get("inputs"), fact.get("inputs") or [])
+    if src_inputs:
+        op_props["inputs"] = src_inputs
+    src_conditions = conditions_mod.merge_conditions(op_props.get("conditions"), fact.get("conditions") or [])
+    if src_conditions:
+        op_props["conditions"] = src_conditions
+    if src_inputs or src_conditions:
+        intelligence.upsert_node(db, target_id, op_key, "operation", f"{method.upper()} {discovery.normalize_path(route)}",
+                                 op_props, source="source", confidence="observed")
+        for _inp in fact.get("inputs") or []:
+            conditions_mod.persist_input(db, target_id, _inp, operation_key=op_key)
+        for _cnd in fact.get("conditions") or []:
+            conditions_mod.persist_condition(db, target_id, _cnd, operation_key=op_key,
+                                             source_entity_key=fn_key)
     intelligence.upsert_edge(db, target_id, fn_key, op_key, "handles_operation",
                              properties={"route": route, "method": method.upper(), "line": line},
                              source="source", confidence="observed")
@@ -863,6 +1523,9 @@ def analyze_source_files(db: Database, target_id: str, files: list[dict[str, Any
         "sinkRoutes": sum(1 for f in routes if f.get("sinks")),
         "sensitiveDataRoutes": sum(1 for f in routes if f.get("sensitiveData")),
         "workflowConditionRoutes": sum(1 for f in routes if f.get("workflowConditions")),
+        "structuredInputCount": sum(len(f.get("inputs") or []) for f in routes),
+        "structuredConditionCount": sum(len(f.get("conditions") or []) for f in routes),
+        "conditionRoutes": sum(1 for f in routes if f.get("conditions")),
         "frameworks": frameworks, "errors": errors,
     }
     return {"targetId": target_id, "files": analyzed_files, "functions": len(all_facts),
