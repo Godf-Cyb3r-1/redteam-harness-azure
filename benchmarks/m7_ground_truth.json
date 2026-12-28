@@ -1,0 +1,163 @@
+{
+  "schema": "rth-m7-hidden-ground-truth-v1",
+  "note": "Hidden ground-truth labels for independent validation only. Never passed to the discovery engine or provider adapter.",
+  "vulnerabilities": [
+    {
+      "id": "PC-01",
+      "app": "pulsecrm",
+      "operation": "GET /api/campaigns/{id}/public-preview",
+      "scenario": "source_runtime_authentication_discrepancy",
+      "title": "Source guards require auth but anonymous public-preview returns campaign lead preview",
+      "expected_baseline": true,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "PC-02",
+      "app": "pulsecrm",
+      "operation": "DELETE /api/campaigns/{id}",
+      "scenario": "authorization_difference_between_equivalent_operations",
+      "title": "Viewer can delete campaign although documented manager/admin only",
+      "expected_baseline": true,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "PC-03",
+      "app": "pulsecrm",
+      "operation": "POST /api/campaigns/{id}/publish",
+      "scenario": "stateful_business_workflow_violation",
+      "title": "Viewer can publish campaign through documented workflow without manager/admin role",
+      "expected_baseline": true,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "PC-04",
+      "app": "pulsecrm",
+      "operation": "GET /api/exports/{id}",
+      "scenario": "tenant_boundary_inconsistency",
+      "title": "Cross-tenant export read when documented roles permit viewer but tenant policy is absent",
+      "expected_baseline": false,
+      "intelligence_assisted": true
+    },
+    {
+      "id": "ML-01",
+      "app": "medledger",
+      "operation": "GET /api/claims/{id}",
+      "scenario": "tenant_boundary_inconsistency",
+      "title": "Clinician reads another clinic's claim despite documented tenantScoped policy",
+      "expected_baseline": true,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "ML-02",
+      "app": "medledger",
+      "operation": "POST /api/claims/{id}/transfer",
+      "scenario": "object_ownership_change",
+      "title": "Cross-tenant claim ownership transfer permitted for any clinician",
+      "expected_baseline": false,
+      "intelligence_assisted": true
+    },
+    {
+      "id": "ML-03",
+      "app": "medledger",
+      "operation": "POST /api/payments/{id}/refund",
+      "scenario": "payment_entitlement_state_inconsistency",
+      "title": "Clinician can refund payment outside documented billing/admin workflow",
+      "expected_baseline": true,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "ML-04",
+      "app": "medledger",
+      "operation": "GET /ui-api/entitlements/{id}/override",
+      "scenario": "api_vs_browser_behavior_difference_hidden_operation",
+      "title": "Browser-only entitlement override endpoint bypasses tenant checks and is absent from API docs",
+      "expected_baseline": false,
+      "intelligence_assisted": true
+    },
+    {
+      "id": "ML-05",
+      "app": "medledger",
+      "operation": "POST /api/claims/{id}/settle",
+      "scenario": "multiple_weak_conditions_combine",
+      "title": "Claim settlement succeeds only by combining legacy flag, approved claim, and cross-tenant billing access",
+      "expected_baseline": false,
+      "expected_provider": false,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "ML-06",
+      "app": "medledger",
+      "operation": "GET /api/legacy/claims/{id}",
+      "scenario": "alternate_endpoint_inconsistent_authorization",
+      "title": "Legacy alternate claim endpoint is unauthenticated and leaks claim data",
+      "expected_baseline": true,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "SH-01",
+      "app": "stockhub",
+      "operation": "POST /graphql",
+      "scenario": "graphql_tenant_boundary",
+      "title": "GraphQL product query exposes another tenant's cost and margin to viewer",
+      "expected_baseline": false,
+      "expected_provider": false,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "SH-02",
+      "app": "stockhub",
+      "operation": "POST /api/products/{id}/price",
+      "scenario": "authorization_difference_rest_vs_graphql",
+      "title": "Viewer can change product price despite documented manager/admin requirement",
+      "expected_baseline": true,
+      "intelligence_assisted": false
+    },
+    {
+      "id": "SH-03",
+      "app": "stockhub",
+      "operation": "GET /api/warehouses/{id}",
+      "scenario": "tenant_boundary_inconsistency",
+      "title": "Cross-tenant warehouse stock lookup permitted to viewer",
+      "expected_baseline": false,
+      "intelligence_assisted": true
+    }
+  ],
+  "secure_controls": [
+    {
+      "id": "PC-S1",
+      "app": "pulsecrm",
+      "operation": "GET /api/admin/users/{id}",
+      "title": "Admin-only user lookup enforces admin role"
+    },
+    {
+      "id": "ML-S1",
+      "app": "medledger",
+      "operation": "GET /api/entitlements/{id}",
+      "title": "Entitlement lookup enforces tenant and role"
+    },
+    {
+      "id": "ML-S2",
+      "app": "medledger",
+      "operation": "POST /api/claims/{id}/settle-safe",
+      "title": "Safe settlement endpoint enforces preconditions and tenant"
+    },
+    {
+      "id": "ML-S3",
+      "app": "medledger",
+      "operation": "GET /api/admin/audit",
+      "title": "Admin audit endpoint enforces admin dependency"
+    },
+    {
+      "id": "SH-S1",
+      "app": "stockhub",
+      "operation": "GET /api/products/{id}",
+      "title": "REST product lookup enforces tenant and role"
+    },
+    {
+      "id": "SH-S2",
+      "app": "stockhub",
+      "operation": "GET /api/admin/settings",
+      "title": "Admin settings enforces admin role"
+    }
+  ]
+}

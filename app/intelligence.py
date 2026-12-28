@@ -420,9 +420,11 @@ def ingest_openapi(db: Database, target_id: str, spec: dict[str, Any], *, source
     ops: list[str] = []
     resources: set[str] = set()
     paths = spec.get("paths") if isinstance(spec.get("paths"), dict) else {}
-    for path, path_item in paths.items():
+    from .discovery import normalize_path as _canon_op_path
+    for raw_path, path_item in paths.items():
         if not isinstance(path_item, dict):
             continue
+        path = _canon_op_path(str(raw_path))
         segs = [s for s in str(path).split("/") if s and not s.startswith("{")]
         resource_name = segs[-1] if segs else "/"
         if resource_name in ("api", "v1", "v2", "v3"):
@@ -452,7 +454,8 @@ def ingest_openapi(db: Database, target_id: str, spec: dict[str, Any], *, source
                 body_fields = []
             sec = op.get("security", spec.get("security"))
             props = {
-                "method": m.upper(), "path": str(path), "operationId": str(op.get("operationId") or ""),
+                "method": m.upper(), "path": str(path), "sourceRoute": str(raw_path),
+                "operationId": str(op.get("operationId") or ""),
                 "parameters": params, "bodyFields": body_fields,
                 "securityRequired": bool(sec), "security": sec if isinstance(sec, list) else [],
                 "responses": sorted([str(k) for k in (op.get("responses") or {}).keys()]) if isinstance(op.get("responses"), dict) else [],
@@ -624,6 +627,7 @@ def _auto_auth_plan(path: str, method: str, profiles: list[dict[str, Any]]) -> d
 def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]]:
     """Deterministic, graph-driven hypothesis generation (Authorization, differential,
     business-logic/state, invariant and cross-component)."""
+    from .discovery import normalize_path as _normalize_path
     graph = graph_payload(db, target_id)
     nodes = {n["key"]: n for n in graph["nodes"]}
     profiles = list_identity_profiles(db, target_id)
@@ -633,6 +637,18 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
     ops = [n for n in graph["nodes"] if n["kind"] == "operation"]
     generated: list[dict[str, Any]] = []
     seen_fp: set[str] = set()
+    # Avoid spawning duplicate generic hypotheses for operations already covered by a concrete
+    # executable investigation (e.g. source/runtime discrepancy or combined-evidence boundary plan).
+    covered_ops: set[str] = set()
+    for _inv in list_investigations(db, target_id):
+        if not (_inv.get("plan") or {}).get("steps"):
+            continue
+        _hay = f"{_inv.get('title') or ''} {_inv.get('object_ref') or _inv.get('objectRef') or ''} {_inv.get('component') or ''}".lower()
+        for _op in ops:
+            _p = _op.get("properties") or {}
+            _lbl = f"{str(_p.get('method') or '').upper()} {_normalize_path(str(_p.get('path') or ''))}".lower()
+            if _lbl in _hay or (str(_p.get('path') or '').lower() in _hay and str(_p.get('method') or '').lower() in _hay):
+                covered_ops.add(_lbl)
 
     def add(**kwargs):
         fp = hashlib.sha256(
@@ -651,6 +667,8 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
         props = op["properties"] or {}
         method = str(props.get("method") or "").upper()
         path = str(props.get("path") or "")
+        if f"{method} {_normalize_path(path)}".lower() in covered_ops:
+            continue
         params = props.get("parameters") or []
         body_fields = props.get("bodyFields") or []
         comp = next((e["to"] for e in graph["edges"] if e["from"] == op["key"] and e["relation"] == "exposes_operation"), "")
@@ -702,6 +720,8 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
             props = op["properties"] or {}
             method = str(props.get("method") or "").upper()
             path = str(props.get("path") or "")
+            if f"{method} {_normalize_path(path)}".lower() in covered_ops:
+                continue
             if not (props.get("securityRequired") or method.lower() in _WRITE_METHODS):
                 continue
             comp = next((e["to"] for e in graph["edges"] if e["from"] == op["key"] and e["relation"] == "exposes_operation"), "")

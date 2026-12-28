@@ -80,10 +80,10 @@ def _expand_allowed_roles(graph: dict[str, Any], allowed: list[str]) -> set[str]
 
 
 def _merge_node_props(db: Database, target_id: str, node_key: str) -> dict[str, Any]:
-    for n in intelligence.graph_payload(db, target_id)["nodes"]:
-        if n["key"] == node_key:
-            return dict(n.get("properties") or {})
-    return {}
+    with db.session() as c:
+        row = c.execute("SELECT properties_json FROM app_nodes WHERE target_id=? AND node_key=?",
+                        (target_id, node_key)).fetchone()
+    return dict(intelligence._jload(row["properties_json"], {}) if row else {})
 
 
 def ingest_authorization_policy(db: Database, target_id: str, policy: dict[str, Any]) -> dict[str, Any]:
@@ -293,19 +293,22 @@ def discover_relationships(db: Database, target_id: str) -> dict[str, Any]:
     interactions = discovery.list_interactions(db, target_id)
     nodes = {n["key"]: n for n in graph["nodes"]}
     created_edges = 0
+    known_edges = {(e["from"], e["to"], e["relation"]) for e in graph["edges"]}
 
     def edge_exists(src: str, dst: str, rel: str) -> bool:
-        g = intelligence.graph_payload(db, target_id)
-        return any(e["from"] == src and e["to"] == dst and e["relation"] == rel for e in g["edges"])
+        return (src, dst, rel) in known_edges
 
     def edge(src: str, dst: str, rel: str, props: dict[str, Any] | None = None, *,
              source: str = "observed", confidence: str = "observed") -> None:
         nonlocal created_edges
-        before = len(intelligence.graph_payload(db, target_id)["edges"])
+        key = (src, dst, rel)
+        if key in known_edges:
+            return
+        known_edges.add(key)
+        created_edges += 1
         intelligence.upsert_edge(db, target_id, src, dst, rel, properties=props or {},
                                  source=source, confidence=confidence,
                                  evidence_action_id=(props or {}).get("evidenceActionId"))
-        created_edges += max(0, len(intelligence.graph_payload(db, target_id)["edges"]) - before)
 
     # resource path hierarchy (inferred parent-child/shared relationships)
     resource_paths: set[str] = set()
@@ -889,7 +892,9 @@ def correlate_source_runtime(db: Database, target_id: str, facts: list[dict[str,
                                        f"caller '{ident}' / tenant '{tenant}' not in response boundary values {vals}",
                                        {"observedBoundaryValues": vals}))
             for vtype, vdesc, extra in violations:
-                fp = f"source-runtime|{method}|{norm}|{ident or 'anonymous'}|{file}:{line}|{vtype}"
+                # One root-cause hypothesis per operation/source location/violation type: multiple
+                # identities observing the same guard bypass are evidence, not duplicate findings.
+                fp = f"source-runtime|{method}|{norm}|{file}:{line}|{vtype}"
                 if fp in seen_fp:
                     continue
                 seen_fp.add(fp)

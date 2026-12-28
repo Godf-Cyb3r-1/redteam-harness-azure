@@ -31,6 +31,7 @@ _STOP = {
     "api", "v1", "v2", "v3", "rest", "graphql", "http", "https", "get", "post", "put", "patch",
     "delete", "id", "by", "to", "from", "the", "a", "an", "of", "for", "on", "in", "with", "and",
     "or", "item", "items", "list", "detail", "details", "resource", "resources",
+    "ui", "ui-api", "web", "browser",
 }
 
 
@@ -130,27 +131,34 @@ def extract_target_features(db: Any, target_id: str) -> dict[str, Any]:
         param_tokens: list[str] = []
         for p in props.get("parameters") or []:
             if isinstance(p, dict) and p.get("name"):
-                param_tokens.extend(_tokens(str(p["name"])))
+                pname = str(p["name"])
+                if not re.search(r"(^id$|_id$|Id$)", pname):
+                    param_tokens.extend(_tokens(pname))
         for bf in props.get("bodyFields") or []:
-            param_tokens.extend(_tokens(str(bf)))
+            if not re.search(r"(^id$|_id$|Id$)", str(bf)):
+                param_tokens.extend(_tokens(str(bf)))
         workflow_name = str(props.get("workflow") or "")
         wf_tokens = _tokens(workflow_name) if workflow_name else []
         phrase_tokens = list(dict.fromkeys(wf_tokens + seg_tokens))
         # match object context by resource token in path, else fall back to generic sample object
         obj_ctx = None
         path_tok_set = set(seg_tokens)
-        for ctx in object_contexts:
-            ctx_tokens = set(_tokens(ctx["name"]))
-            if ctx_tokens and ctx_tokens & path_tok_set:
-                obj_ctx = ctx; break
+        matching_ctx = [ctx for ctx in object_contexts
+                        if ctx.get("sampleId") and (set(_tokens(ctx["name"])) & path_tok_set)]
+        if matching_ctx:
+            # Prefer observed object contexts that carry tenant/owner context over bare path nodes.
+            with_boundary = [c for c in matching_ctx if c.get("tenant") or c.get("owner")]
+            obj_ctx = (with_boundary or matching_ctx)[0]
         if obj_ctx is None and object_contexts:
-            obj_ctx = object_contexts[0]
+            with_boundary = [c for c in object_contexts if c.get("tenant") or c.get("owner")]
+            obj_ctx = (with_boundary or object_contexts)[0]
         sample_id = obj_ctx["sampleId"] if obj_ctx and "{" in norm else None
         has_object = "{" in norm
         features.append({
             "kind": "operation", "featureKey": f"{method} {norm}",
             "label": " ".join(phrase_tokens) or f"{method.lower()} {norm}",
             "phrase": " ".join(phrase_tokens), "keywords": list(dict.fromkeys(phrase_tokens + param_tokens)),
+            "phrase_stem_tokens": _tokens(" ".join(phrase_tokens)),
             "stem_tokens": _tokens(" ".join(phrase_tokens + param_tokens)),
             "operationKey": n["key"], "method": method, "path": norm, "sourcePath": str(props.get("sourceRoute") or path),
             "hasObjectParam": has_object, "objectContext": obj_ctx, "sampleId": sample_id,
@@ -214,14 +222,29 @@ def extract_target_features(db: Any, target_id: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- matching/retrieval
 def _feature_pattern_score(feature: dict[str, Any], rec: dict[str, Any]) -> float:
     data = rec.get("data") or {}
-    target = set(feature.get("stem_tokens") or [])
+    target = set(feature.get("phrase_stem_tokens") or feature.get("stem_tokens") or [])
     if not target:
         return 0.0
-    rec_text = " ".join([str(data.get("feature") or ""), " ".join(str(k) for k in (data.get("feature_keywords") or [])),
-                         " ".join(str(x) for k in (data.get("examples") or []) if isinstance(k, dict) for x in (k.get("title",""), k.get("what_was_done","")))])
+    rec_feature_text = " ".join([str(data.get("feature") or ""),
+                                 " ".join(str(k) for k in (data.get("feature_keywords") or []))])
+    rec_text = " ".join([rec_feature_text,
+                         " ".join(str(x) for k in (data.get("examples") or []) if isinstance(k, dict)
+                                  for x in (k.get("title", ""), k.get("what_was_done", "")))])
     rec_tokens = set(_tokens(rec_text))
+    rec_feature_tokens = set(_tokens(rec_feature_text)) or rec_tokens
     overlap = target & rec_tokens
     if not overlap:
+        return 0.0
+    # Precision + recall gate: avoid matching a single generic path token to a multi-word
+    # historical feature (e.g. path token "campaign" vs "campaign report export").
+    target_coverage = len(overlap) / max(1, len(target))
+    rec_coverage = len(overlap) / max(1, len(rec_feature_tokens))
+    min_overlap = min(2, len(target))
+    if len(overlap) < min_overlap or target_coverage < 0.6:
+        return 0.0
+    if len(target) > 1 and rec_feature_tokens and rec_coverage < 0.4:
+        return 0.0
+    if len(target) == 1 and rec_feature_tokens and rec_coverage < 0.5:
         return 0.0
     score = 2.0 * len(overlap)
     if target <= rec_tokens and target:
@@ -319,7 +342,19 @@ def retrieve_relevant_intel(db: Any, target_id: str, *, provider: str = "hexbrai
                 test_pattern, rank = _class_pattern(cls)
                 pattern_matches.append({"record": rec, "score": score, "testPattern": test_pattern,
                                         "patternRank": rank, "vulnerabilityClass": cls})
-        pattern_matches.sort(key=lambda m: (-m["score"], m["patternRank"], -float(m["record"].get("confidence") or 0)))
+        program_for_rank = str(feats.get("program") or "")
+        for m in pattern_matches:
+            caution = sync.negative_prior(
+                db, provider, feature=str(f.get("phrase") or f.get("label") or ""),
+                vulnerability_class=m["vulnerabilityClass"], program=program_for_rank,
+                pattern_key=m["testPattern"])
+            m["cautionPenalty"] = caution["penalty"]
+            m["cautionReasons"] = caution["reasons"]
+            # Cautionary evidence lowers confidence/priority, but modestly in relevance ranking so an
+            # actionable pattern is not displaced by an unrelated manual-only class.
+            actionable_bonus = 0.8 if m["patternRank"] <= 1 else 0.0
+            m["rankScore"] = round(m["score"] + actionable_bonus - 0.02 * caution["penalty"], 3)
+        pattern_matches.sort(key=lambda m: (-m["rankScore"], m["patternRank"], -float(m["record"].get("confidence") or 0)))
         if pattern_matches:
             top = pattern_matches[0]
             cls = top["vulnerabilityClass"]
@@ -563,6 +598,11 @@ def _generate_intel(db: Any, target_id: str, *, provider: str = "hexbrain", prog
                 skipped.append({"feature": label, "reason": "existing executable investigation already covers operation",
                                 "recordIds": [rec["id"]]})
                 continue
+            is_guess = rec.get("evidence_type") == "heuristic_guess" or rec.get("source_status") == "weakness_guess"
+            if is_guess:
+                skipped.append({"feature": label, "reason": "guessed weakness cannot justify an executable historical test",
+                                "recordIds": [rec["id"]]})
+                continue
             hint, missing, why = _candidate_object_plan(f)
             if hint is None:
                 skipped.append({"feature": label, "reason": why or "preconditions missing: " + "; ".join(missing),
@@ -570,13 +610,12 @@ def _generate_intel(db: Any, target_id: str, *, provider: str = "hexbrain", prog
                 continue
             penalty_info = sync.negative_prior(db, provider, feature=feature_phrase, vulnerability_class=vclass,
                                                program=program_hint, pattern_key=test_pattern)
-            # guessed weaknesses must not masquerade as strong evidence
-            is_guess = rec.get("evidence_type") == "heuristic_guess" or rec.get("source_status") == "weakness_guess"
-            priority = (74 + min(6, int(float(data.get("reports") or 0) / 2))) - penalty_info["penalty"]
-            if is_guess:
-                priority = min(priority, 45)
+            priority = (74 + min(6, int(float(data.get("reports") or 0) / 2))
+                        + min(4, int(top.get("score") or 0))) - penalty_info["penalty"]
             priority = max(5, min(95, priority))
-            confidence = "low" if is_guess or penalty_info["penalty"] >= 15 else "medium"
+            confidence = ("high" if (float(top.get("score") or 0) >= 5 and int(float(data.get("reports") or 0)) >= 3
+                                     and float(rec.get("confidence") or 0) >= 0.55 and penalty_info["penalty"] == 0)
+                          else "low" if penalty_info["penalty"] >= 15 else "medium")
             source_ids = [rec["id"]] + technique_ids
             fp = f"intel|{provider}|{test_pattern}|{label}|{slugify(vclass)}|{hint['identity']}"
             rationale = (
@@ -598,6 +637,7 @@ def _generate_intel(db: Any, target_id: str, *, provider: str = "hexbrain", prog
                 "intelVulnerabilityClass": vclass,
                 "intelSources": _sources_summary([rec] + entry.get("techniques", [])[:2]),
                 "rationale": rationale, "preconditions": preconditions,
+                "intelMatchScore": top.get("score"), "intelRankScore": top.get("rankScore", top.get("score")),
                 "cautionPenalty": penalty_info["penalty"], "cautionReasons": penalty_info["reasons"],
                 "cautionRecordIds": penalty_info["cautionRecordIds"],
                 "negativeReportIds": [r["id"] for r in entry.get("negativeMatches", [])][:5],
@@ -629,6 +669,11 @@ def _generate_intel(db: Any, target_id: str, *, provider: str = "hexbrain", prog
             else:
                 existing_count += 1
         elif test_pattern == "workflow_logic":
+            is_guess_wf = rec.get("evidence_type") == "heuristic_guess" or rec.get("source_status") == "weakness_guess"
+            if is_guess_wf:
+                skipped.append({"feature": label, "reason": "guessed weakness cannot justify an executable workflow test",
+                                "recordIds": [rec["id"]]})
+                continue
             if not f.get("hasWorkflowModel"):
                 skipped.append({"feature": label, "reason": "workflow pattern requires a modeled target workflow/state sequence",
                                 "recordIds": [rec["id"]]})
@@ -641,9 +686,10 @@ def _generate_intel(db: Any, target_id: str, *, provider: str = "hexbrain", prog
                                                program=program_hint, pattern_key=test_pattern)
             source_ids = [rec["id"]] + technique_ids
             fp = f"intel|{provider}|workflow_logic|{label}|{slugify(vclass)}"
-            priority = max(5, min(92, 68 - penalty_info["penalty"]))
+            priority = max(5, min(92, 68 + min(4, int(top.get("score") or 0)) - penalty_info["penalty"]))
             supporting = {
                 "evidenceSources": ["intel:" + provider, "graph:workflow", "identity-profile"],
+                "intelMatchScore": top.get("score"), "intelRankScore": top.get("rankScore", top.get("score")),
                 "intelProvider": provider, "intelRecordIds": source_ids,
                 "intelFeatureKey": feature_key, "intelPattern": test_pattern,
                 "intelVulnerabilityClass": vclass, "intelSources": _sources_summary([rec] + entry.get("techniques", [])[:2]),

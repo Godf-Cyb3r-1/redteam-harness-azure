@@ -660,10 +660,10 @@ def _analyze_structural(file: str, text: str, language: str) -> list[dict[str, A
 
 # --------------------------------------------------------------------------- persistence
 def _merge_node_props(db: Database, target_id: str, node_key: str) -> dict[str, Any]:
-    for n in intelligence.graph_payload(db, target_id)["nodes"]:
-        if n["key"] == node_key:
-            return dict(n.get("properties") or {})
-    return {}
+    with db.session() as c:
+        row = c.execute("SELECT properties_json FROM app_nodes WHERE target_id=? AND node_key=?",
+                        (target_id, node_key)).fetchone()
+    return dict(intelligence._jload(row["properties_json"], {}) if row else {})
 
 
 def _operation_node(db: Database, target_id: str, method: str, route: str, *, source: str,
@@ -1127,7 +1127,7 @@ def build_combined_investigations(db: Database, target_id: str) -> dict[str, Any
             srcs = sources_present(ev)
             if ev["sourcePolicyGap"]:
                 srcs.append("source_policy_gap")
-            fp = f"combined-policy-boundary|{method}|{discovery.normalize_path(path)}|{ident}|{kind}"
+            fp = f"combined-policy-boundary|{method}|{discovery.normalize_path(path)}|{kind}"
             impact = ({"type": "tenant_boundary_violation", "callerTenant": tenant,
                        "fields": list(relationships.TENANT_FIELDS)}
                       if kind == "tenant" else
@@ -1185,7 +1185,7 @@ def build_combined_investigations(db: Database, target_id: str) -> dict[str, Any
     # dedupe summary entries from repeated observations of the same contradiction
     unique: dict[tuple[Any, ...], dict[str, Any]] = {}
     for item in combined:
-        key = (item.get("type"), item.get("investigationId"), item.get("operation"), item.get("identity", ""))
+        key = (item.get("type"), item.get("investigationId"), item.get("operation"))
         if key not in unique:
             unique[key] = item
         else:

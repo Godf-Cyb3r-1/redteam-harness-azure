@@ -205,6 +205,10 @@ def _auth_plan(inv: dict[str, Any], op: dict[str, Any], profiles: list[dict[str,
                 chosen = p
                 break
     documented_roles = [str(r).lower() for r in (props.get("allowedRoles") or [])]
+    if props.get("securityRequired") is False and not documented_roles and inv.get("category") == "authorization":
+        return None, "awaiting_context", (
+            "operation is documented without authentication; evaluate via unauthenticated access "
+            "differential instead of assuming an authenticated identity must be denied")
     if chosen is not None and documented_roles and \
             str(chosen.get("role") or "").lower() in documented_roles:
         return None, "awaiting_context", (
@@ -314,8 +318,8 @@ def generate_plan_for_investigation(db: Database, inv: dict[str, Any],
             return None, "awaiting_context", "operation is modeled by a workflow investigation; avoid duplicate authorization plan"
         plan, status, reason = _workflow_plan(op, wf, profiles, sample)
     elif category in ("authorization", "differential", "chain") and ("{" in str(props.get("path") or "") or props.get("securityRequired")):
-        if props.get("observedSuccess") and category == "authorization":
-            return None, "awaiting_context", "operation already observed successful with an available identity; ownership/role policy context required"
+        if props.get("observedSuccess") and category == "authorization" and not (props.get("allowedRoles") or []):
+            return None, "awaiting_context", "operation already observed successful with an available identity and no documented role policy; ownership/role policy context required"
         plan, status, reason = _auth_plan(inv, op, profiles, sample, differential=(category == "differential"))
     elif method.lower() in WRITE_METHODS and category in ("business_logic", "workflow"):
         return None, "awaiting_context", "write operation lacks workflow/state model (preconditions, state probe, allowed roles)"

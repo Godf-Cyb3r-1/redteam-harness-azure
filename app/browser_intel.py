@@ -233,8 +233,10 @@ class BrowserObserver:
 
     def _session_node(self) -> str:
         sk = intelligence._node_kind_key("browser_session", self.sequence_id)
-        existing = next((n for n in intelligence.graph_payload(self.db, self.target_id)["nodes"] if n["key"] == sk), None)
-        props = dict((existing or {}).get("properties") or {})
+        with self.db.session() as c:
+            existing_row = c.execute("SELECT properties_json FROM app_nodes WHERE target_id=? AND node_key=?",
+                                     (self.target_id, sk)).fetchone()
+        props = dict(intelligence._jload(existing_row["properties_json"], {}) if existing_row else {})
         props.setdefault("sequenceId", self.sequence_id)
         if self.identity:
             props["identity"] = self.identity
@@ -242,7 +244,7 @@ class BrowserObserver:
             props["baseUrl"] = self.base_url
         props["lastRoute"] = self.current_url
         props["lastState"] = self.current_state
-        props["eventCount"] = sum(1 for _ in [0]) if not existing else int(props.get("eventCount") or 0) + 1
+        props["eventCount"] = 1 if existing_row is None else int(props.get("eventCount") or 0) + 1
         intelligence.upsert_node(self.db, self.target_id, sk, "browser_session", self.sequence_id, props,
                                  source="browser", confidence="observed")
         return sk
@@ -448,7 +450,9 @@ class BrowserObserver:
                                  source="browser", confidence="observed")
         if self.identity:
             ik = intelligence._node_kind_key("identity", self.identity)
-            if not any(n["key"] == ik for n in intelligence.graph_payload(self.db, self.target_id)["nodes"]):
+            with self.db.session() as c:
+                ex = c.execute("SELECT 1 FROM app_nodes WHERE target_id=? AND node_key=?", (self.target_id, ik)).fetchone()
+            if ex is None:
                 intelligence.upsert_node(self.db, self.target_id, ik, "identity", self.identity, {},
                                          source="browser", confidence="observed")
             intelligence.upsert_edge(self.db, self.target_id, sk, ik, "active_identity",

@@ -58,8 +58,10 @@ def record_interaction(db: Database, target_id: str, *, method: str, path: str, 
         row = c.execute("SELECT * FROM app_interactions WHERE id=?", (rid,)).fetchone()
     # record observed endpoint in graph as evidence provenance
     op_key = intelligence._node_kind_key("operation", f"{row['method']} {normalize_path(row['path'])}")
-    existing = next((n for n in intelligence.graph_payload(db, target_id)["nodes"] if n["key"] == op_key), None)
-    props = dict((existing or {}).get("properties") or {})
+    with db.session() as c:
+        existing_row = c.execute("SELECT properties_json FROM app_nodes WHERE target_id=? AND node_key=?",
+                                 (target_id, op_key)).fetchone()
+    props = dict(intelligence._jload(existing_row["properties_json"], {}) if existing_row else {})
     props.update({"method": row["method"], "path": normalize_path(row["path"]), "observed": True,
                   "observedSuccess": bool(status and 200 <= int(status) < 300)})
     if identity:
