@@ -72,12 +72,20 @@ def _find_operation(graph: dict[str, Any], inv: dict[str, Any]) -> dict[str, Any
     title = str(inv.get("title") or "").lower()
     obj = str(inv.get("objectRef") or inv.get("object_ref") or "").lower()
     ops = [n for n in graph["nodes"] if n["kind"] == "operation"]
+    # Pass 1: exact method+path
     for op in ops:
         p = op["properties"] or {}
         needle = f"{str(p.get('method') or '').lower()} {str(p.get('path') or '').lower()}"
-        path_l = str(p.get("path") or "").lower()
-        if needle and (needle in title or needle in obj or (path_l and path_l in title) or (path_l and path_l in obj)):
+        if needle and (needle in title or needle in obj):
             return op
+    # Pass 2: path in object_ref/title AND method token present
+    for op in ops:
+        p = op["properties"] or {}
+        method_l = str(p.get("method") or "").lower()
+        path_l = str(p.get("path") or "").lower()
+        if path_l and (path_l in title or path_l in obj):
+            if method_l in title or method_l in obj or path_l.strip("/") == obj.strip("/"):
+                return op
     return None
 
 
@@ -227,6 +235,8 @@ def generate_plan_for_investigation(db: Database, inv: dict[str, Any],
             return None, "awaiting_context", "operation is modeled by a workflow investigation; avoid duplicate authorization plan"
         plan, status, reason = _workflow_plan(op, wf, profiles, sample)
     elif category in ("authorization", "differential", "chain") and ("{" in str(props.get("path") or "") or props.get("securityRequired")):
+        if props.get("observedSuccess") and category == "authorization":
+            return None, "awaiting_context", "operation already observed successful with an available identity; ownership/role policy context required"
         plan, status, reason = _auth_plan(inv, op, profiles, sample, differential=(category == "differential"))
     elif method.lower() in WRITE_METHODS and category in ("business_logic", "workflow"):
         return None, "awaiting_context", "write operation lacks workflow/state model (preconditions, state probe, allowed roles)"

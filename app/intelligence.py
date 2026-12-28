@@ -18,7 +18,7 @@ _OPS = ("get", "post", "put", "patch", "delete", "head", "options")
 _WRITE_METHODS = {"post", "put", "patch", "delete"}
 _AUTH_HINTS = ("auth", "login", "token", "session", "oauth", "key", "security")
 _SCHEMA_LOCK = threading.Lock()
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 4
 
 
 def open_db_connection(db: Database):
@@ -200,10 +200,34 @@ def _migration_v3(db: Database) -> None:
         c.execute("CREATE INDEX IF NOT EXISTS idx_invariants_target ON invariants(target_id)")
 
 
+def _migration_v4(db: Database) -> None:
+    with db.session() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS app_interactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, target_id TEXT NOT NULL, identity TEXT NOT NULL DEFAULT '',
+            method TEXT NOT NULL, path TEXT NOT NULL, status INTEGER, request_body TEXT NOT NULL DEFAULT '',
+            response_excerpt TEXT NOT NULL DEFAULT '', response_hash TEXT NOT NULL DEFAULT '',
+            evidence_action_id INTEGER, source TEXT NOT NULL DEFAULT 'observation', created_at TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_interactions_target ON app_interactions(target_id, path)")
+        c.execute("""CREATE TABLE IF NOT EXISTS context_tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, target_id TEXT NOT NULL, investigation_id TEXT NOT NULL DEFAULT '',
+            need TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+            attempts INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS execution_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, target_id TEXT NOT NULL, investigation_id TEXT NOT NULL,
+            requested_by TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued',
+            attempts INTEGER NOT NULL DEFAULT 0, execution_id INTEGER, error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(invariants)").fetchall()}
+        if "evidence_json" not in cols:
+            c.execute("ALTER TABLE invariants ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'")
+
+
 _MIGRATIONS = [
     (1, "identity profiles, app graph, investigations, coverage, verification records", _migration_v1),
     (2, "structured investigation plans and execution evidence records", _migration_v2),
     (3, "lifecycle/plan provenance, invariants and workflow intelligence", _migration_v3),
+    (4, "interaction log, context tasks, execution queue, invariant evidence", _migration_v4),
 ]
 
 
@@ -823,10 +847,17 @@ def apply_agent_intel_action(db: Database, target_id: str, agent_id: str, item: 
                 history = _jload(row["history_json"], [])
                 history.append({"at": now_iso(), "event": "execution_requested", "agent": agent_id,
                                 "plan": plan})
-                c.execute("UPDATE investigations SET plan_json=?, status=?, history_json=?, updated_at=? WHERE id=? AND target_id=?",
+                c.execute("UPDATE investigations SET plan_json=?, plan_source=COALESCE(NULLIF(plan_source,'none'),'manual'), status=?, history_json=?, updated_at=? WHERE id=? AND target_id=?",
                           (_jdump(plan), "execution_requested", _jdump(history[-100:]), now_iso(), inv_id, target_id))
+                existing_req = c.execute("SELECT id FROM execution_requests WHERE target_id=? AND investigation_id=? AND status IN ('queued','running')", (target_id, inv_id)).fetchone()
+                if existing_req is None:
+                    cur = c.execute("INSERT INTO execution_requests(target_id,investigation_id,requested_by,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                                    (target_id, inv_id, f"agent:{agent_id}", "queued", now_iso(), now_iso()))
+                    req_id = int(cur.lastrowid)
+                else:
+                    req_id = int(existing_req["id"])
             refresh_coverage(db, target_id)
-            return {"ok": True, "action": action, "id": inv_id, "status": "execution_requested"}
+            return {"ok": True, "action": action, "id": inv_id, "status": "execution_requested", "requestId": req_id}
         return {"ok": False, "error": f"unsupported intel action '{action}'"}
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:400]}
@@ -990,18 +1021,20 @@ def ingest_workflow(db: Database, target_id: str, workflow: dict[str, Any], *, s
 
 def register_invariant(db: Database, target_id: str, statement: str, *, source: str = "inferred",
                        confidence: str = "medium", scope: dict[str, Any] | None = None,
-                       rule: dict[str, Any] | None = None) -> dict[str, Any]:
+                       rule: dict[str, Any] | None = None, status: str = "candidate",
+                       evidence: dict[str, Any] | None = None) -> dict[str, Any]:
     ensure_schema(db)
     inv_id = "invr-" + hashlib.sha256(f"{target_id}|{statement}".encode()).hexdigest()[:12]
     with db.session() as c:
-        c.execute("""INSERT OR IGNORE INTO invariants(id,target_id,statement,source,confidence,scope_json,rule_json,status,created_at)
-                     VALUES(?,?,?,?,?,?,?,?,?)""",
+        c.execute("""INSERT OR IGNORE INTO invariants(id,target_id,statement,source,confidence,scope_json,rule_json,status,evidence_json,created_at)
+                     VALUES(?,?,?,?,?,?,?,?,?,?)""",
                   (inv_id, target_id, statement[:1000], source, confidence, _jdump(scope or {}),
-                   _jdump(rule or {}), "candidate", now_iso()))
+                   _jdump(rule or {}), status, _jdump(evidence or {}), now_iso()))
         row = c.execute("SELECT * FROM invariants WHERE id=?", (inv_id,)).fetchone()
     return {"id": row["id"], "statement": row["statement"], "source": row["source"],
             "confidence": row["confidence"], "scope": _jload(row["scope_json"], {}),
-            "rule": _jload(row["rule_json"], {}), "status": row["status"]}
+            "rule": _jload(row["rule_json"], {}), "status": row["status"],
+            "evidence": _jload(row["evidence_json"] or "{}", {})}
 
 
 def list_invariants(db: Database, target_id: str) -> list[dict[str, Any]]:
@@ -1010,7 +1043,8 @@ def list_invariants(db: Database, target_id: str) -> list[dict[str, Any]]:
         rows = c.execute("SELECT * FROM invariants WHERE target_id=? ORDER BY id", (target_id,)).fetchall()
     return [{"id": r["id"], "statement": r["statement"], "source": r["source"],
              "confidence": r["confidence"], "scope": _jload(r["scope_json"], {}),
-             "rule": _jload(r["rule_json"], {}), "status": r["status"]} for r in rows]
+             "rule": _jload(r["rule_json"], {}), "status": r["status"],
+             "evidence": _jload(r["evidence_json"] or "{}", {})} for r in rows]
 
 
 def generate_invariants(db: Database, target_id: str) -> list[dict[str, Any]]:

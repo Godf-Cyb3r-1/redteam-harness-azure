@@ -37,7 +37,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     intelligence.ensure_schema(db1)
     with db1.session() as c:
         versions = [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, intelligence.LATEST_SCHEMA_VERSION] and intelligence.LATEST_SCHEMA_VERSION == 3
+    assert versions == [1, 2, 3, intelligence.LATEST_SCHEMA_VERSION] and intelligence.LATEST_SCHEMA_VERSION == 4
     intelligence.ensure_schema(db1)  # idempotent
     with db2.session() as c:
         assert c.execute("SELECT count(*) FROM sqlite_master WHERE name='schema_migrations'").fetchone()[0] == 0
@@ -50,7 +50,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     db1b = Database(p1)
     intelligence.ensure_schema(db1b)
     with db1b.session() as c:
-        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3]
+        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4]
         cols = {r["name"] for r in c.execute("PRAGMA table_info(investigations)")}
         assert "plan_json" in cols
     # v1-only DB upgrades to latest rather than skipping
@@ -61,7 +61,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     intelligence._migration_v1(db3)
     intelligence.ensure_schema(db3)
     with db3.session() as c:
-        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3]
+        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4]
 
 
 def test_identity_profiles_crud_and_isolation(tmp_path):
@@ -129,7 +129,7 @@ def test_graph_generation_dedupe_scheduling_and_agent_actions(tmp_path):
     req = intelligence.apply_agent_intel_action(db, "t1", "agt-1", {
         "action": "request_execution", "id": iid,
         "plan": {"steps": [{"name": "a", "method": "GET", "path": "/x", "expect_secure": {"status_in": [403]}}]}})
-    assert req["ok"] and req["status"] == "execution_requested"
+    assert req["ok"] and req["status"] == "execution_requested" and req.get("requestId")
 
 
 def test_executor_and_verification_require_real_execution(tmp_path):
@@ -267,13 +267,13 @@ def test_controlled_benchmark_paired_and_machine_readable(tmp_path):
     report = main(["--output", str(out)])
     assert out.is_file()
     loaded = __import__("json").loads(out.read_text())
-    assert loaded["schema"] == "rth-phase2-benchmark-v3"
+    assert loaded["schema"] == "rth-phase2-benchmark-v4"
     assert report["baseline"]["anonymous"]["confirmed"] == 0
     assert report["baseline"]["authenticated"]["confirmed"] == 0
     u = report["upgraded"]
     assert u["hypotheses_generated"] >= 15
     assert u["auto_plans_generated"] >= 4 and u["manual_plans_supplied"] == 1
-    assert u["auto_confirmed"] == 4 and u["manual_confirmed"] == 0
+    assert u["auto_confirmed"] == 5 and u["manual_confirmed"] == 0
     assert u["auto_rejected"] >= 1 and u["manual_rejected"] == 1
     assert u["vulnerability_recall"] == 1.0
     assert u["time_to_first_confirmed_s"] is not None
@@ -281,5 +281,115 @@ def test_controlled_benchmark_paired_and_machine_readable(tmp_path):
     eff = u["efficiency"]
     assert eff["totalHypotheses"] == u["hypotheses_generated"] and len(eff["fates"]) == eff["totalHypotheses"]
     assert eff["automaticPlans"] >= 4 and eff["manualPlans"] == 1
-    assert eff["plansExecuted"] == u["investigations_executed"] and eff["confirmed"] == 4
+    assert eff["plansExecuted"] == u["investigations_executed"] and eff["confirmed"] == 5
     assert eff["awaitingContext"] >= 1
+
+
+def test_workflow_mining_context_acquisition_and_ticket_workflow(tmp_path):
+    from app import discovery
+    db = _db(tmp_path)
+    intelligence.add_identity_profile(db, "t1", "alice", role="viewer", tenant="a")
+    discovery.record_interaction(db, "t1", method="GET", path="/api/tickets/1", status=200,
+                                 identity="alice", response_excerpt='{"id":"1","status":"open"}', evidence_action_id=1)
+    discovery.record_interaction(db, "t1", method="POST", path="/api/tickets/1/close", status=200,
+                                 identity="alice", response_excerpt='{"ticket":{"id":"1","status":"closed"}}', evidence_action_id=2)
+    discovery.record_interaction(db, "t1", method="GET", path="/api/tickets/1", status=200,
+                                 identity="alice", response_excerpt='{"id":"1","status":"closed"}', evidence_action_id=3)
+    mined = discovery.mine_workflows(db, "t1")
+    assert mined["workflowsMined"] == 1
+    wf = mined["workflows"][0]
+    assert wf["provenance"]["source"] == "mined:interactions" and wf["stateProbe"]["path"] == "/api/tickets/{id}"
+    op = wf["operations"][0]
+    assert op["method"] == "POST" and op["path"] == "/api/tickets/{id}/close" and op["fromState"] == "open" and op["toState"] == "closed"
+    invs = intelligence.generate_investigations(db, "t1")
+    ticket_inv = next(i for i in invs if "tickets" in i["title"] and i["category"] == "business_logic")
+    assert ticket_inv["status"] == "awaiting_context" and ticket_inv["planSource"] == "none"
+    tasks = discovery.execute_context_tasks(db, "t1", max_tasks=6)
+    assert tasks["tasksExecuted"] >= 1 and tasks["resolved"] >= 1
+    refreshed = next(i for i in intelligence.list_investigations(db, "t1") if i["id"] == ticket_inv["id"])
+    assert refreshed["status"] == "ready_to_execute" and refreshed["planSource"] == "auto"
+    assert [s["name"] for s in refreshed["plan"]["steps"]] == ["precondition", "action", "postcondition"]
+    assert refreshed["plan"]["steps"][1]["path"] == "/api/tickets/1/close"
+    invr = next(i for i in intelligence.list_invariants(db, "t1") if "workflow" in i["statement"].lower())
+    assert invr["source"] == "inferred" and invr["status"] == "candidate"
+    with pytest.raises(ValueError):
+        discovery.validate_invariant(db, invr["id"], passed=True, evidence={"executionId": 1}, artifact_hash="")
+    ok = discovery.validate_invariant(db, invr["id"], passed=True, evidence={"executionId": 1}, artifact_hash="abc")
+    assert ok["status"] == "validated" and ok["source"] == "inferred"
+    ref = discovery.validate_invariant(db, invr["id"], passed=False, evidence={"executionId": 2})
+    assert ref["status"] == "refuted"
+
+
+def test_execution_queue_agent_request_process_and_retry_suppression(tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from app import discovery
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            b = b'{"secret":"ok"}'; self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H); base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        db = _db(tmp_path)
+        inv = intelligence.create_investigation(
+            db, "t1", title="Queued bug", category="authorization", expected_secure="403",
+            expected_vulnerable="200 secret", test_plan="GET /bug", verification_criteria="deny",
+            plan={"replay": True, "steps": [{"name": "action", "method": "GET", "path": "/x",
+                                            "expect_secure": {"status_in": [403]}}]}, plan_source="auto")
+        r = intelligence.apply_agent_intel_action(db, "t1", "agt-1", {"action": "request_execution", "id": inv["id"]})
+        assert r["ok"] and r["requestId"]
+        r2 = intelligence.apply_agent_intel_action(db, "t1", "agt-1", {"action": "request_execution", "id": inv["id"]})
+        assert r2["requestId"] == r["requestId"]  # dedup active request
+        out = discovery.process_execution_queue(db, base, target_id="t1", max_tasks=2, timeout_seconds=3)
+        assert out["processed"] == 1 and out["results"][0]["status"] == "completed"
+        assert out["results"][0]["verification"] == "confirmed"
+        rep = discovery.context_report(db, "t1")
+        assert rep["counts"]["queueCompleted"] == 1
+        with db.session() as c:
+            statuses = [r[0] for r in c.execute("SELECT status FROM investigations WHERE id=?", (inv["id"],))]
+        assert statuses == ["verified"]
+        # failed plan should not auto-retry
+        bad = intelligence.create_investigation(
+            db, "t1", title="Bad plan", category="authorization", expected_secure="403",
+            plan={"steps": [{"name": "a", "method": "GET", "path": "http://evil.test/x", "expect_secure": {"status_in": [403]}}]})
+        discovery.enqueue_execution(db, "t1", bad["id"], requested_by="test")
+        out2 = discovery.process_execution_queue(db, base, target_id="t1", max_tasks=2)
+        assert out2["results"][0]["status"] == "failed"
+        out3 = discovery.process_execution_queue(db, base, target_id="t1", max_tasks=2)
+        assert out3["processed"] == 0  # not retried
+    finally:
+        srv.shutdown()
+
+
+def test_invariant_impact_gate_and_behavior_correlation(tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from app import discovery
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            b = b'{"error":"bad"}'; self.send_response(500); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H); base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        db = _db(tmp_path)
+        inv = intelligence.create_investigation(
+            db, "t1", title="Mismatch without impact", category="authorization", expected_secure="403",
+            expected_vulnerable="200 data", test_plan="GET /bad", verification_criteria="deny",
+            plan={"replay": True, "steps": [{"name": "a", "method": "GET", "path": "/bad",
+                                            "expect_secure": {"status_in": [403]}}]})
+        res = execute_investigation(db, inv["id"], base_url=base, timeout_seconds=3)
+        assert res["assertions"]["vulnerabilityObserved"] is True and res["assertions"]["impactVerified"] is False
+        v = intelligence.verify_investigation(db, inv["id"], execution_id=res["executionId"])
+        assert v["status"] == "inconclusive"  # mismatch alone is not a confirmed vulnerability
+        # behavior correlation: documented auth op observed 200 anonymously -> discrepancy hypothesis
+        intelligence.ingest_openapi(db, "t1", {"openapi": "3.0.0", "info": {"title": "X", "version": "1"},
+            "components": {"securitySchemes": {"b": {"type": "http"}}}, "security": [{"b": []}],
+            "paths": {"/api/items/{id}": {"get": {"parameters": [{"name": "id", "in": "path"}], "responses": {"200": {}}}}}})
+        discovery.record_interaction(db, "t1", method="GET", path="/api/items/1", status=200, identity="",
+                                     response_excerpt='{"secret":"leak"}', evidence_action_id=7)
+        corr = discovery.correlate_behavior(db, "t1")
+        assert corr["count"] >= 1 and any(f["type"] == "auth_discrepancy" for f in corr["findings"])
+    finally:
+        srv.shutdown()

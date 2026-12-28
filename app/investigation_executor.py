@@ -135,7 +135,7 @@ def _run_plan_once(base_url: str, plan: dict[str, Any], profiles: list[dict[str,
         if expect:
             ok, reasons = _eval_expect(expect, res)
             assertions.append({"step": res["name"], "expect": expect, "secureHolds": ok,
-                               "reasons": reasons})
+                               "reasons": reasons, "observedStatus": res["response"]["status"]})
     cleanup_results: list[dict[str, Any]] = []
     for step in cleanup[:10]:
         if isinstance(step, dict):
@@ -186,9 +186,12 @@ def execute_investigation(db: Database, investigation_id: str, *, base_url: str,
         replay_ok = [a["secureHolds"] for a in second["assertions"]] == [a["secureHolds"] for a in substantive]
     else:
         replay_ok = False
+    impact_verified = bool(vulnerability_observed and any(
+        (not a["secureHolds"]) and isinstance(a.get("observedStatus"), int) and 200 <= int(a["observedStatus"]) < 300
+        for a in substantive))
     assertions_summary = {
         "evaluated": len(substantive), "secureHolds": observed_secure_holds,
-        "vulnerabilityObserved": vulnerability_observed,
+        "vulnerabilityObserved": vulnerability_observed, "impactVerified": impact_verified,
         "replayEnabled": replay_enabled, "replayConsistent": replay_ok,
         "failed": [a for a in substantive if not a["secureHolds"]],
     }
@@ -231,14 +234,17 @@ def verify_execution(db: Database, investigation_id: str, execution_id: int) -> 
     assertions = intelligence._jload(ex["assertions_json"], {})
     replay_ok = bool(assertions.get("replayConsistent"))
     vulnerable = bool(assertions.get("vulnerabilityObserved"))
+    impact_ok = bool(assertions.get("impactVerified"))
     executed_ok = ex["status"] == "completed" and bool(assertions.get("evaluated"))
     artifacts_ok = bool(manifest) and all(m.get("responseSha256") for m in manifest)
     if not executed_ok or not integrity_ok:
         status, reason = "inconclusive", "Execution incomplete or artifact integrity check failed."
-    elif vulnerable and replay_ok and artifacts_ok:
-        status, reason = "confirmed", "Secure expectation failed on initial and replay executions with integrity-checked artifacts."
-    elif vulnerable and artifacts_ok:
-        status, reason = "probable", "Secure expectation failed initially but replay did not reproduce consistently."
+    elif vulnerable and not impact_ok:
+        status, reason = "inconclusive", "Secure expectation failed without demonstrated successful state/data impact (response mismatch alone is not confirmed)."
+    elif vulnerable and impact_ok and replay_ok and artifacts_ok:
+        status, reason = "confirmed", "Secure expectation failed with demonstrated impact on initial and replay executions with integrity-checked artifacts."
+    elif vulnerable and impact_ok and artifacts_ok:
+        status, reason = "probable", "Secure expectation failed with demonstrated impact initially but replay did not reproduce consistently."
     elif not vulnerable:
         status, reason = "rejected", "Secure expectations held; hypothesized vulnerability not observed."
     else:

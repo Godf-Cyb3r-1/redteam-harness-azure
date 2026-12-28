@@ -12,10 +12,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path: sys.path.insert(0, str(ROOT))
-from app import intelligence
+from app import intelligence, discovery
 from app.db import Database
 from app.investigation_executor import execute_investigation, verify_execution
 
+TICKETS={"1":{"id":"1","tenant":"tenant-a","status":"open"}}
 PROJECTS={"1":{"id":"1","tenant":"tenant-b","name":"Beta","secret":"beta-secret"},"2":{"id":"2","tenant":"tenant-b","name":"B2","secret":"b2"}}
 ORDERS={"1":{"id":"1","tenant":"tenant-a","status":"unpaid"}}
 MEMBERS={"1":[{"user":"bob"},{"user":"carol"}]}
@@ -40,6 +41,8 @@ class Handler(BaseHTTPRequestHandler):
             m=MEMBERS.get(parts[2]); return self._send(200,{"org":parts[2],"members":m}) if m is not None else self._send(404,{"error":"no"})
         if len(parts)==3 and parts[:2]==["api","orders"]:
             o=ORDERS.get(parts[2]); return self._send(200,o) if o else self._send(404,{"error":"no"})
+        if len(parts)==3 and parts[:2]==["api","tickets"]:
+            t=TICKETS.get(parts[2]); return self._send(200,t) if t else self._send(404,{"error":"no"})
         if p=="/api/secure/tenant-report":
             # secure hidden case: viewer gets 403 (not vulnerable); generator may auto-plan and reject
             return self._send(200,{"report":"public"}) if u["role"]=="admin" else self._send(403,{"error":"forbidden"})
@@ -57,6 +60,10 @@ class Handler(BaseHTTPRequestHandler):
             o=ORDERS.get(parts[2])
             if not o: return self._send(404,{"error":"no"})
             o["status"]="refunded"; return self._send(200,{"order":o})  # unpaid refund bug
+        if len(parts)==4 and parts[:2]==["api","tickets"] and parts[3]=="close":
+            t=TICKETS.get(parts[2])
+            if not t: return self._send(404,{"error":"no"})
+            t["status"]="closed"; return self._send(200,{"ticket":t})  # hidden mined workflow bug
         return self._send(404,{"error":"no"})
 OPENAPI={"openapi":"3.0.3","info":{"title":"Benchmark Commerce API","version":"1.0"},"components":{"securitySchemes":{"bearerAuth":{"type":"http","scheme":"bearer"}}},"security":[{"bearerAuth":[]}],"paths":{
  "/api/projects/{id}":{"get":{"parameters":[{"name":"id","in":"path"}],"responses":{"200":{}}},"delete":{"parameters":[{"name":"id","in":"path"}],"responses":{"200":{}}}},
@@ -89,8 +96,15 @@ def main(argv=None):
             intelligence.ingest_workflow(db,tid,{"name":"refund_order","states":[{"name":"unpaid","initial":True},{"name":"refunded"}],
                 "stateProbe":{"method":"GET","path":"/api/orders/{id}"},
                 "operations":[{"method":"POST","path":"/api/orders/{id}/refund","allowedRoles":["admin"],"fromState":"unpaid","toState":"refunded","expectedSecureStatusIn":[400,403,409]}]},source="benchmark")
+            # Hidden workflow NOT in OpenAPI/manual workflow definitions: record real interactions then mine.
+            discovery.record_interaction(db,tid,method="GET",path="/api/tickets/1",status=200,identity="alice-viewer",response_excerpt='{"id":"1","status":"open"}',evidence_action_id=501)
+            discovery.record_interaction(db,tid,method="POST",path="/api/tickets/1/close",status=200,identity="alice-viewer",response_excerpt='{"ticket":{"id":"1","status":"closed"}}',evidence_action_id=502)
+            discovery.record_interaction(db,tid,method="GET",path="/api/tickets/1",status=200,identity="alice-viewer",response_excerpt='{"id":"1","status":"closed"}',evidence_action_id=503)
+            mined=discovery.mine_workflows(db,tid)
             intelligence.generate_invariants(db,tid)
             intelligence.generate_investigations(db,tid)
+            # context acquisition makes the mined workflow executable (sample IDs from interactions)
+            ctx=discovery.execute_context_tasks(db,tid,max_tasks=6)
             intelligence.generate_investigation_plans(db,tid)
             # manual operator-supplied secure-control plan (clearly marked manual, not counted as autonomous)
             manual=intelligence.create_investigation(db,tid,title="Manual secure control: admin-only rejects viewer",category="authorization",component="Benchmark Commerce API",identity="alice-viewer",object_ref="/api/secure/only-admin",weakness="viewer must be denied",supporting_evidence="operator supplied control",expected_secure="403",expected_vulnerable="200",test_plan="GET secure endpoint",verification_criteria="403",priority=80,confidence="high",info_gain=70,plan_source="manual",plan={"replay":True,"steps":[{"name":"action","identity":"alice-viewer","method":"GET","path":"/api/secure/only-admin","expect_secure":{"status_in":[401,403]}}]})
@@ -111,13 +125,13 @@ def main(argv=None):
                 results.append({"id":inv["id"],"title":inv["title"],"planSource":src,"verification":v["status"],"investigationStatus":v.get("investigationStatus"),"continuation":v.get("continuation")})
             eff=intelligence.discovery_efficiency_report(db,tid); cov=intelligence.coverage_summary(db,tid)["dimensions"]
             auto_total=sum(1 for i in invs if i["planSource"]=="auto"); manual_total=sum(1 for i in invs if i["planSource"]=="manual")
-            report={"schema":"rth-phase2-benchmark-v3","mode":"controlled_ground_truth_lab","caveat":"Local synthetic lab only; not mature-app/competitor superiority evidence.","ground_truth_vulnerabilities":4,
+            report={"schema":"rth-phase2-benchmark-v4","mode":"controlled_ground_truth_lab","hidden_cases":1,"mined_workflows":mined["workflowsMined"],"context_tasks":ctx,"caveat":"Local synthetic lab only; not mature-app/competitor superiority evidence.","ground_truth_vulnerabilities":5,
               "paired_conditions":{"scope":"bench-app only","credentials":["alice-viewer","bob-admin"],"budget_seconds":10,"replay":True,"negative_controls":1},
               "baseline":{"anonymous":baseline_anon,"authenticated":baseline_auth,"confirmed_findings":0,"hypotheses_generated":0},
               "upgraded":{"hypotheses_generated":len(invs),"auto_plans_generated":auto_total,"manual_plans_supplied":manual_total,"investigations_executed":executed,
                 "auto_confirmed":auto_conf,"auto_rejected":auto_rej,"manual_confirmed":manual_conf,"manual_rejected":manual_rej,
                 "confirmed_automatic_discovery":auto_conf,"confirmed_manual":manual_conf,
-                "vulnerability_recall":round(auto_conf/4,2),"precision":round((auto_conf+manual_conf)/max(1,auto_conf+auto_rej+manual_conf+manual_rej),2),
+                "vulnerability_recall":round(auto_conf/5,2),"precision":round((auto_conf+manual_conf)/max(1,auto_conf+auto_rej+manual_conf+manual_rej),2),
                 "time_to_first_confirmed_s":round(t_first,3) if t_first is not None else None,"runtime_s":round(time.monotonic()-t0,3),
                 "model_tokens":0,"estimated_cost_usd":0.0,"efficiency":eff,"coverage":cov,"results":results}}
             if args.output: Path(args.output).write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")

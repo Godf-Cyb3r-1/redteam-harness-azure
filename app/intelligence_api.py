@@ -123,6 +123,86 @@ def register_routes(app: Any, db: Any, settings: Any = None) -> None:
     def generate_plans(target_id: str) -> dict[str, Any]:
         return intelligence.generate_investigation_plans(db, target_id)
 
+    @app.post("/api/targets/{target_id}/interactions")
+    def record_interaction(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import discovery
+        if not payload.get("method") or not payload.get("path"):
+            raise HTTPException(400, "method and path are required")
+        return discovery.record_interaction(db, target_id, method=str(payload["method"]), path=str(payload["path"]),
+                                            status=payload.get("status"), identity=str(payload.get("identity") or ""),
+                                            request_body=payload.get("requestBody"),
+                                            response_excerpt=str(payload.get("responseExcerpt") or ""),
+                                            evidence_action_id=payload.get("evidenceActionId"),
+                                            source=str(payload.get("source") or "observation"))
+
+    @app.get("/api/targets/{target_id}/interactions")
+    def list_interactions(target_id: str) -> dict[str, Any]:
+        from . import discovery
+        items = discovery.list_interactions(db, target_id)
+        return {"targetId": target_id, "interactions": items, "count": len(items)}
+
+    @app.post("/api/targets/{target_id}/workflows/mine")
+    def mine_workflows(target_id: str) -> dict[str, Any]:
+        from . import discovery
+        return discovery.mine_workflows(db, target_id)
+
+    @app.post("/api/targets/{target_id}/context-tasks/identify")
+    def identify_context(target_id: str) -> dict[str, Any]:
+        from . import discovery
+        tasks = discovery.identify_context_gaps(db, target_id)
+        return {"targetId": target_id, "tasks": tasks, "count": len(tasks)}
+
+    @app.post("/api/targets/{target_id}/context-tasks/execute")
+    def execute_context(target_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        from . import discovery
+        return discovery.execute_context_tasks(db, target_id, max_tasks=int(payload.get("maxTasks") or 8))
+
+    @app.post("/api/targets/{target_id}/behavior/correlate")
+    def correlate_behavior(target_id: str) -> dict[str, Any]:
+        from . import discovery
+        return discovery.correlate_behavior(db, target_id)
+
+    @app.post("/api/targets/{target_id}/execution-queue/process")
+    def process_queue(target_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        from . import discovery
+        target = settings.config.target(target_id) if settings is not None else None
+        if target is None:
+            raise HTTPException(400, "Target is not configured; refusing arbitrary base URL.")
+        base_url = str(payload.get("baseUrl") or target.origin or "").rstrip("/")
+        if base_url.rstrip("/") != str(target.origin or "").rstrip("/"):
+            raise HTTPException(400, "baseUrl must match configured target origin.")
+        return discovery.process_execution_queue(db, base_url, target_id=target_id,
+                                                 max_tasks=int(payload.get("maxTasks") or 3))
+
+    @app.post("/api/investigations/{investigation_id}/queue")
+    def queue_investigation(investigation_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        from . import discovery
+        with db.session() as c:
+            row = c.execute("SELECT target_id FROM investigations WHERE id=?", (investigation_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Investigation not found.")
+        try:
+            return discovery.enqueue_execution(db, row["target_id"], investigation_id,
+                                               requested_by=str(payload.get("requestedBy") or "operator"))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/targets/{target_id}/context-report")
+    def context_report(target_id: str) -> dict[str, Any]:
+        from . import discovery
+        return discovery.context_report(db, target_id)
+
+    @app.post("/api/invariants/{invariant_id}/validate")
+    def validate_invariant(invariant_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import discovery
+        try:
+            return discovery.validate_invariant(
+                db, invariant_id, passed=bool(payload.get("passed")),
+                evidence=payload.get("evidence") if isinstance(payload.get("evidence"), dict) else {},
+                artifact_hash=str(payload.get("artifactHash") or ""))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.get("/api/targets/{target_id}/discovery-efficiency")
     def discovery_efficiency(target_id: str) -> dict[str, Any]:
         return intelligence.discovery_efficiency_report(db, target_id)
