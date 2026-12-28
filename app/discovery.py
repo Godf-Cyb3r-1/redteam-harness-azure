@@ -26,7 +26,12 @@ def _jload(raw: Any, default: Any) -> Any:
 
 
 def normalize_path(path: str) -> str:
-    p = str(path or "/").split("?")[0].rstrip("/") or "/"
+    """Canonical operation path: concrete ids and framework param syntaxes -> {id}."""
+    p = str(path or "/").split("?")[0].split("#")[0].rstrip("/") or "/"
+    p = re.sub(r"\{[^}/]+\}", "{id}", p)
+    p = re.sub(r"/:[A-Za-z_][A-Za-z0-9_]*\??", "/{id}", p)
+    p = re.sub(r"/<(?:(?:int|string|uuid|path|float):)?[A-Za-z_][A-Za-z0-9_]*>", "/{id}", p)
+    p = re.sub(r"/\[[A-Za-z_][A-Za-z0-9_]*\]", "/{id}", p)
     p = re.sub(r"/(" + UUID_RE + r"|\d+)(?=/|$)", "/{id}", p)
     return p
 

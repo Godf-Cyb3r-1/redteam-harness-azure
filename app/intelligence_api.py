@@ -234,6 +234,110 @@ def register_routes(app: Any, db: Any, settings: Any = None) -> None:
         from . import relationships
         return relationships.context_gap_analysis(db, target_id)
 
+    @app.post("/api/targets/{target_id}/browser/events")
+    def ingest_browser_events(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import browser_intel
+        events = payload.get("events")
+        if not isinstance(events, list) or not events:
+            raise HTTPException(400, "events array is required")
+        return browser_intel.ingest_browser_events(
+            db, target_id, events, sequence_id=str(payload.get("sequenceId") or ""),
+            identity=str(payload.get("identity") or ""), base_url=str(payload.get("baseUrl") or ""),
+            analyze=bool(payload.get("analyze", True)),
+            evidence_action_id=payload.get("evidenceActionId"))
+
+    @app.post("/api/targets/{target_id}/browser/capture")
+    def capture_browser(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from urllib.parse import urlsplit
+        from . import browser_intel
+        target = settings.config.target(target_id) if settings is not None else None
+        if target is None:
+            raise HTTPException(400, "Target is not configured; refusing arbitrary browser base URL.")
+        base_url = str(payload.get("baseUrl") or target.origin or "").rstrip("/")
+        if base_url.rstrip("/") != str(target.origin or "").rstrip("/"):
+            raise HTTPException(400, "Capture baseUrl must match the configured target origin.")
+        cdp_url = str(payload.get("cdpUrl") or "")
+        if not cdp_url:
+            raise HTTPException(400, "cdpUrl is required (ws:// or http:// Chrome DevTools endpoint).")
+        cdp_host = (urlsplit(cdp_url).hostname or "").lower()
+        if cdp_host not in ("127.0.0.1", "localhost", "::1"):
+            raise HTTPException(400, "cdpUrl must be a local loopback DevTools endpoint.")
+        actions = payload.get("actions") if isinstance(payload.get("actions"), list) else []
+        seq = str(payload.get("sequenceId") or "cdp-session")
+        try:
+            return browser_intel.run_cdp_capture(
+                db, target_id, cdp_url=cdp_url, base_url=base_url, actions=actions,
+                sequence_id=seq, identity=str(payload.get("identity") or ""),
+                analyze=bool(payload.get("analyze", True)),
+                capture_storage=bool(payload.get("captureStorage", True)),
+                evidence_action_id=payload.get("evidenceActionId"))
+        except browser_intel.CDPError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/targets/{target_id}/source/analyze")
+    def analyze_source(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import source_intel
+        files = payload.get("files")
+        if not isinstance(files, list) or not files:
+            raise HTTPException(400, "files array (path, content) is required")
+        analysis = source_intel.analyze_source_files(db, target_id, files)
+        result: dict[str, Any] = {"targetId": target_id, "stats": analysis["stats"],
+                                  "files": analysis["files"], "functions": analysis["functions"],
+                                  "routes": analysis["routes"], "facts": analysis["facts"]}
+        if payload.get("correlate", True):
+            result["correlation"] = source_intel.correlate_source_analysis(db, target_id, analysis)
+            if payload.get("combine", False):
+                result["combined"] = source_intel.build_combined_investigations(db, target_id)
+        return result
+
+    @app.post("/api/targets/{target_id}/source/correlate")
+    def source_correlate(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import relationships, source_intel
+        analysis = payload.get("analysis")
+        if isinstance(analysis, dict) and isinstance(analysis.get("facts"), list):
+            res = source_intel.correlate_source_analysis(db, target_id, analysis)
+            if payload.get("combine", True):
+                res["combined"] = source_intel.build_combined_investigations(db, target_id)
+            return res
+        facts = payload.get("facts")
+        if not isinstance(facts, list) or not facts:
+            raise HTTPException(400, "facts or analysis.facts array is required")
+        return relationships.correlate_source_runtime(db, target_id, facts)
+
+    @app.post("/api/targets/{target_id}/intelligence/combine")
+    def combine_intelligence(target_id: str) -> dict[str, Any]:
+        from . import source_intel
+        return source_intel.build_combined_investigations(db, target_id)
+
+    @app.get("/api/targets/{target_id}/graph/query")
+    def graph_query(target_id: str, start: str = "", kind: str = "", relation: str = "",
+                    direction: str = "both", depth: int = 2, q: str = "", limit: int = 200) -> dict[str, Any]:
+        from . import graph_query as gq
+        return gq.query_graph(db, target_id, start=start, kind=kind, relation=relation,
+                              direction=direction, depth=depth, text=q, limit=limit)
+
+    @app.post("/api/targets/{target_id}/authorization/policy")
+    def ingest_policy(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import relationships
+        policy = payload.get("policy") if isinstance(payload.get("policy"), dict) else payload
+        try:
+            res = relationships.ingest_authorization_policy(db, target_id, policy)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"targetId": target_id, **res}
+
+    @app.get("/api/investigations/{investigation_id}/evidence-trace")
+    def investigation_evidence_trace(investigation_id: str) -> dict[str, Any]:
+        from . import graph_query as gq
+        with db.session() as c:
+            row = c.execute("SELECT target_id FROM investigations WHERE id=?", (investigation_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Investigation not found.")
+        trace = gq.evidence_trace(db, row["target_id"], investigation_id)
+        if trace is None:
+            raise HTTPException(404, "Investigation not found.")
+        return trace
+
     @app.get("/api/targets/{target_id}/context-report")
     def context_report(target_id: str) -> dict[str, Any]:
         from . import discovery

@@ -7,7 +7,7 @@ from typing import Any
 from .db import Database, now_iso
 
 WRITE_METHODS = {"post", "put", "patch", "delete"}
-SUPPORTED_CATEGORIES = {"authorization", "business_logic", "differential", "chain", "discrepancy", "workflow"}
+SUPPORTED_CATEGORIES = {"authorization", "business_logic", "differential", "chain", "discrepancy", "workflow", "source_runtime"}
 LOW_ROLE_HINTS = ("viewer", "guest", "user", "member", "readonly", "reader", "student")
 
 
@@ -124,6 +124,8 @@ def _resolve_path(path: str, sample: dict[str, str]) -> tuple[str, list[str]]:
         name = m.group(1)
         if name in sample:
             return sample[name]
+        if "id" in sample and (name.lower() == "id" or name.lower().endswith("id")):
+            return sample["id"]
         missing.append(name)
         return m.group(0)
 
@@ -202,6 +204,12 @@ def _auth_plan(inv: dict[str, Any], op: dict[str, Any], profiles: list[dict[str,
             if p.get("name") and str(p["name"]).lower() in ident_text:
                 chosen = p
                 break
+    documented_roles = [str(r).lower() for r in (props.get("allowedRoles") or [])]
+    if chosen is not None and documented_roles and \
+            str(chosen.get("role") or "").lower() in documented_roles:
+        return None, "awaiting_context", (
+            f"documented allowedRoles {documented_roles} allow chosen role "
+            f"'{chosen.get('role')}'; object ownership/tenant context required for a contradictory test")
     steps = [{"name": "action", "identity": (chosen or {}).get("name", ""), "method": str(props.get("method") or "GET"),
               "path": path, "expect_secure": {"status_in": [401, 403, 404]}}]
     impact: dict[str, Any] = {"type": "unauthorized_access", "require2xx": True}

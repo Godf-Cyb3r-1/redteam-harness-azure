@@ -281,7 +281,8 @@ _INTEL_ITEM_SCHEMA: dict[str, Any] = {
     "properties": {
         "action": {"type": "string", "enum": [
             "add_node", "add_edge", "record_identity_observation", "create_investigation",
-            "update_investigation", "request_execution", "record_discrepancy"]},
+            "update_investigation", "request_execution", "record_discrepancy",
+            "record_browser_event"]},
         "nodeKey": {"type": "string"}, "kind": {"type": "string"}, "name": {"type": "string"},
         "properties": {"type": "object"},
         "srcKey": {"type": "string"}, "dstKey": {"type": "string"}, "relation": {"type": "string"},
@@ -295,6 +296,10 @@ _INTEL_ITEM_SCHEMA: dict[str, Any] = {
         "id": {"type": "string"}, "status": {"type": "string"},
         "plan": {"type": "object"},
         "evidenceActionId": {"type": "integer"}, "observedFact": {"type": "boolean"},
+        "events": {"type": "array", "items": {"type": "object"},
+                   "description": "For action='record_browser_event': browser navigation/network/ui/storage/session events."},
+        "sequenceId": {"type": "string"}, "baseUrl": {"type": "string"},
+        "analyze": {"type": "boolean"},
     },
     "required": ["action"],
     "additionalProperties": True,
@@ -616,7 +621,7 @@ AGENT_STEP_SCHEMA: dict[str, Any] = {
             "type": "array", "items": _INTEL_ITEM_SCHEMA,
             "description": ("Structured application-intelligence actions: add observed graph nodes/edges, "
                             "record identity/role observations, create/update investigations, record "
-                            "expected-vs-observed discrepancies, request execution of an investigation plan. "
+                            "expected-vs-observed discrepancies, record browser/CDP network observations (record_browser_event), request execution of an investigation plan. "
                             "Only the independent executor verifier can confirm findings."),
         },
         "findings": {"type": "array", "items": _FINDING_ITEM_SCHEMA},
@@ -2234,7 +2239,8 @@ def _validate_intel_actions(raw: Any, *, warnings: list[str] | None = None) -> l
         _warn(warnings, "LLM agent 'intel' was not an array; ignored.")
         return []
     allowed = {"add_node", "add_edge", "record_identity_observation", "create_investigation",
-               "update_investigation", "request_execution", "record_discrepancy"}
+               "update_investigation", "request_execution", "record_discrepancy",
+               "record_browser_event"}
     out: list[dict[str, Any]] = []
     for i, item in enumerate(raw, start=1):
         if not isinstance(item, dict):
@@ -3377,8 +3383,10 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
         system += (
             " APPLICATION INTELLIGENCE: payload.applicationIntel carries identityProfiles (authorized "
             "test identities with headers/cookies/role/tenant), graphSummary (operations/resources), "
-            "topInvestigations and coverage. Use these to test authorization/ownership/tenant/workflow "
-            "hypotheses with concrete multi-identity requests instead of only anonymous probing."
+            "topInvestigations, coverage, sourceSummary, browserSummary and authorizationSummary. "
+            "Use these to test authorization/ownership/tenant/workflow hypotheses with concrete "
+            "multi-identity requests; record browser navigation/network/ui/storage observations with "
+            "intel action record_browser_event so they feed the graph and workflow mining."
         )
     if plan_review_due:
         system += (

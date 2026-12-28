@@ -18,7 +18,7 @@ _OPS = ("get", "post", "put", "patch", "delete", "head", "options")
 _WRITE_METHODS = {"post", "put", "patch", "delete"}
 _AUTH_HINTS = ("auth", "login", "token", "session", "oauth", "key", "security")
 _SCHEMA_LOCK = threading.Lock()
-LATEST_SCHEMA_VERSION = 5
+LATEST_SCHEMA_VERSION = 6
 
 
 def open_db_connection(db: Database):
@@ -234,12 +234,25 @@ def _migration_v5(db: Database) -> None:
         c.execute("CREATE INDEX IF NOT EXISTS idx_interactions_seq ON app_interactions(target_id, sequence_id, step_index)")
 
 
+def _migration_v6(db: Database) -> None:
+    with db.session() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS browser_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, target_id TEXT NOT NULL,
+            sequence_id TEXT NOT NULL DEFAULT '', step_index INTEGER NOT NULL DEFAULT 0,
+            event_type TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
+            method TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', status INTEGER,
+            payload_json TEXT NOT NULL DEFAULT '{}', interaction_id INTEGER,
+            evidence_action_id INTEGER, created_at TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_browser_events_seq ON browser_events(target_id, sequence_id, step_index)")
+
+
 _MIGRATIONS = [
     (1, "identity profiles, app graph, investigations, coverage, verification records", _migration_v1),
     (2, "structured investigation plans and execution evidence records", _migration_v2),
     (3, "lifecycle/plan provenance, invariants and workflow intelligence", _migration_v3),
     (4, "interaction log, context tasks, execution queue, invariant evidence", _migration_v4),
     (5, "browser sequence/UI state fields for runtime workflow mining", _migration_v5),
+    (6, "browser runtime event log for CDP/network observations and storage metadata", _migration_v6),
 ]
 
 
@@ -448,6 +461,25 @@ def graph_payload(db: Database, target_id: str) -> dict[str, Any]:
                   for e in edges],
         "coverage": coverage_summary(db, target_id),
     }
+
+
+def _browser_summary(db: Database, target_id: str) -> dict[str, Any]:
+    try:
+        with db.session() as c:
+            rows = c.execute("SELECT sequence_id, event_type, payload_json FROM browser_events WHERE target_id=? ORDER BY id", (target_id,)).fetchall()
+    except Exception:
+        return {"events": 0, "sequences": 0, "storageKeys": []}
+    seqs = {r["sequence_id"] for r in rows if r["sequence_id"]}
+    keys = []
+    for r in rows:
+        if r["event_type"] == "storage":
+            try:
+                p = _jload(r["payload_json"], {})
+            except Exception:
+                p = {}
+            if isinstance(p, dict) and p.get("key") and p["key"] not in keys:
+                keys.append(str(p["key"]))
+    return {"events": len(rows), "sequences": len(seqs), "storageKeys": keys[:20]}
 
 
 # ------------------------------------------------------------------ structured investigations
@@ -847,6 +879,20 @@ def apply_agent_intel_action(db: Database, target_id: str, agent_id: str, item: 
                           (_jdump(history[-100:]), fields[1], _jdump(plan), now_iso(), inv_id, target_id))
             refresh_coverage(db, target_id)
             return {"ok": True, "action": action, "id": inv_id, "status": fields[1]}
+        if action == "record_browser_event":
+            from . import browser_intel
+            events = item.get("events") if isinstance(item.get("events"), list) else [item.get("event")] if isinstance(item.get("event"), dict) else [item]
+            clean = [e for e in events if isinstance(e, dict) and (e.get("type") or e.get("eventType"))]
+            if not clean:
+                return {"ok": False, "error": "record_browser_event requires browser event object(s) with type"}
+            res = browser_intel.ingest_browser_events(
+                db, target_id, clean,
+                sequence_id=str(item.get("sequenceId") or item.get("sequence_id") or ""),
+                identity=str(item.get("identity") or ""), base_url=str(item.get("baseUrl") or ""),
+                analyze=bool(item.get("analyze", False)), source=source,
+                evidence_action_id=item.get("evidenceActionId"))
+            refresh_coverage(db, target_id)
+            return {"ok": True, "action": action, "result": res}
         if action == "request_execution":
             inv_id = str(item.get("id") or "")
             with db.session() as c:
@@ -1014,11 +1060,22 @@ def ingest_workflow(db: Database, target_id: str, workflow: dict[str, Any], *, s
         if not isinstance(op, dict): continue
         method, path = str(op.get("method") or "POST").upper(), str(op.get("path") or "")
         node_key = _node_kind_key("operation", f"{method} {path}")
-        props = {"method": method, "path": path, "workflow": name,
-                 "allowedRoles": op.get("allowedRoles") or op.get("roles") or [],
-                 "fromState": str(op.get("fromState") or ""), "toState": str(op.get("toState") or ""),
-                 "preconditions": op.get("preconditions") or [], "postconditions": op.get("postconditions") or [],
-                 "expectedSecureStatusIn": op.get("expectedSecureStatusIn") or [401, 403, 409]}
+        existing_props: dict[str, Any] = {}
+        with db.session() as c:
+            row = c.execute("SELECT properties_json FROM app_nodes WHERE target_id=? AND node_key=?",
+                            (target_id, node_key)).fetchone()
+            if row:
+                existing_props = _jload(row["properties_json"], {})
+        props = dict(existing_props)
+        props.update({"method": method, "path": path, "workflow": name,
+                      "fromState": str(op.get("fromState") or ""), "toState": str(op.get("toState") or ""),
+                      "preconditions": op.get("preconditions") or [], "postconditions": op.get("postconditions") or [],
+                      "expectedSecureStatusIn": op.get("expectedSecureStatusIn") or [401, 403, 409]})
+        new_roles = op.get("allowedRoles") or op.get("roles") or []
+        if new_roles:
+            props["allowedRoles"] = new_roles
+        elif "allowedRoles" not in props:
+            props["allowedRoles"] = []
         upsert_node(db, target_id, node_key, "operation", f"{method} {path}", props, source=source, confidence="observed")
         upsert_edge(db, target_id, wf_key, node_key, "has_operation", source=source, confidence="observed")
         if op.get("fromState"):
@@ -1208,5 +1265,20 @@ def context_brief(db: Database, target_id: str) -> dict[str, Any]:
                                      "expectedVulnerable", "testPlan", "verificationCriteria")}
             for inv in invs if inv["status"] in ("open", "plan_generation_required", "awaiting_context", "ready_to_execute", "verification_required", "inconclusive")
         ][:25],
+        "sourceSummary": {
+            "files": sum(1 for n in graph["nodes"] if n["kind"] == "source_file"),
+            "functions": sum(1 for n in graph["nodes"] if n["kind"] == "source_function"),
+            "guards": sum(1 for n in graph["nodes"] if n["kind"] == "guard"),
+            "sinks": sum(1 for n in graph["nodes"] if n["kind"] == "sink"),
+            "models": sum(1 for n in graph["nodes"] if n["kind"] == "data_model"),
+            "sensitiveData": sorted({n["name"] for n in graph["nodes"] if n["kind"] == "sensitive_data"})[:20],
+        },
+        "browserSummary": _browser_summary(db, target_id),
+        "authorizationSummary": {
+            "roles": [n["name"] for n in graph["nodes"] if n["kind"] == "role"][:20],
+            "tenants": [n["name"] for n in graph["nodes"] if n["kind"] == "tenant"][:20],
+            "permissions": sum(1 for n in graph["nodes"] if n["kind"] == "permission"),
+            "unknownPolicyOperations": sum(1 for n in graph["nodes"] if n["kind"] == "operation" and not (n["properties"] or {}).get("allowedRoles") and not (n["properties"] or {}).get("requiredPermissions")),
+        },
         "coverage": coverage_summary(db, target_id),
     }
