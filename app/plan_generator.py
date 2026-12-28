@@ -7,7 +7,7 @@ from typing import Any
 from .db import Database, now_iso
 
 WRITE_METHODS = {"post", "put", "patch", "delete"}
-SUPPORTED_CATEGORIES = {"authorization", "business_logic", "differential", "chain", "discrepancy", "workflow", "source_runtime"}
+SUPPORTED_CATEGORIES = {"authorization", "business_logic", "differential", "chain", "discrepancy", "workflow", "source_runtime", "intel_pattern"}
 LOW_ROLE_HINTS = ("viewer", "guest", "user", "member", "readonly", "reader", "student")
 
 
@@ -230,6 +230,67 @@ def _auth_plan(inv: dict[str, Any], op: dict[str, Any], profiles: list[dict[str,
     return plan, "ready_to_execute", "auto-generated authorization plan"
 
 
+def _intel_plan(inv: dict[str, Any], graph: dict[str, Any], profiles: list[dict[str, Any]],
+                sample: dict[str, str]) -> tuple[dict[str, Any] | None, str, str]:
+    """Plan only executor-verifiable intel patterns; never replay external payloads."""
+    supporting = _jload(inv.get("supportingEvidence") or "", {})
+    if not isinstance(supporting, dict):
+        supporting = {}
+    hint = supporting.get("intelPlanHint") if isinstance(supporting.get("intelPlanHint"), dict) else {}
+    pattern = str(hint.get("pattern") or supporting.get("intelPattern") or "")
+    if pattern == "object_authorization":
+        op = _find_operation(graph, inv)
+        if op is None:
+            return None, "awaiting_context", "target operation for intel pattern is no longer in graph"
+        name = str(hint.get("identity") or "")
+        profile_names = {p.get("name") for p in profiles}
+        if not name or name not in profile_names:
+            return None, "awaiting_context", f"required identity profile '{name or '(none)'}' is unavailable"
+        method = str(hint.get("method") or (op.get("properties") or {}).get("method") or "GET").upper()
+        path_t = str(hint.get("path") or (op.get("properties") or {}).get("path") or "")
+        sample_id = str(hint.get("sampleId") or sample.get("id") or "")
+        if not sample_id:
+            return None, "awaiting_context", "object sample identifier context is required for intel pattern test"
+        concrete, missing = _resolve_path(path_t, {**sample, "id": sample_id})
+        if missing:
+            concrete, missing = _resolve_path(path_t, {**sample, "id": sample_id})
+        if "{" in concrete or missing:
+            # explicit parameter substitution for templates whose parameter names are known only to the hint
+            concrete = re.sub(r"\{[^}/]+\}", sample_id, path_t)
+        if not concrete.startswith("/") or "://" in concrete:
+            return None, "awaiting_context", "intel pattern operation path is not a safe relative path"
+        expect_status = hint.get("expectedStatusIn") if isinstance(hint.get("expectedStatusIn"), list) else [401, 403, 404]
+        step = {"name": "action", "identity": name, "method": method, "path": concrete,
+                "expect_secure": {"status_in": expect_status}}
+        impact: dict[str, Any] = {"type": "unauthorized_access", "require2xx": True,
+                                  "intelPattern": "object_authorization"}
+        caller_tenant = str(hint.get("callerTenant") or "")
+        if caller_tenant:
+            impact.update({"callerTenant": caller_tenant,
+                           "fields": ["tenant", "tenantId", "tenant_id", "org", "orgId", "organization",
+                                      "organizationId", "owner", "ownerId"]})
+        plan = {"kind": "http_sequence", "replay": True, "timeoutSeconds": 10, "maxSteps": 20,
+                "intelPattern": "object_authorization", "impact": impact, "steps": [step],
+                "intelPreferences": {"referenceOnly": True, "payloadsFromIntelReplayed": False}}
+        errors = validate_plan(plan, profiles)
+        if errors:
+            return None, "unsupported", "; ".join(errors)
+        return plan, "ready_to_execute", "intel object-authorization pattern plan (existing executor/verifier)"
+    if pattern == "workflow_logic":
+        op = _find_operation(graph, inv)
+        if op is None:
+            return None, "awaiting_context", "target workflow operation not found in graph"
+        wf = _workflow_for_operation(graph, op)
+        if not wf:
+            return None, "awaiting_context", "no target workflow/state model found for historical workflow pattern"
+        return _workflow_plan(op, wf, profiles, sample)
+    if pattern in ("cve_check", "protection_bypass", "manual_verification"):
+        return None, "awaiting_context", (
+            "historical intelligence is context/reference only for this pattern; scoped manual/external verification "
+            "is required and external payloads/vendor templates are never auto-replayed")
+    return None, "awaiting_context", "historical pattern has no executor-verifiable plan shape"
+
+
 def generate_plan_for_investigation(db: Database, inv: dict[str, Any],
                                     graph: dict[str, Any], profiles: list[dict[str, Any]],
                                     invariants: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any] | None, str, str]:
@@ -238,8 +299,10 @@ def generate_plan_for_investigation(db: Database, inv: dict[str, Any],
         return None, "unsupported", f"no plan generator for category '{category}'"
     if category == "authorization" and str(inv.get("title") or "").lower().startswith("role/tenant enforcement"):
         return None, "awaiting_context", "role/tenant allowed-permission policy is not modeled; add workflow allowedRoles or ACL context"
-    op = _find_operation(graph, inv)
     sample = _sample_ids(graph)
+    if category == "intel_pattern":
+        return _intel_plan(inv, graph, profiles, sample)
+    op = _find_operation(graph, inv)
     if op is None:
         return None, "plan_generation_required", "no matching operation node in application graph"
     props = op["properties"] or {}

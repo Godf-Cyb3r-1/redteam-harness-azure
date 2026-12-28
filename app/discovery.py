@@ -274,9 +274,19 @@ def execute_context_tasks(db: Database, target_id: str, *, max_tasks: int = 8) -
         resolved += 1 if outcome == "resolved" else 0
         unavailable += 1 if outcome == "unavailable" else 0
         details.append({"taskId": tid_task, "kind": kind, "status": outcome, "detail": detail})
+    # Attach normalized external-intelligence references to blocked hypotheses when available;
+    # this never changes verification requirements or forces unsupported plans.
+    intel_context = {"enriched": 0}
+    try:
+        from .intel_providers import sync as _intel_sync, integration as _intel_integration
+        if _intel_sync.record_counts(db, "hexbrain").get("total", 0) > 0:
+            intel_context = _intel_integration.enrich_context_from_intel(db, target_id)
+    except Exception:
+        pass
     plans = intelligence.generate_investigation_plans(db, target_id)
     return {"targetId": target_id, "tasksExecuted": executed, "resolved": resolved,
-            "unavailable": unavailable, "details": details, "planGeneration": plans}
+            "unavailable": unavailable, "details": details, "planGeneration": plans,
+            "intelContext": intel_context}
 
 
 def correlate_behavior(db: Database, target_id: str) -> dict[str, Any]:
@@ -413,9 +423,21 @@ def context_report(db: Database, target_id: str) -> dict[str, Any]:
     with db.session() as c:
         tasks = [dict(r) for r in c.execute("SELECT * FROM context_tasks WHERE target_id=? ORDER BY id", (target_id,)).fetchall()]
         reqs = [dict(r) for r in c.execute("SELECT * FROM execution_requests WHERE target_id=? ORDER BY id", (target_id,)).fetchall()]
+    intel_support = {}
+    try:
+        from .intel_providers import sync as _intel_sync, integration as _intel_integration
+        counts = _intel_sync.record_counts(db, "hexbrain")
+        if counts.get("total", 0) > 0:
+            ret = _intel_integration.retrieve_relevant_intel(db, target_id, provider="hexbrain")
+            intel_support = {"records": counts["total"], "featuresMatched": len(ret["features"]),
+                             "technologiesMatched": len(ret["technologies"]),
+                             "protectionsMatched": len(ret["protections"])}
+    except Exception:
+        intel_support = {}
     return {"tasks": tasks, "executionRequests": reqs,
             "counts": {"tasksTotal": len(tasks), "tasksResolved": sum(1 for t in tasks if t["status"] == "resolved"),
                        "tasksUnavailable": sum(1 for t in tasks if t["status"] == "unavailable"),
                        "queueTotal": len(reqs), "queueQueued": sum(1 for r in reqs if r["status"] == "queued"),
                        "queueCompleted": sum(1 for r in reqs if r["status"] == "completed"),
-                       "queueFailed": sum(1 for r in reqs if r["status"] == "failed")}}
+                       "queueFailed": sum(1 for r in reqs if r["status"] == "failed")},
+            "intelSupport": intel_support}

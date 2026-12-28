@@ -915,6 +915,75 @@ class ReportingConfig(BaseModel):
         return self
 
 
+class HexBrainProviderConfig(BaseModel):
+    """External vulnerability-intelligence provider settings (HexBrain adapter)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    baseUrl: str = "https://hexbrainai.com"
+    transport: Literal["rest", "mcp"] = "rest"
+    apiKeyEnv: str = "HEXBRAIN_API_KEY"
+    apiKeyFile: str = ""
+    timeoutSeconds: float = Field(default=10.0, ge=0.5, le=120.0)
+    maxRetries: int = Field(default=2, ge=0, le=6)
+    retryBackoffSeconds: float = Field(default=0.5, ge=0.0, le=30.0)
+    rateLimitPerMinute: int = Field(default=30, ge=0, le=600)
+    maxRequestsPerSync: int = Field(default=40, ge=1, le=10000)
+    maxResponseBytes: int = Field(default=4 * 1024 * 1024, ge=1000, le=50 * 1024 * 1024)
+    maxContentChars: int = Field(default=12000, ge=500, le=100000)
+    cacheTtlSeconds: int = Field(default=3600, ge=0, le=7 * 86400)
+    localDatasetPath: str = ""
+    syncQueries: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("baseUrl", mode="before")
+    @classmethod
+    def _validate_base_url(cls, v: Any) -> Any:
+        raw = str(v or "").strip().rstrip("/")
+        if not raw:
+            raise ValueError("baseUrl is required")
+        parts = urlsplit(raw)
+        if parts.scheme not in ALLOWED_SCHEMES or not parts.hostname or parts.username or parts.password:
+            raise ValueError("baseUrl must be an http(s) URL without credentials")
+        return raw
+
+    @field_validator("apiKeyEnv", mode="before")
+    @classmethod
+    def _validate_env(cls, v: Any) -> Any:
+        name = str(v or "HEXBRAIN_API_KEY").strip()
+        if not ENV_VAR_NAME_RE.match(name):
+            raise ValueError("apiKeyEnv must be an environment variable name")
+        return name
+
+    @field_validator("apiKeyFile", "localDatasetPath", mode="before")
+    @classmethod
+    def _validate_path_text(cls, v: Any) -> Any:
+        if v is None:
+            return ""
+        if not isinstance(v, str):
+            raise ValueError("must be a string")
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError("must not contain control characters")
+        return v.strip()
+
+    @field_validator("syncQueries", mode="before")
+    @classmethod
+    def _validate_queries(cls, v: Any) -> Any:
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("syncQueries must be a mapping")
+        if len(v) > 100:
+            raise ValueError("syncQueries is too large")
+        return {str(k)[:60]: val for k, val in v.items()}
+
+
+class IntelProvidersConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hexbrain: HexBrainProviderConfig = Field(default_factory=HexBrainProviderConfig)
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -926,6 +995,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
     reporting: ReportingConfig = Field(default_factory=ReportingConfig)
+    intelProviders: IntelProvidersConfig = Field(default_factory=IntelProvidersConfig)
     targets: list[TargetConfig] = Field(default_factory=list)
 
     _base_dir: Path = PrivateAttr(default_factory=lambda: Path.cwd())
@@ -1006,6 +1076,43 @@ class AppConfig(BaseModel):
                 return value
         return None
 
+    def hexbrain_api_key(self) -> str | None:
+        """Resolve the write-only HexBrain key from configured file or environment."""
+        cfg = self.intelProviders.hexbrain
+        key_file = (cfg.apiKeyFile or "").strip()
+        if key_file:
+            path = self.resolve_path(key_file)
+            try:
+                if path.is_file():
+                    value = path.read_text(encoding="utf-8").strip()
+                    if value:
+                        return value
+            except OSError:
+                pass
+        env = (cfg.apiKeyEnv or "").strip()
+        if env:
+            value = os.environ.get(env, "").strip()
+            if value:
+                return value
+        return None
+
+    def intel_providers_public(self) -> dict[str, Any]:
+        hb = self.intelProviders.hexbrain
+        return {
+            "hexbrain": {
+                "enabled": hb.enabled, "baseUrl": hb.baseUrl, "transport": hb.transport,
+                "apiKeyEnv": hb.apiKeyEnv, "apiKeyFile": hb.apiKeyFile,
+                "keyPresent": bool(self.hexbrain_api_key()),
+                "timeoutSeconds": hb.timeoutSeconds, "maxRetries": hb.maxRetries,
+                "retryBackoffSeconds": hb.retryBackoffSeconds,
+                "rateLimitPerMinute": hb.rateLimitPerMinute,
+                "maxRequestsPerSync": hb.maxRequestsPerSync,
+                "maxResponseBytes": hb.maxResponseBytes, "maxContentChars": hb.maxContentChars,
+                "cacheTtlSeconds": hb.cacheTtlSeconds, "localDatasetPath": hb.localDatasetPath,
+                "syncQueries": hb.syncQueries,
+            }
+        }
+
     def llm_public(self) -> dict[str, Any]:
         key = self.llm_api_key()
         provider = self.llm.provider
@@ -1045,6 +1152,7 @@ class AppConfig(BaseModel):
             "llm": self.llm_public(),
             "engine": self.engine.model_dump(),
             "reporting": self.reporting.model_dump(),
+            "intelProviders": self.intel_providers_public(),
             "targets": [t.public_dict() for t in self.targets],
             "programs": self.programs_public(),
         }

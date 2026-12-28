@@ -37,7 +37,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     intelligence.ensure_schema(db1)
     with db1.session() as c:
         versions = [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4, 5, intelligence.LATEST_SCHEMA_VERSION] and intelligence.LATEST_SCHEMA_VERSION == 6
+    assert versions == [1, 2, 3, 4, 5, 6, intelligence.LATEST_SCHEMA_VERSION] and intelligence.LATEST_SCHEMA_VERSION == 7
     intelligence.ensure_schema(db1)  # idempotent
     with db2.session() as c:
         assert c.execute("SELECT count(*) FROM sqlite_master WHERE name='schema_migrations'").fetchone()[0] == 0
@@ -50,7 +50,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     db1b = Database(p1)
     intelligence.ensure_schema(db1b)
     with db1b.session() as c:
-        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6]
+        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7]
         cols = {r["name"] for r in c.execute("PRAGMA table_info(investigations)")}
         assert "plan_json" in cols
     # v1-only DB upgrades to latest rather than skipping
@@ -61,7 +61,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     intelligence._migration_v1(db3)
     intelligence.ensure_schema(db3)
     with db3.session() as c:
-        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6]
+        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_identity_profiles_crud_and_isolation(tmp_path):

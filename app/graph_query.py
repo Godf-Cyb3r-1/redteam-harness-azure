@@ -246,9 +246,19 @@ def evidence_trace(db: Database, target_id: str, investigation_id: str) -> dict[
     invariants = intelligence.list_invariants(db, target_id)
     related_invariants = [i for i in invariants if (obj and (obj in json.dumps(i.get("scope") or {}) or obj in i["statement"]))
                           or (inv.get("invariantId") and i["id"] == inv.get("invariantId"))]
+    intel_records = []
+    try:
+        from .intel_providers import sync as _intel_sync
+        ids = supporting.get("intelRecordIds") or supporting.get("intelContextRecordIds") or []
+        if isinstance(ids, list) and ids:
+            intel_records = _intel_sync.get_records_by_ids(db, ids)
+    except Exception:
+        intel_records = []
     return {
         "investigation": inv, "supportingEvidence": supporting,
         "evidenceSources": supporting.get("evidenceSources") or [],
+        "intel": {"records": intel_records, "recordIds": supporting.get("intelRecordIds") or [],
+                  "referenceOnly": True, "canConfirm": False},
         "graph": {"nodes": graph_nodes, "edges": related_edges[:80]},
         "runtime": {"interactions": matched_interactions[:30]},
         "browser": {"events": events[:60], "sequenceIds": sorted(seq_ids)},

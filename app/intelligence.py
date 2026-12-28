@@ -18,7 +18,7 @@ _OPS = ("get", "post", "put", "patch", "delete", "head", "options")
 _WRITE_METHODS = {"post", "put", "patch", "delete"}
 _AUTH_HINTS = ("auth", "login", "token", "session", "oauth", "key", "security")
 _SCHEMA_LOCK = threading.Lock()
-LATEST_SCHEMA_VERSION = 6
+LATEST_SCHEMA_VERSION = 7
 
 
 def open_db_connection(db: Database):
@@ -246,6 +246,38 @@ def _migration_v6(db: Database) -> None:
         c.execute("CREATE INDEX IF NOT EXISTS idx_browser_events_seq ON browser_events(target_id, sequence_id, step_index)")
 
 
+def _migration_v7(db: Database) -> None:
+    with db.session() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS intel_records (
+            id TEXT PRIMARY KEY, provider TEXT NOT NULL, record_type TEXT NOT NULL,
+            source_id TEXT NOT NULL, source_url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+            published_at TEXT NOT NULL DEFAULT '', ingested_at TEXT NOT NULL,
+            last_verified_at TEXT NOT NULL DEFAULT '', license TEXT NOT NULL DEFAULT '',
+            usage_json TEXT NOT NULL DEFAULT '{}', confidence REAL NOT NULL DEFAULT 0.3,
+            evidence_type TEXT NOT NULL DEFAULT 'normalized_import',
+            source_status TEXT NOT NULL DEFAULT 'unknown', content_hash TEXT NOT NULL DEFAULT '',
+            untrusted INTEGER NOT NULL DEFAULT 1, data_json TEXT NOT NULL DEFAULT '{}',
+            normalized_text TEXT NOT NULL DEFAULT '',
+            UNIQUE(provider, record_type, source_id))""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_intel_records_provider_type ON intel_records(provider, record_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_intel_records_status ON intel_records(provider, source_status)")
+        c.execute("""CREATE TABLE IF NOT EXISTS intel_cache (
+            provider TEXT NOT NULL, cache_key TEXT NOT NULL, response_json TEXT NOT NULL DEFAULT '{}',
+            expires_at REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(provider, cache_key))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS intel_sync_state (
+            provider TEXT NOT NULL, stream TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'idle', last_synced_at TEXT NOT NULL DEFAULT '',
+            metadata_json TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(provider, stream))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS intel_feedback (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL,
+            investigation_id TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '',
+            record_ids_json TEXT NOT NULL DEFAULT '[]', feature_key TEXT NOT NULL DEFAULT '',
+            pattern_key TEXT NOT NULL DEFAULT '', vulnerability_class TEXT NOT NULL DEFAULT '',
+            outcome TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_intel_feedback_lookup ON intel_feedback(provider, pattern_key, feature_key)")
+
+
 _MIGRATIONS = [
     (1, "identity profiles, app graph, investigations, coverage, verification records", _migration_v1),
     (2, "structured investigation plans and execution evidence records", _migration_v2),
@@ -253,6 +285,7 @@ _MIGRATIONS = [
     (4, "interaction log, context tasks, execution queue, invariant evidence", _migration_v4),
     (5, "browser sequence/UI state fields for runtime workflow mining", _migration_v5),
     (6, "browser runtime event log for CDP/network observations and storage metadata", _migration_v6),
+    (7, "normalized external intelligence records, cache, sync state, negative-outcome feedback", _migration_v7),
 ]
 
 
@@ -459,8 +492,21 @@ def graph_payload(db: Database, target_id: str) -> dict[str, Any]:
                    "properties": _jload(e["properties_json"], {}), "source": e["source"],
                    "confidence": e["confidence"], "evidenceActionId": e["evidence_action_id"]}
                   for e in edges],
+        "intelSummary": _intel_summary(db),
         "coverage": coverage_summary(db, target_id),
     }
+
+
+def _intel_summary(db: Database) -> dict[str, Any]:
+    try:
+        from .intel_providers import sync as _intel_sync
+        counts = _intel_sync.record_counts(db, "hexbrain")
+        fb = _intel_sync.intel_feedback_summary(db, provider="hexbrain")
+        return {"provider": "hexbrain", "records": counts["total"], "byType": counts["byType"],
+                "lastVerifiedAt": counts["lastVerifiedAt"], "feedback": fb,
+                "note": "External intelligence records are untrusted reference hypotheses; never confirmed findings."}
+    except Exception:
+        return {"provider": "hexbrain", "records": 0, "byType": {}}
 
 
 def _browser_summary(db: Database, target_id: str) -> dict[str, Any]:
@@ -511,7 +557,7 @@ def _upsert_investigation(db: Database, target_id: str, *, title: str, category:
                verification_criteria,priority,confidence,info_gain,status,history_json,plan_json,parent_id,invariant_id,plan_source,created_at,updated_at)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (inv_id, target_id, fp, title[:400], category[:60], component[:300], identity[:200], object_ref[:300],
-             weakness[:1000], supporting_evidence[:2000], _jdump(assumptions or []), expected_secure[:1000],
+             weakness[:1000], supporting_evidence[:6000], _jdump(assumptions or []), expected_secure[:1000],
              expected_vulnerable[:1000], test_plan[:2000], verification_criteria[:1000], int(priority),
              confidence[:30], int(info_gain), "open", _jdump([{"at": ts, "event": "created", "source": source}]),
              _jdump(plan or {}), str(parent_id or ""), str(invariant_id or ""),
@@ -693,6 +739,13 @@ def generate_investigations(db: Database, target_id: str) -> list[dict[str, Any]
                 verification_criteria="Consistent identity obtains a resource/action via one interface that another interface denies.",
                 assumptions=["Operations share the same underlying data object"],
                 priority=70, confidence="medium", info_gain=70)
+    # External intelligence (normalized records only) contributes bounded, traceable hypotheses.
+    try:
+        from .intel_providers import sync as _intel_sync, integration as _intel_integration
+        if _intel_sync.record_counts(db, "hexbrain").get("total", 0) > 0:
+            generated.extend(_intel_integration.generate_intel_hypotheses(db, target_id))
+    except Exception:
+        pass
     refresh_coverage(db, target_id)
     new_ids = {g["id"] for g in generated}
     try:
@@ -1210,6 +1263,13 @@ def continue_investigation(db: Database, investigation_id: str, *, verification_
         if inv is None:
             return None
         existing_child = c.execute("SELECT id FROM investigations WHERE parent_id=? LIMIT 1", (investigation_id,)).fetchone()
+    # Learn from verification outcomes of intel-backed hypotheses (never changes verification results).
+    try:
+        from .intel_providers import sync as _intel_sync
+        _intel_sync.record_verification_outcome(db, investigation_id, verification_status,
+                                                target_id=inv["target_id"])
+    except Exception:
+        pass
     if existing_child is not None:
         return {"created": False, "reason": "follow-up already exists", "childId": existing_child["id"]}
     if verification_status not in ("inconclusive", "probable"):

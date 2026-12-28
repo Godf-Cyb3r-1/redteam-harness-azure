@@ -269,6 +269,14 @@ def execute_investigation(db: Database, investigation_id: str, *, base_url: str,
         "replayEnabled": replay_enabled, "replayConsistent": replay_ok,
         "failed": failed_assertions,
     }
+    # Untrusted intel references are recorded for traceability only and never alter verification criteria.
+    try:
+        from .intel_providers import integration as _intel_integration
+        intel_ctx = _intel_integration.intel_execution_context(db, investigation_id)
+        if intel_ctx:
+            assertions_summary["intelContext"] = intel_ctx
+    except Exception:
+        pass
     executed_at = now_iso()
     with db.session() as c:
         cur = c.execute(

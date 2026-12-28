@@ -422,6 +422,13 @@ def discover_relationships(db: Database, target_id: str) -> dict[str, Any]:
                 edge(sk, fk, "performed", {"stepIndex": it.get("step_index") or 0}, source="browser", confidence="observed")
                 edge(sk, op_key, "observed_operation", {"interactionId": it["id"]},
                      source="browser", confidence="observed")
+    # Project any normalized external intelligence and target-facing pattern links (no-op when none imported).
+    try:
+        from .intel_providers import sync as _intel_sync, integration as _intel_integration
+        if _intel_sync.record_counts(db, "hexbrain").get("total", 0) > 0:
+            _intel_integration.link_intel_to_target_graph(db, target_id)
+    except Exception:
+        pass
     intelligence.refresh_coverage(db, target_id)
     return {"targetId": target_id, "edgesAdded": created_edges,
             "resourceRelationships": sorted(resource_paths)}
