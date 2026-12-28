@@ -53,6 +53,7 @@ from .config import (
     normalize_program_id,
 )
 from .db import Database
+from . import intelligence
 from .kg import BOARD_KEY, KNOWLEDGE_BOARD, KnowledgeGraph
 from .llm import LLMCancelled, LLMClient, LLMError
 from .mcp_client import AGENT_MCP_TOOLS, EXTRA_MCP_TOOL_NAMES, MCPClient, MCPError
@@ -3297,7 +3298,8 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
                   observations_info: list[dict[str, Any]] | None = None,
                   cognitive: dict[str, Any] | None = None,
                   plan_review_due: bool = False,
-                  budget: dict[str, Any] | None = None) -> tuple[str, str]:
+                  budget: dict[str, Any] | None = None,
+                  app_intel: dict[str, Any] | None = None) -> tuple[str, str]:
     is_root = agent.get("parentId") is None
     max_steps = int(engine_cfg.maxStepsPerAgent)
     bounded_steps = max_steps > 0
@@ -3317,6 +3319,13 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
             "subdomain enumeration or test other hostnames/subdomains; if subdomain scope was "
             "intended the operator must add an explicit wildcard target like *.domain.tld. "
             "Focus depth on this host and its paths/APIs."
+        )
+    if isinstance(app_intel, dict) and (app_intel.get("graphSummary") or app_intel.get("identityProfiles")):
+        system += (
+            " APPLICATION INTELLIGENCE: payload.applicationIntel carries identityProfiles (authorized "
+            "test identities with headers/cookies/role/tenant), graphSummary (operations/resources), "
+            "topInvestigations and coverage. Use these to test authorization/ownership/tenant/workflow "
+            "hypotheses with concrete multi-identity requests instead of only anonymous probing."
         )
     if plan_review_due:
         system += (
@@ -3539,6 +3548,7 @@ def _agent_prompt(agent: dict[str, Any], target: TargetConfig, goal: str, existi
         "leads": leads_info or [],
         "recentObservations": observations_info or [],
         "cognitive": cognitive or {},
+        "applicationIntel": app_intel or {},
         "planReviewDue": bool(plan_review_due),
         "budget": budget or {},
         "leadBoardNote": (
@@ -7444,6 +7454,7 @@ class RunEngine:
                         program_context=program_context,
                         leads_info=leads_digest(), observations_info=observations_digest(),
                         cognitive=cognitive_digest(), plan_review_due=plan_due, budget=budget_info,
+                        app_intel=intelligence.context_brief(self.db, tid),
                     )
                     if tool_hint:
                         system += (

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ValidationError
 
-from . import __version__
+from . import __version__, intelligence_api
 from .ask import AskError, answer_run_question
 from .config import AppConfig, ConfigError, extract_target_values, normalize_program_id
 from .db import FINDING_STATUSES, Database
@@ -808,6 +808,8 @@ def create_app(config: AppConfig) -> FastAPI:
                        "nodes": [], "edges": [], "stats": {"nodes": 0, "edges": 0, "byKind": {}}}
         payload["target"] = target.public_dict() if target else None
         return payload
+
+    intelligence_api.register_routes(app, db)
 
     # ------------------------------------------------------------------ console (built SPA, optional)
     dist_dir = (settings.config.base_dir / "console" / "dist").resolve()
