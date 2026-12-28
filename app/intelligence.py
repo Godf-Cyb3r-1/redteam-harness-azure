@@ -18,7 +18,7 @@ _OPS = ("get", "post", "put", "patch", "delete", "head", "options")
 _WRITE_METHODS = {"post", "put", "patch", "delete"}
 _AUTH_HINTS = ("auth", "login", "token", "session", "oauth", "key", "security")
 _SCHEMA_LOCK = threading.Lock()
-LATEST_SCHEMA_VERSION = 4
+LATEST_SCHEMA_VERSION = 5
 
 
 def open_db_connection(db: Database):
@@ -223,11 +223,23 @@ def _migration_v4(db: Database) -> None:
             c.execute("ALTER TABLE invariants ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'")
 
 
+def _migration_v5(db: Database) -> None:
+    with db.session() as c:
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(app_interactions)").fetchall()}
+        for name, ddl in (("sequence_id", "TEXT NOT NULL DEFAULT ''"), ("step_index", "INTEGER NOT NULL DEFAULT 0"),
+                          ("ui_action", "TEXT NOT NULL DEFAULT ''"), ("ui_state", "TEXT NOT NULL DEFAULT ''"),
+                          ("route_url", "TEXT NOT NULL DEFAULT ''")):
+            if name not in cols:
+                c.execute(f"ALTER TABLE app_interactions ADD COLUMN {name} {ddl}")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_interactions_seq ON app_interactions(target_id, sequence_id, step_index)")
+
+
 _MIGRATIONS = [
     (1, "identity profiles, app graph, investigations, coverage, verification records", _migration_v1),
     (2, "structured investigation plans and execution evidence records", _migration_v2),
     (3, "lifecycle/plan provenance, invariants and workflow intelligence", _migration_v3),
     (4, "interaction log, context tasks, execution queue, invariant evidence", _migration_v4),
+    (5, "browser sequence/UI state fields for runtime workflow mining", _migration_v5),
 ]
 
 

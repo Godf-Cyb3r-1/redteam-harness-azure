@@ -37,7 +37,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     intelligence.ensure_schema(db1)
     with db1.session() as c:
         versions = [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, intelligence.LATEST_SCHEMA_VERSION] and intelligence.LATEST_SCHEMA_VERSION == 4
+    assert versions == [1, 2, 3, 4, intelligence.LATEST_SCHEMA_VERSION] and intelligence.LATEST_SCHEMA_VERSION == 5
     intelligence.ensure_schema(db1)  # idempotent
     with db2.session() as c:
         assert c.execute("SELECT count(*) FROM sqlite_master WHERE name='schema_migrations'").fetchone()[0] == 0
@@ -50,7 +50,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     db1b = Database(p1)
     intelligence.ensure_schema(db1b)
     with db1b.session() as c:
-        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4]
+        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5]
         cols = {r["name"] for r in c.execute("PRAGMA table_info(investigations)")}
         assert "plan_json" in cols
     # v1-only DB upgrades to latest rather than skipping
@@ -61,7 +61,7 @@ def test_schema_versioning_recreation_and_multiple_paths(tmp_path):
     intelligence._migration_v1(db3)
     intelligence.ensure_schema(db3)
     with db3.session() as c:
-        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4]
+        assert [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5]
 
 
 def test_identity_profiles_crud_and_isolation(tmp_path):
@@ -267,13 +267,13 @@ def test_controlled_benchmark_paired_and_machine_readable(tmp_path):
     report = main(["--output", str(out)])
     assert out.is_file()
     loaded = __import__("json").loads(out.read_text())
-    assert loaded["schema"] == "rth-phase2-benchmark-v4"
+    assert loaded["schema"] == "rth-phase2-benchmark-v5"
     assert report["baseline"]["anonymous"]["confirmed"] == 0
     assert report["baseline"]["authenticated"]["confirmed"] == 0
     u = report["upgraded"]
     assert u["hypotheses_generated"] >= 15
     assert u["auto_plans_generated"] >= 4 and u["manual_plans_supplied"] == 1
-    assert u["auto_confirmed"] == 5 and u["manual_confirmed"] == 0
+    assert u["auto_confirmed"] == 7 and u["manual_confirmed"] == 0
     assert u["auto_rejected"] >= 1 and u["manual_rejected"] == 1
     assert u["vulnerability_recall"] == 1.0
     assert u["time_to_first_confirmed_s"] is not None
@@ -281,7 +281,7 @@ def test_controlled_benchmark_paired_and_machine_readable(tmp_path):
     eff = u["efficiency"]
     assert eff["totalHypotheses"] == u["hypotheses_generated"] and len(eff["fates"]) == eff["totalHypotheses"]
     assert eff["automaticPlans"] >= 4 and eff["manualPlans"] == 1
-    assert eff["plansExecuted"] == u["investigations_executed"] and eff["confirmed"] == 5
+    assert eff["plansExecuted"] == u["investigations_executed"] and eff["confirmed"] == 7
     assert eff["awaitingContext"] >= 1
 
 

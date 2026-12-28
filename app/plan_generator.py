@@ -175,10 +175,13 @@ def _workflow_plan(op: dict[str, Any], wf: dict[str, Any], profiles: list[dict[s
     if state_probe:
         steps.append({"name": "postcondition", "identity": chosen["name"],
                       "method": str(state_probe.get("method") or "GET"), "path": sp})
+    impact = ({"type": "invalid_workflow_transition", "preconditionStep": "precondition",
+               "postconditionStep": "postcondition"} if state_probe else
+              {"type": "unauthorized_access", "require2xx": True})
     plan = {"kind": "http_sequence", "replay": True, "timeoutSeconds": 10, "maxSteps": 20,
             "workflow": {"name": wf.get("name") or props.get("workflow"), "fromState": props.get("fromState"),
                          "toState": props.get("toState"), "preconditions": props.get("preconditions") or []},
-            "steps": steps}
+            "impact": impact, "steps": steps}
     return plan, "ready_to_execute", "auto-generated workflow plan"
 
 
@@ -190,19 +193,24 @@ def _auth_plan(inv: dict[str, Any], op: dict[str, Any], profiles: list[dict[str,
         return None, "awaiting_context", f"missing object identifiers for path params: {missing}"
     if not profiles:
         return None, "awaiting_context", "no identity profiles available"
-    chosen = _low_profile(profiles)
-    # identity-specific investigation: match profile name mentioned in investigation identity/title
-    ident_text = f"{inv.get('identity') or ''} {inv.get('title') or ''}".lower()
-    for p in profiles:
-        if p.get("name") and str(p["name"]).lower() in ident_text:
-            chosen = p
-            break
-    assert chosen is not None
-    steps = [{"name": "action", "identity": chosen["name"], "method": str(props.get("method") or "GET"),
+    ident_text_all = f"{inv.get('identity') or ''} {inv.get('title') or ''}".lower()
+    anonymous = ("anonymous" in ident_text_all or "unauthenticated" in ident_text_all)
+    chosen = None if anonymous else _low_profile(profiles)
+    ident_text = ident_text_all
+    if chosen is not None:
+        for p in profiles:
+            if p.get("name") and str(p["name"]).lower() in ident_text:
+                chosen = p
+                break
+    steps = [{"name": "action", "identity": (chosen or {}).get("name", ""), "method": str(props.get("method") or "GET"),
               "path": path, "expect_secure": {"status_in": [401, 403, 404]}}]
+    impact: dict[str, Any] = {"type": "unauthorized_access", "require2xx": True}
+    if chosen and chosen.get("tenant"):
+        impact.update({"callerTenant": chosen["tenant"],
+                       "fields": ["tenant", "tenantId", "tenant_id", "organizationId", "owner", "ownerId"]})
     plan: dict[str, Any] = {"kind": "http_sequence", "replay": True, "timeoutSeconds": 10,
-                            "steps": steps}
-    if differential:
+                            "impact": impact, "steps": steps}
+    if differential and chosen is not None:
         other = _other_profile(profiles, chosen)
         if other is None:
             return None, "awaiting_context", "differential test needs two identity profiles"

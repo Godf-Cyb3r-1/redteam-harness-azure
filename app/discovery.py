@@ -33,17 +33,21 @@ def normalize_path(path: str) -> str:
 
 def record_interaction(db: Database, target_id: str, *, method: str, path: str, status: int | None,
                        identity: str = "", request_body: Any = None, response_excerpt: str = "",
-                       evidence_action_id: int | None = None, source: str = "observation") -> dict[str, Any]:
+                       evidence_action_id: int | None = None, source: str = "observation",
+                       sequence_id: str = "", step_index: int = 0, ui_action: str = "",
+                       ui_state: str = "", route_url: str = "") -> dict[str, Any]:
     intelligence.ensure_schema(db)
     text = str(response_excerpt or "")[:8000]
     digest = hashlib.sha256(text.encode()).hexdigest()
     with db.session() as c:
         cur = c.execute(
             """INSERT INTO app_interactions(target_id,identity,method,path,status,request_body,response_excerpt,
-               response_hash,evidence_action_id,source,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+               response_hash,evidence_action_id,source,sequence_id,step_index,ui_action,ui_state,route_url,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (target_id, str(identity or "")[:120], str(method or "GET").upper(), str(path or "/")[:500],
              status, _jdump(request_body) if request_body is not None else "", text, digest,
-             evidence_action_id, source[:40], now_iso()),
+             evidence_action_id, source[:40], str(sequence_id or "")[:80], int(step_index or 0),
+             str(ui_action or "")[:200], str(ui_state or "")[:200], str(route_url or "")[:500], now_iso()),
         )
         rid = int(cur.lastrowid)
         row = c.execute("SELECT * FROM app_interactions WHERE id=?", (rid,)).fetchone()

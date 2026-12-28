@@ -187,6 +187,53 @@ def register_routes(app: Any, db: Any, settings: Any = None) -> None:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.post("/api/targets/{target_id}/browser-steps")
+    def record_browser_step(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import relationships
+        req = ("sequenceId", "method", "path")
+        if any(not payload.get(k) for k in req):
+            raise HTTPException(400, "sequenceId, method and path are required")
+        return relationships.record_browser_step(
+            db, target_id, sequence_id=str(payload["sequenceId"]), step_index=int(payload.get("stepIndex") or 0),
+            ui_action=str(payload.get("uiAction") or ""), ui_state=str(payload.get("uiState") or ""),
+            route_url=str(payload.get("routeUrl") or ""), method=str(payload["method"]), path=str(payload["path"]),
+            status=payload.get("status"), identity=str(payload.get("identity") or ""),
+            response_excerpt=str(payload.get("responseExcerpt") or ""),
+            evidence_action_id=payload.get("evidenceActionId"))
+
+    @app.post("/api/targets/{target_id}/workflows/mine-browser")
+    def mine_browser_workflows(target_id: str) -> dict[str, Any]:
+        from . import relationships
+        return relationships.mine_browser_workflows(db, target_id)
+
+    @app.post("/api/targets/{target_id}/relationships/discover")
+    def discover_relationships(target_id: str) -> dict[str, Any]:
+        from . import relationships
+        return relationships.discover_relationships(db, target_id)
+
+    @app.get("/api/targets/{target_id}/authorization-model")
+    def authorization_model(target_id: str) -> dict[str, Any]:
+        from . import relationships
+        return relationships.build_authorization_model(db, target_id)
+
+    @app.post("/api/targets/{target_id}/differentials/discover")
+    def discover_differentials(target_id: str) -> dict[str, Any]:
+        from . import relationships
+        return relationships.advanced_differentials(db, target_id)
+
+    @app.post("/api/targets/{target_id}/source-runtime/correlate")
+    def correlate_source_runtime(target_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import relationships
+        facts = payload.get("facts") if isinstance(payload.get("facts"), list) else []
+        if not facts:
+            raise HTTPException(400, "facts array is required")
+        return relationships.correlate_source_runtime(db, target_id, facts)
+
+    @app.get("/api/targets/{target_id}/context-gap-analysis")
+    def context_gap_analysis(target_id: str) -> dict[str, Any]:
+        from . import relationships
+        return relationships.context_gap_analysis(db, target_id)
+
     @app.get("/api/targets/{target_id}/context-report")
     def context_report(target_id: str) -> dict[str, Any]:
         from . import discovery

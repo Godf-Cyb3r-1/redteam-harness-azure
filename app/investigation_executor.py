@@ -120,6 +120,78 @@ def _eval_expect(expect: dict[str, Any], resp: dict[str, Any]) -> tuple[bool, li
     return ok, reasons
 
 
+def _iter_json_fields(obj: Any, path: str = "") -> list[tuple[str, str, Any]]:
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = f"{path}.{k}" if path else k
+            if isinstance(v, (str, int, float, bool)):
+                out.append((k, p, v))
+            else:
+                out.extend(_iter_json_fields(v, p))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out.extend(_iter_json_fields(v, f"{path}[{i}]"))
+    return out
+
+
+def _evaluate_impact(plan: dict[str, Any], first: dict[str, Any], failed_assertions: list[dict[str, Any]]) -> dict[str, Any]:
+    impact = plan.get("impact") if isinstance(plan.get("impact"), dict) and plan.get("impact") else {
+        "type": "unauthorized_access", "require2xx": True}
+    steps = {s["name"]: s for s in first.get("steps") or []}
+    typ = str(impact.get("type") or "unauthorized_access")
+    step_name = str(impact.get("stepName") or (failed_assertions[0]["step"] if failed_assertions else "action"))
+    target = steps.get(step_name) or (first.get("steps") or [{}])[0]
+    status = target.get("response", {}).get("status")
+    body = str(target.get("response", {}).get("body") or "")
+    evidence: dict[str, Any] = {"type": typ, "step": target.get("name"), "status": status}
+    demonstrated = False
+    if typ == "unauthorized_data_exposure":
+        markers = [str(m) for m in (impact.get("markers") or []) if str(m)]
+        if markers:
+            found = [m for m in markers if m in body]
+            demonstrated = bool(found)
+            evidence["markersFound"] = found
+        else:
+            demonstrated = bool(isinstance(status, int) and 200 <= status < 300 and body.strip())
+            evidence["fallback"] = "2xx non-empty body"
+    elif typ == "invalid_workflow_transition":
+        pre = steps.get(str(impact.get("preconditionStep") or "precondition")) or {}
+        post = steps.get(str(impact.get("postconditionStep") or "postcondition")) or {}
+        pre_body = str(pre.get("response", {}).get("body") or "").strip()
+        post_body = str(post.get("response", {}).get("body") or "").strip()
+        changed = bool(pre_body and post_body and pre_body != post_body)
+        demonstrated = bool(changed and failed_assertions)
+        evidence.update({"precondition": pre_body[:300], "postcondition": post_body[:300], "stateChanged": changed})
+    elif typ in ("tenant_boundary_violation", "ownership_boundary_violation"):
+        caller = str(impact.get("callerTenant") or impact.get("callerOwner") or "")
+        fields = set(str(f) for f in (impact.get("fields") or ["tenant", "tenantId", "tenant_id", "organizationId", "owner", "ownerId"]))
+        vals = []
+        try:
+            parsed = json.loads(body)
+            vals = [v for k, _p, v in _iter_json_fields(parsed) if k in fields]
+        except Exception:
+            vals = []
+        evidence["observedBoundaryValues"] = vals[:5]
+        demonstrated = bool(caller and any(str(v) != caller for v in vals))
+    else:  # unauthorized_access (2xx fallback + optional boundary evidence)
+        caller = str(impact.get("callerTenant") or "")
+        fields = set(str(f) for f in (impact.get("fields") or []))
+        if caller and fields:
+            try:
+                parsed = json.loads(body)
+                vals = [v for k, _p, v in _iter_json_fields(parsed) if k in fields]
+                if any(str(v) != caller for v in vals):
+                    demonstrated = True
+                    evidence["boundaryValues"] = vals[:5]
+            except Exception:
+                pass
+        if not demonstrated and impact.get("require2xx", True):
+            demonstrated = bool(isinstance(status, int) and 200 <= status < 300 and body.strip())
+    evidence["demonstrated"] = bool(demonstrated)
+    return evidence
+
+
 def _run_plan_once(base_url: str, plan: dict[str, Any], profiles: list[dict[str, Any]],
                    timeout: float) -> dict[str, Any]:
     steps = plan.get("steps") if isinstance(plan.get("steps"), list) else []
@@ -186,14 +258,16 @@ def execute_investigation(db: Database, investigation_id: str, *, base_url: str,
         replay_ok = [a["secureHolds"] for a in second["assertions"]] == [a["secureHolds"] for a in substantive]
     else:
         replay_ok = False
-    impact_verified = bool(vulnerability_observed and any(
-        (not a["secureHolds"]) and isinstance(a.get("observedStatus"), int) and 200 <= int(a["observedStatus"]) < 300
-        for a in substantive))
+    failed_assertions = [a for a in substantive if not a["secureHolds"]]
+    impact_model = _evaluate_impact(plan, first, failed_assertions) if vulnerability_observed else {
+        "type": "none", "demonstrated": False}
+    impact_verified = bool(vulnerability_observed and impact_model.get("demonstrated"))
     assertions_summary = {
         "evaluated": len(substantive), "secureHolds": observed_secure_holds,
         "vulnerabilityObserved": vulnerability_observed, "impactVerified": impact_verified,
+        "impactModel": impact_model,
         "replayEnabled": replay_enabled, "replayConsistent": replay_ok,
-        "failed": [a for a in substantive if not a["secureHolds"]],
+        "failed": failed_assertions,
     }
     executed_at = now_iso()
     with db.session() as c:
